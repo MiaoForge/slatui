@@ -189,7 +189,7 @@ areas = ["all"]                  # 默认聚合全领域最紧急项；也可配
 default_privacy = "private"      # 兜底安全策略（详见 AI-DESIGN-zh.md）
 default_private_profile = "qwen-local"
 default_cloud_profile = "kimi"
-cli_write_mode = "smart"         # smart | confirm | inbox
+cli_write_mode = "confirm"       # confirm | smart | inbox
 
 [ai.profiles.qwen-local]
 protocol = "openai-compatible"

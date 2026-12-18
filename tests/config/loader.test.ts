@@ -43,7 +43,7 @@ describe("config/loader", () => {
       expect(loaded.config.ai.default_privacy).toBe("private");
       expect(loaded.config.ai.default_private_profile).toBe("qwen-local");
       expect(loaded.config.ai.default_cloud_profile).toBe("kimi");
-      expect(loaded.config.ai.cli_write_mode).toBe("smart");
+      expect(loaded.config.ai.cli_write_mode).toBe("confirm");
       expect(loaded.config.sync.ccfddl_url).toBe("https://ccfddl.com/conference/allconf.yml");
 
       expect(getAreaConfig(loaded.config, "oss")?.short).toBe("OSS");

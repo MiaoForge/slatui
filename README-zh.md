@@ -47,8 +47,10 @@
     自由文本 `slt <text>` 强制路由至 `trust = "private"` Profile，严禁静默回退云端。
   - 三层结构化输出容错、流式实时 `<think>...</think>` 剥离、单次纠错重试、断网/超时快失败，以及
     不唤醒 GPU 显存的轻量 `GET /models` 探活（`slt doctor --ai`）。
-  - 受控 Tool Calling 与 `smart` / `confirm` / `inbox` 写入拦截（零删除工具），只读 `slt ask` 与
-    Typo 防误触（如 `slt doctro` 直接提示修正而不触发 AI）。
+  - 统一暂存写入计划（`propose_changes`）与自适应追问（仅 TTY 下输入过于模糊时触发 `ask_user`），
+    默认 `cli_write_mode = "confirm"` 双语平实交互审查（`[回车/y] 确认写入` / `[r] 继续补充/修改` /
+    `[i] 先存收件箱` / `[n] 取消`），零删除工具；支持只读 `slt ask` 与 Typo 防误触
+    （如 `slt doctro` 直接提示修正而不触发 AI）。
 
 ## 技术栈
 
@@ -122,7 +124,7 @@ bun run build:bin
 | `slt init-desktop [--install-systemd] [--print]` | 生成 `systemd --user`、Waybar 与 Hyprland 集成文件 |
 | `slt config <cmd>` | 管理 `config.toml` 与 AI Profile（`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `ai`） |
 | `slt ask "<question>"` | 只读自然语言查询（零写工具） |
-| `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | 带安全护栏的自然语言写入指令 |
+| `slt do "<instruction>" [--mode confirm\|smart\|inbox]` | 带暂存计划审查（`[Y/r/i/n]`）的自然语言写入指令 |
 | `slt ingest [text] [--notify]` | 管道/剪贴板/文本摄入至 Inbox 草稿（Fail-Closed） |
 | `slt triage [--area <key>] [--refresh] [--json]` | 按日缓存的 Top-3 聚焦与风险提示 |
 | `slt "<natural language>"` | 自由自然语言入口（默认走私有本地模型） |

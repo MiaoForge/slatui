@@ -9,13 +9,14 @@ export const DraftTaskSchema = z.object({
   priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
   status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
   due_at: z.string().nullable().default(null),
-  scheduled_at: z.string().nullable().optional(),
+  scheduled_at: z.string().nullable().default(null),
   defer_until: z.string().nullable().default(null),
   external_ref: z.string().nullable().default(null),
   recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().default(null),
   blocker_note: z.string().nullable().default(null),
   notes: z.string().default(""),
   checklist: z.array(z.string().min(1)).default([]),
+  blocked_by_refs: z.array(z.string().min(1)).default([]),
 });
 
 export const DraftMilestoneSchema = z.object({
@@ -90,6 +91,7 @@ export const UpdateTaskProposalSchema = z.object({
     scheduled_at: z.string().nullable().optional(),
     notes: z.string().optional(),
     add_checklist: z.array(z.string()).optional(),
+    add_blocked_by_refs: z.array(z.string().min(1)).optional(),
   }),
 });
 

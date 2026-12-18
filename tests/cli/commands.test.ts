@@ -112,6 +112,17 @@ describe("cli/commands", () => {
       const allActive = JSON.parse(lsDeferred.stdout) as Array<{ seq_id: number }>;
       expect(allActive.map((t) => t.seq_id)).toContain(deferredTask.seq_id);
 
+      // ls -p @llvm works via @slug resolution and displays at: for scheduled meetings
+      const meetRes = runCli(
+        ["add", "Sync meeting #meet @llvm", "--at", "2026-12-21 15:00", "--json"],
+        dir,
+      );
+      expect(meetRes.exitCode).toBe(0);
+      const lsProject = runCli(["ls", "-p", "@llvm"], dir);
+      expect(lsProject.exitCode).toBe(0);
+      expect(lsProject.stdout).toContain("Sync meeting");
+      expect(lsProject.stdout).toContain("at:2026-12-21 15:00");
+
       // ls --projects shows project
       const lsProjects = runCli(["ls", "--projects"], dir);
       expect(lsProjects.exitCode).toBe(0);

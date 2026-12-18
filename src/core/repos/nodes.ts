@@ -229,9 +229,12 @@ export function resolveNodeRef(db: Database, ref: string): NodeRecord | null {
     return getNodeBySeqId(db, Number(seqMatch[1]));
   }
 
-  const bySlug = getNodeBySlug(db, trimmed);
-  if (bySlug) {
-    return bySlug;
+  const slugCandidate = trimmed.startsWith("@") ? trimmed.slice(1).trim() : trimmed;
+  if (slugCandidate) {
+    const bySlug = getNodeBySlug(db, slugCandidate);
+    if (bySlug) {
+      return bySlug;
+    }
   }
 
   return getNodeById(db, trimmed);

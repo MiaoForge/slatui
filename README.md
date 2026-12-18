@@ -51,9 +51,10 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
   - Three-layer structured output pipeline with real-time `<think>...</think>` stream filtering,
     single corrective retry, fatal network/timeout fast-fail, and lazy-load-safe `GET /models`
     endpoint probing (`slt doctor --ai`).
-  - Controlled Tool Calling with `smart` / `confirm` / `inbox` write guardrails (no delete tools),
-    read-only `slt ask`, and typo protection so mistyped commands like `slt doctro` never trigger
-    AI.
+  - Unified staged write plan (`propose_changes`) with adaptive clarification (`ask_user` only when
+    genuinely ambiguous in TTY), interactive bilingual `[Enter/y] Confirm [r] Revise [i] Save to Inbox
+    [n] Cancel` review by default (`cli_write_mode = "confirm"`), read-only `slt ask`, no delete
+    tools, and typo protection so mistyped commands like `slt doctro` never trigger AI.
 
 ## Core Stack
 
@@ -129,7 +130,7 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | `slt init-desktop [--install-systemd] [--print]` | Generate `systemd --user`, Waybar, and Hyprland integration files |
 | `slt config <cmd>` | Manage `config.toml` & AI profiles (`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `ai`) |
 | `slt ask "<question>"` | Read-only natural-language query (zero write tools) |
-| `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | Natural-language action with controlled write guardrails |
+| `slt do "<instruction>" [--mode confirm\|smart\|inbox]` | Natural-language action with staged plan review (`[Y/r/i/n]`) |
 | `slt ingest [text] [--notify]` | Parse piped/clipboard/manual text into Inbox draft (fail-closed) |
 | `slt triage [--area <key>] [--refresh] [--json]` | Cached daily top-3 focus & warnings |
 | `slt "<natural language>"` | Free-text AI command (defaults to private local profile) |

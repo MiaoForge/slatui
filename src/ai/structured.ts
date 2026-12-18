@@ -1,5 +1,5 @@
 import { APICallError, generateText, type LanguageModel, Output } from "ai";
-import type { z } from "zod";
+import { z } from "zod";
 
 export class StructuredOutputError extends Error {
   readonly rawText: string;
@@ -258,7 +258,14 @@ export async function generateStructuredObject<T>(
   }
 
   // Layer 2: plain text generation + <think> strip + JSON extract.
-  const layer2System = `${options.system}\n\nRespond with ONLY a single valid JSON object matching the requested schema. Do not include commentary outside JSON.`;
+  let schemaHint = "";
+  try {
+    const jsonSchema = z.toJSONSchema(options.schema);
+    schemaHint = `\n\nJSON Schema:\n${JSON.stringify(jsonSchema)}`;
+  } catch {
+    schemaHint = "";
+  }
+  const layer2System = `${options.system}\n\nRespond with ONLY a single valid JSON object matching the requested schema. Do not include commentary outside JSON.${schemaHint}`;
   const layer2Result = await generateText({
     model: options.model,
     system: layer2System,

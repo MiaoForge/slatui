@@ -63,6 +63,8 @@ describe("core/services/report & export", () => {
         title: "Ablations",
         kind: "exp",
         status: "in_progress",
+        due_at: new Date(2026, 11, 25, 18, 0, 0).toISOString(),
+        scheduled_at: new Date(2026, 11, 21, 15, 0, 0).toISOString(),
       });
       const item = addChecklistItem(db, resWip.id, "Seed 0");
       toggleChecklistItem(db, item.id);
@@ -108,9 +110,20 @@ describe("core/services/report & export", () => {
       const md = formatReportMarkdown(report, config);
       expect(md).toContain("Baseline eval");
       expect(md).toContain("Queue full");
+      expect(md).toContain("at: 2026-12-21 15:00");
+      expect(md).toContain("due: 2026-12-25");
       expect(md).not.toContain("Pay rent");
       expect(md).not.toContain("Merge LLVM PR");
       expect(md).not.toContain("Reverted task");
+
+      // Local date window uses local calendar date instead of UTC .slice(0, 10)
+      const localNow = new Date(2026, 11, 19, 1, 30, 0);
+      const localReport = buildReport(db, config, {
+        since: "7d",
+        nowIso: localNow.toISOString(),
+      });
+      const localMd = formatReportMarkdown(localReport, config);
+      expect(localMd).toContain("`2026-12-12` to `2026-12-19`");
     } finally {
       db.close();
     }

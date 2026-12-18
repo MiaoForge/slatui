@@ -49,7 +49,7 @@
 default_privacy = "private"            # 兜底策略
 default_private_profile = "qwen-local"
 default_cloud_profile = "kimi"
-cli_write_mode = "smart"               # smart | confirm | inbox
+cli_write_mode = "confirm"             # confirm | smart | inbox
 max_tool_steps = 5                     # 单次对话最大工具调用步数上限
 timeout_ms = 120000                    # 单次请求超时（适配本地大模型冷启与思考，支持 Esc / Ctrl+C 取消）
 
@@ -170,10 +170,10 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 
 ### 3.3 `cli_write_mode` 写入安全策略
 
-| 模式 | 单条明确建卡 / 状态更新 | 多卡拆解（≥3 张） / 新建 Project / 批量修改 | 非 TTY（管道 / 快捷键后台） |
+| 模式 | 1–2 张纯新建卡片（无项目/更新/里程碑） | 项目 / 更新 / 里程碑 / ≥3 张卡 | 非 TTY（管道 / 快捷键后台） |
 | :--- | :--- | :--- | :--- |
-| **`smart`** *(默认)* | 直接事务落盘 + 清晰回显 + `slt undo` 提示 | 终端渲染结构化预览，交互提示 `[Y/n/i(进Inbox)]` | 自动写入 `[4] Inbox` 等待审查 |
-| **`confirm`** | 终端渲染预览，提示 `[Y/n/i]` 确认 | 终端渲染预览，提示 `[Y/n/i]` 确认 | 自动写入 `[4] Inbox` |
+| **`confirm`** *(默认)* | 终端渲染完整预览，交互提示 `[Y] Confirm / [r] Revise / [i] Inbox / [n] Cancel` | 终端渲染完整预览，交互提示 `[Y/r/i/n]`（单事务原子落盘） | 自动写入 `[4] Inbox` |
+| **`smart`** | 直接单事务落盘 + 清晰回显 + `slt undo` 提示 | 终端渲染完整预览，交互提示 `[Y/r/i/n]` | 自动写入 `[4] Inbox` 等待审查 |
 | **`inbox`** | 全部写入 `[4] Inbox` | 全部写入 `[4] Inbox` | 自动写入 `[4] Inbox` |
 
 ---
@@ -217,16 +217,14 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | `query_agenda` | 查询今日及未来 N 天日程、周期事项与延后浮现项 | `days?`, `area_key?` |
 | `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
 
-### 5.2 受控写工具（Write Tools，仅写意图可用）
+### 5.2 统一暂存写工具（Staging Write Tool，仅写意图可用）
 
-**安全红线：绝不暴露 `delete_node` 或批量删除工具；所有写工具经过 `cli_write_mode` 拦截层。**
+**安全红线：绝不暴露 `delete_node` 或批量删除工具；写操作统一经 `propose_changes` 暂存并立即停止多余推理回合，经用户审查后单事务原子落盘。**
 
 | 工具名 | 职责 | 事务与审计 |
 | :--- | :--- | :--- |
-| `propose_create_tasks` | 提出创建 1~N 张卡片（含 `area_key`、`target_project_ref?`、`target_stage_ref?`、`kind`、`priority`、`due_at?`、`defer_until?`、`external_ref?`、`recurrence?`、`checklist[]`） | 事务落盘 + `activity_logs (actor: "ai")` |
-| `propose_update_task` | 修改已有卡片的状态、阻塞原因、截止/延后时间、优先级或追加子清单 | 事务落盘 + `before` 快照支持 `slt undo` |
-| `propose_create_milestone` | 新增跨领域硬截止里程碑（如发版日、续签日、自定义论文节点） | 事务落盘 + 记录日志 |
-| `propose_create_project` | 仅当现有项目均不匹配时提出新建项目 | `smart` 模式下强制确认或进 Inbox |
+| `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | 审查通过（`[Y]`）或 `smart` 简单建卡时单 `db.transaction()` 原子提交 + 支持 `slt undo`；`[i]` 保存为 Inbox 草稿；`[r]` 携带反馈重新修订；`[n]` 零落盘零额外调用取消 |
+| `ask_user` | 仅在交互式 TTY 且请求确实过于模糊/缺关键信息时提出 1–3 个简短平实问题（最多 2 轮；非 TTY / 只读模式不注册） | 回车跳过并直接生成最小方案；输入回答后继续暂存；`q`/`取消`/EOF 零写入退出 |
 
 ---
 

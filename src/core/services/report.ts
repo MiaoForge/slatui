@@ -24,6 +24,8 @@ export interface ReportTaskSummary {
   blocker_note: string | null;
   waiting_duration: string;
   completed_at: string | null;
+  due_at: string | null;
+  scheduled_at: string | null;
 }
 
 export interface ReportData {
@@ -36,6 +38,22 @@ export interface ReportData {
   in_progress: ReportTaskSummary[];
   waiting: ReportTaskSummary[];
   upcoming_milestones: MilestoneRecord[];
+}
+
+function formatLocalDate(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(0, 10);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+function formatLocalDateTimeCompact(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16);
+  const datePart = formatLocalDate(iso);
+  const hh = dt.getHours();
+  const mm = dt.getMinutes();
+  if (hh === 23 && mm === 59) return datePart;
+  return `${datePart} ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
 const MINUTE_MS = 60_000;
@@ -163,6 +181,8 @@ export function buildReport(
       blocker_note: node.blocker_note,
       waiting_duration: node.waiting_since ? formatWaitingDuration(node.waiting_since, now) : "",
       completed_at: completedAt,
+      due_at: node.due_at,
+      scheduled_at: node.scheduled_at,
     };
   };
 
@@ -258,7 +278,7 @@ export function formatReportMarkdown(report: ReportData, config: SlatuiConfig): 
   const lines: string[] = [
     `# slatui Report (${scopeDesc})`,
     "",
-    `- Window: since \`${report.since_expr}\` (\`${report.since_iso.slice(0, 10)}\` to \`${report.generated_at.slice(0, 10)}\`)`,
+    `- Window: since \`${report.since_expr}\` (\`${formatLocalDate(report.since_iso)}\` to \`${formatLocalDate(report.generated_at)}\`)`,
     `- Summary: **${report.completed.length}** completed · **${report.in_progress.length}** in progress · **${report.waiting.length}** waiting · **${report.upcoming_milestones.length}** upcoming milestones`,
     "",
   ];
@@ -283,6 +303,12 @@ export function formatReportMarkdown(report: ReportData, config: SlatuiConfig): 
         for (const t of tasks) {
           const checklist =
             t.checklist_total > 0 ? ` (${t.checklist_done}/${t.checklist_total})` : "";
+          const dateParts: string[] = [];
+          if (mode !== "done") {
+            if (t.scheduled_at) dateParts.push(`at: ${formatLocalDateTimeCompact(t.scheduled_at)}`);
+            if (t.due_at) dateParts.push(`due: ${formatLocalDate(t.due_at)}`);
+          }
+          const dateSuffix = dateParts.length > 0 ? ` (${dateParts.join(", ")})` : "";
           if (mode === "wait") {
             const waitInfo = [
               t.waiting_duration ? `waited ${t.waiting_duration}` : "",
@@ -291,10 +317,10 @@ export function formatReportMarkdown(report: ReportData, config: SlatuiConfig): 
               .filter(Boolean)
               .join(", ");
             lines.push(
-              `  - #${t.seq_id} [${t.kind}] ${t.title}${waitInfo ? ` — ${waitInfo}` : ""}`,
+              `  - #${t.seq_id} [${t.kind}] ${t.title}${dateSuffix}${waitInfo ? ` — ${waitInfo}` : ""}`,
             );
           } else {
-            lines.push(`  - #${t.seq_id} [${t.kind}] ${t.title}${checklist}`);
+            lines.push(`  - #${t.seq_id} [${t.kind}] ${t.title}${checklist}${dateSuffix}`);
           }
         }
       }
@@ -317,7 +343,7 @@ export function formatReportMarkdown(report: ReportData, config: SlatuiConfig): 
       const cd = formatCountdown(ms.deadline_at, now).text;
       const lock = ms.locked ? " [LOCKED]" : "";
       lines.push(
-        `- [${badge}] ${ms.venue} (${ms.label || ms.phase}) — ${ms.deadline_at.slice(0, 10)} (${cd})${lock}`,
+        `- [${badge}] ${ms.venue} (${ms.label || ms.phase}) — ${formatLocalDate(ms.deadline_at)} (${cd})${lock}`,
       );
     }
   }

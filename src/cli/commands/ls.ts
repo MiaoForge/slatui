@@ -29,6 +29,21 @@ function parseNodeType(raw: string): NodeType {
   throw new Error(`Invalid node type "${raw}". Expected project, stage, or task.`);
 }
 
+function formatScheduledLabel(iso: string | null): string {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  const hh = dt.getHours();
+  const mm = dt.getMinutes();
+  if (hh === 23 && mm === 59) {
+    return ` at:${y}-${m}-${d}`;
+  }
+  return ` at:${y}-${m}-${d} ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
 export function runLsCommand(argv: string[]): void {
   const { values } = parseArgs({
     args: argv,
@@ -156,11 +171,12 @@ export function runLsCommand(argv: string[]): void {
       const scopeLabel = task.project_slug ? ` @${task.project_slug}` : "";
       const checklistLabel =
         task.checklist_total > 0 ? ` [${task.checklist_done}/${task.checklist_total}]` : "";
+      const atLabel = formatScheduledLabel(task.scheduled_at);
       const due = formatCountdown(task.due_at);
       const dueLabel = due.text ? ` due:${due.text}` : "";
       const blockerLabel = task.blocker_count > 0 ? ` blk:${task.blocker_count}` : "";
       console.log(
-        `#${String(task.seq_id).padEnd(3)} ${STATUS_ICON[task.status]} [${areaShort}] #${task.kind} ${task.title}${scopeLabel}${checklistLabel}${dueLabel}${blockerLabel}`,
+        `#${String(task.seq_id).padEnd(3)} ${STATUS_ICON[task.status]} [${areaShort}] #${task.kind} ${task.title}${scopeLabel}${checklistLabel}${atLabel}${dueLabel}${blockerLabel}`,
       );
     }
 

@@ -49,14 +49,17 @@ describe("structured output pipeline", () => {
     expect(out.data).toEqual({ title: "cvpr", count: 3 });
   });
 
-  test("falls back to Layer 2 and strips <think> tags when Layer 1 fails", async () => {
+  test("falls back to Layer 2, includes serialized JSON Schema, and strips <think> tags when Layer 1 fails", async () => {
     let call = 0;
+    let layer2System = "";
     const model = new MockLanguageModelV4({
-      doGenerate: async () => {
+      doGenerate: async (options) => {
         call += 1;
         if (call === 1) {
           throw new Error("json_schema unsupported");
         }
+        const sysPart = options.prompt.find((p) => p.role === "system");
+        layer2System = typeof sysPart?.content === "string" ? sysPart.content : "";
         return textResult(
           '<think>reasoning...</think>\n```json\n{"title":"ablation","count":2}\n```',
         );
@@ -71,6 +74,9 @@ describe("structured output pipeline", () => {
     expect(out.layer).toBe(2);
     expect(out.data).toEqual({ title: "ablation", count: 2 });
     expect(call).toBe(2);
+    expect(layer2System).toContain("JSON Schema:");
+    expect(layer2System).toContain('"title"');
+    expect(layer2System).toContain('"count"');
   });
 
   test("Layer 3 performs a single corrective retry and recovers", async () => {

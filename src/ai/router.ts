@@ -57,6 +57,7 @@ export const defaultLanguageModelFactory: LanguageModelFactory = (
   profileName,
   env = process.env,
 ) => {
+  (globalThis as Record<string, unknown>).AI_SDK_LOG_WARNINGS = false;
   const apiKey = resolveProfileApiKey(profile, env);
 
   switch (profile.protocol) {
@@ -70,6 +71,7 @@ export const defaultLanguageModelFactory: LanguageModelFactory = (
         name: profileName,
         baseURL: profile.base_url,
         apiKey: apiKey ?? "local",
+        supportsStructuredOutputs: true,
       });
       return provider.chatModel(profile.model);
     }

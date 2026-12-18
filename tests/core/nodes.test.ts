@@ -21,6 +21,8 @@ import {
   getNodeById,
   listBoardTasks,
   moveNodeStatus,
+  resolveNodeRef,
+  resolveProjectRef,
   undoLastActivity,
   updateNode,
 } from "../../src/core/repos/nodes.ts";
@@ -292,6 +294,24 @@ describe("core/repos/nodes", () => {
       expect(msSummary?.source).toBe("milestone");
       expect(msSummary?.label).toBe("CVPR '27 Full Paper");
       expect(msSummary?.remaining_tasks).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("resolveNodeRef and resolveProjectRef strip leading @ on slugs", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const proj = createNode(db, {
+        area_key: "oss",
+        node_type: "project",
+        slug: "slatui",
+        title: "Slatui",
+      });
+      expect(resolveNodeRef(db, "@slatui")?.id).toBe(proj.id);
+      expect(resolveNodeRef(db, "slatui")?.id).toBe(proj.id);
+      expect(resolveProjectRef(db, "@slatui")?.id).toBe(proj.id);
+      expect(resolveNodeRef(db, "@nonexistent")).toBeNull();
     } finally {
       db.close();
     }

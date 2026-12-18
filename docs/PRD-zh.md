@@ -106,7 +106,7 @@ Review Clang Lexer PR #pr @llvm !high ref:llvm/llvm-project#91240
 
 详细设计见独立规范 [AI-DESIGN-zh.md](./AI-DESIGN-zh.md)。基于 **Vercel AI SDK**（`openai-compatible` / `anthropic` / `openai` / `google` 四大标准协议，零手写适配，开箱支持本机 Qwen4 35B、实验室 vLLM、Kimi、Claude、Gemini 等）+ **Zod**：
 
-1. **CLI 自然语言直通（`slt <一句话>` / `slt ask` / `slt do`）**：无需进入 TUI，终端直接说一句话即可自动归类建卡、更新已有卡片状态，或调用只读工具直接回答 DDL / 进展 / 建议；保留子命令毫秒直达并带拼写防误触护栏；AI 写入按 `cli_write_mode = "smart"` 受控执行并支持 `slt undo` 秒撤。
+1. **CLI 自然语言直通（`slt <一句话>` / `slt ask` / `slt do`）**：无需进入 TUI，终端直接说一句话即可自动归类建卡、更新已有卡片状态，或调用只读工具直接回答 DDL / 进展 / 建议；保留子命令毫秒直达并带拼写防误触护栏；AI 写入通过 `propose_changes` 统一暂存并默认按 `cli_write_mode = "confirm"` 展示 `[Y] Confirm / [r] Revise / [i] Inbox / [n] Cancel` 交互审查后原子落盘（支持 `slt undo` 秒撤）。
 2. **TUI 全局拆解浮窗（`i` / `Ctrl+K`）**：注入精简 `Areas + Projects + Stages + Watched Confs` 骨架，自动归类并复用已有项目，预览 Zod 草稿后直推看板或进 Inbox。
 3. **无感后台摄入（`slt ingest`）**：`wl-paste | slt ingest --notify` 将审稿意见、CFP、GitHub Issue/PR 讨论或生活备忘异步解析写入 `Inbox`；私有模型离线时原文先落盘 `unparsed` 绝不丢数据。
 4. **每日聚焦（Daily Triage）**：综合全领域临近硬 DDL、今日日程、`In Progress` 积压与 `Waiting` 阻塞天数，输出当日 Top 3 推进建议与冲突预警（按日缓存）。

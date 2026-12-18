@@ -60,7 +60,7 @@ critical_within_hours = 24
 default_privacy = "private"
 default_private_profile = "qwen-local"
 default_cloud_profile = "kimi"
-cli_write_mode = "smart" # smart | confirm | inbox
+cli_write_mode = "confirm" # confirm | smart | inbox
 max_tool_steps = 5
 timeout_ms = 120000
 

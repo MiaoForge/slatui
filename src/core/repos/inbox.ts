@@ -10,6 +10,7 @@ import { formatLocalDateTime, parseConferenceDeadline, parseTimeInput } from "..
 import type { InboxParseState, MilestoneRecord, NodeRecord } from "../types.ts";
 import { addChecklistItem } from "./checklists.ts";
 import { beginDraftBatch } from "./draft-batch.ts";
+import { addDependency, DependencyCycleError } from "./deps.ts";
 import { createMilestone } from "./milestones.ts";
 import {
   createNode,
@@ -346,6 +347,8 @@ function applyItems(
 
     const stageCache = new Map<string, NodeRecord>();
     const tasks: NodeRecord[] = [];
+    const createdByTitle = new Map<string, NodeRecord>();
+    const pendingDeps: Array<{ task: NodeRecord; refs: string[] }> = [];
     const milestones: MilestoneRecord[] = [];
     let checklistCount = 0;
 
@@ -415,7 +418,32 @@ function applyItems(
         checklistCount += 1;
       }
 
+      const normTitle = createdTask.title.trim().toLowerCase();
+      if (normTitle && !createdByTitle.has(normTitle)) {
+        createdByTitle.set(normTitle, createdTask);
+      }
+      if (taskDraft.blocked_by_refs.length > 0) {
+        pendingDeps.push({ task: createdTask, refs: taskDraft.blocked_by_refs });
+      }
+
       tasks.push(createdTask);
+    }
+
+    for (const dep of pendingDeps) {
+      for (const rawRef of dep.refs) {
+        const trimmedRef = rawRef.trim();
+        if (!trimmedRef) continue;
+        const blocker =
+          createdByTitle.get(trimmedRef.toLowerCase()) ?? resolveNodeRef(db, trimmedRef);
+        if (!blocker || blocker.id === dep.task.id) continue;
+        try {
+          addDependency(db, dep.task.id, blocker.id);
+        } catch (error) {
+          if (!(error instanceof DependencyCycleError)) {
+            throw error;
+          }
+        }
+      }
     }
 
     for (const msDraft of draft.milestones) {
@@ -532,6 +560,20 @@ export function acceptInboxDraft(
         if (!trimmed) continue;
         addChecklistItem(db, target.id, trimmed);
         checklistCount += 1;
+      }
+
+      for (const rawRef of input.add_blocked_by_refs ?? []) {
+        const trimmedRef = rawRef.trim();
+        if (!trimmedRef) continue;
+        const blocker = resolveNodeRef(db, trimmedRef);
+        if (!blocker || blocker.id === target.id) continue;
+        try {
+          addDependency(db, target.id, blocker.id);
+        } catch (error) {
+          if (!(error instanceof DependencyCycleError)) {
+            throw error;
+          }
+        }
       }
 
       const updatedNode = getNodeById(db, target.id) ?? target;
