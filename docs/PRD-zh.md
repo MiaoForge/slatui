@@ -144,30 +144,30 @@ Review Clang Lexer PR #pr @llvm !high ref:llvm/llvm-project#91240
 
 ### Phase 1: 多领域数据地基 + 双视角 Board MVP
 - [x] 初始化 Bun + TypeScript + `@opentui/react` + `bun:sqlite` (WAL) 工程、XDG 配置加载与编译脚本
-- [ ] 升级 v1 Schema 与配置层以支持 `areas`、`kind`、`defer_until`、`external_ref`、4 档 `recurrence` 与泛化 `milestones`
-- [ ] 实现 `nodes` / `checklists` / `deps` / `activity`（含 Undo 与周期滚动）核心数据层与回归测试
-- [ ] 实现 `[1] Board`（透明画布 + `Area`/`Status` 双视角 `g` 切换 + 3 档响应式断点 + 行内快录 + 延后与归档）
-- [ ] 实现卡片详情浮窗（子清单、依赖阻塞、外链 `xdg-open`、字段编辑）、Scope 过滤浮窗与全局模糊跳转
-- [ ] 实现基础 CLI：`slt add` / `slt ls` / `slt show` / `slt mv` / `slt done` / `slt undo`
+- [x] 升级 v1 Schema 与配置层以支持 `areas`、`kind`、`defer_until`、`external_ref`、4 档 `recurrence` 与泛化 `milestones`
+- [x] 实现 `nodes` / `checklists` / `deps` / `activity`（含 Undo 与周期滚动）核心数据层与回归测试
+- [x] 实现 `[1] Board`（透明画布 + `Area`/`Status` 双视角 `g` 切换 + 3 档响应式断点 + 行内快录 + 延后与归档）
+- [x] 实现卡片详情浮窗（子清单、依赖阻塞、外链 `xdg-open`、字段编辑）、Scope 过滤浮窗与全局模糊跳转
+- [x] 实现基础 CLI：`slt add` / `slt ls` / `slt show` / `slt mv` / `slt done` / `slt undo`
 
 ### Phase 2: Tree、跨领域 Radar 与 `ccf-ddl` 自动监测引擎
-- [ ] 实现 `ccf-ddl` (`allconf.yml`) 增量拉取、`AoE`/时区换算、`conferences.toml` 合并与变更 diff 引擎（`slt sync` / `slt conf`）
-- [ ] 实现会议关注列表、跨领域 `milestones`、论文绑定、`locked` 保护与一键改投（Re-target）
-- [ ] 实现 `[2] Tree`（65/35 左右分栏、`Area → Project → Stage → Task` 折叠展开与 Scope 跳回 Board）
-- [ ] 实现 `[3] Radar`（全领域硬 DDL + 关注会议监测 + 今日/未来 7 天 Agenda）
+- [x] 实现 `ccf-ddl` (`allconf.yml`) 增量拉取、`AoE`/时区换算、`conferences.toml` 合并与变更 diff 引擎（`slt sync` / `slt conf`）
+- [x] 实现会议关注列表、跨领域 `milestones`、论文绑定、`locked` 保护与一键改投（Re-target）
+- [x] 实现 `[2] Tree`（65/35 左右分栏、`Area → Project → Stage → Task` 折叠展开与 Scope 跳回 Board）
+- [x] 实现 `[3] Radar`（全领域硬 DDL + 关注会议监测 + 今日/未来 7 天 Agenda）
 
 ### Phase 3: Linux / Hyprland 系统闭环与周报沉淀
-- [ ] 实现 `slt notify`（15m 日程、7d/3d/24h 硬 DDL、会议变更推送与防重）
-- [ ] 实现 `slt waybar` 毫秒级 JSON 输出（支持按 Area 过滤或全领域聚合）
-- [ ] 实现 `slt report`（支持 `--area` 隔离导出组会周报与全领域周复盘）与 `slt export`
-- [ ] 实现 `slt init-desktop` 并完整验证 `bun build --compile` 单二进制打包与冷启动延迟
+- [x] 实现 `slt notify`（15m 日程、7d/3d/24h 硬 DDL、会议变更推送与防重）
+- [x] 实现 `slt waybar` 毫秒级 JSON 输出（支持按 Area 过滤或全领域聚合）
+- [x] 实现 `slt report`（支持 `--area` 隔离导出组会周报与全领域周复盘）与 `slt export`
+- [x] 实现 `slt init-desktop` 并完整验证 `bun build --compile` 单二进制打包与冷启动延迟
 
 ### Phase 4: AI 嵌入式工作流与异步收件箱
-- [ ] 接入 Vercel AI SDK 四协议适配（`openai-compatible` / `anthropic` / `openai` / `google`）、按 Area 继承的 `trust` 隐私路由、三层本地模型容错（含 `<think>` 剥离）与 `slt doctor --ai`
-- [ ] 实现 `slt <自然语言>` / `slt ask` / `slt do` 意图路由、Typo 防误触、受控 Tool Calling 与 `cli_write_mode` 拦截
-- [ ] 实现全局 AI 拆解浮窗（`i` / `Ctrl+K`）与 Card Detail 单卡一键拆子清单（`C`）
-- [ ] 实现 `slt ingest` 管道摄入（含离线 `unparsed` 兜底）与 `[4] Inbox`（36/64 分栏审查流）
-- [ ] 实现 Daily Triage（`slt triage` 与 Radar 触发面板）与 `slt report --ai` 润色
+- [x] 接入 Vercel AI SDK 四协议适配（`openai-compatible` / `anthropic` / `openai` / `google`）、按 Area 继承的 `trust` 隐私路由、三层本地模型容错（含 `<think>` 剥离）与 `slt doctor --ai`
+- [x] 实现 `slt <自然语言>` / `slt ask` / `slt do` 意图路由、Typo 防误触、受控 Tool Calling 与 `cli_write_mode` 拦截
+- [x] 实现全局 AI 拆解浮窗（`i` / `Ctrl+K`）与 Card Detail 单卡一键拆子清单（`C`）
+- [x] 实现 `slt ingest` 管道摄入（含离线 `unparsed` 兜底）与 `[4] Inbox`（36/64 分栏审查流）
+- [x] 实现 Daily Triage（`slt triage` 与 Radar 触发面板）与 `slt report --ai` 润色
 
 ### Phase 5: 生态扩展（Post-v1.0）
 - [ ] 外部 `.ics` 日历订阅导入

@@ -1,0 +1,214 @@
+# slatui (`slt`)
+
+[English](README.md) | 简体中文
+
+面向 Linux（Arch / CachyOS + Hyprland / Wayland）科研与高并发工程工作流的本地优先、
+**看板优先（Board-first）**终端任务管理与会议截稿雷达。
+
+## 核心能力
+
+- **多领域 Board-first 看板（`research` / `oss` / `life`）**：
+  - 默认透明毛玻璃画布（`ui.transparent = true`），自然融入 Hyprland / Ghostty / Kitty。
+  - 按 `g` 自由切换 **Area**（跨领域总览）与 **Status**（`Backlog` / `In Progress` / `Waiting` /
+    `Done`）双分列视角。
+  - 三档响应式断点：**wide**（`>= 130` 列）、**medium**（`90–129` 列平滑窗口滑动）、**narrow**
+    （`< 90` 列单列切换）。
+  - 行内快录（`a`）、延后任务隐藏/切换（`V`）、Done 折叠/展开（`D`）、批量归档（`A`）、四档周期
+    任务自动滚动（`+daily`/`+weekly`/`+monthly`/`+yearly`）及一键撤销（`u`）。
+- **四大视图与全局浮窗**：
+  - **`[1] Board`**：严格仅展示可执行任务（`node_type = 'task'`），聚合项目/阶段上下文、子清单进度、
+    内部依赖阻塞数与倒计时紧急度角标。
+  - **`[2] Tree`**：65/35 分栏递归树（`Area → Project → Stage → Task`）与 Scope Inspector，支持
+    折叠展开（`h`/`l`）、新建子节点（`n`）及带 Scope 跳回看板（`Enter`）。
+  - **`[3] Radar`**：全领域硬 DDL 与多阶段会议管线、关注会议变更监测、今日与未来 7 天日程；内置
+    Conference Browser（`c`）、绑定（`b`）、一键改投（`R`）、锁定切换（`L`）、确认变更（`x`）、
+    同步（`s`）与 Daily Triage（`t`）。
+  - **`[4] Inbox`**：36/64 分栏异步草稿审查队列（`[PIPE]`/`[CLIP]`/`[MANUAL]`、`[LOCAL]`/`[CLOUD]`、
+    `[PARSED]`/`[UNPARSED]`/`[FAILED]`），支持原文切换（`r`）、覆盖 Area（`e`）、AI 解析/重解析
+    （`p`）、事务验收（`y`/`Enter`）与丢弃（`d`）。
+  - **全局浮窗**：卡片详情（`Enter` — 交互子清单、依赖、`xdg-open` 外链、行内编辑、`C` AI
+    拆子清单）、AI 拆解（`i` / `Ctrl+K`）、模糊跳转（`/` / `Ctrl+P`）、Scope 过滤（`f`）与帮助
+    （`?`）。
+- **`ccf-ddl` + 自定义 `conferences.toml` 自动监测引擎**：
+  - 基于 `ETag` 的增量 `allconf.yml` 拉取（`304 Not Modified`）并合并本地
+    `~/.config/slatui/conferences.toml`（兼容扁平与嵌套格式）。
+  - 精准 `AoE` / 时区换算、关注会议 Diff 检测（`NEW_EDITION`、`TBD_RESOLVED`、`DEADLINE_MOVED`、
+    `MILESTONE_ADDED`）、`locked = 1` 防上游同步覆写，以及无损一键改投（完整保留任务、子清单与
+    自定义里程碑）。
+- **Linux / Hyprland 桌面闭环**：
+  - `slt waybar` 毫秒级 JSON 输出（支持全领域或 `--area` 过滤）。
+  - `slt notify` 桌面提醒与防重（`15m` 会议、`7d`/`3d`/`24h`/`overdue` 硬 DDL 与会议变更）。
+  - `slt init-desktop` 生成静态内联的 `systemd --user` 服务/定时器、Waybar 配置片段与 Hyprland
+    Scratchpad（`special:slatui`）规则。
+- **隐私优先的多协议 AI 接入（Vercel AI SDK）**：
+  - 支持四大协议：`openai-compatible`（本机 Strata `Qwen4-35B` `127.0.0.1:8184`、llama.cpp、
+    vLLM、Kimi）、`anthropic`（Claude）、`openai` 与 `google`（Gemini）。
+  - **Fail-Closed 隐私路由**：`research`、`life`、`privacy = "private"` 节点及未指定公开领域的
+    自由文本 `slt <text>` 强制路由至 `trust = "private"` Profile，严禁静默回退云端。
+  - 三层结构化输出容错、流式实时 `<think>...</think>` 剥离、单次纠错重试、断网/超时快失败，以及
+    不唤醒 GPU 显存的轻量 `GET /models` 探活（`slt doctor --ai`）。
+  - 受控 Tool Calling 与 `smart` / `confirm` / `inbox` 写入拦截（零删除工具），只读 `slt ask` 与
+    Typo 防误触（如 `slt doctro` 直接提示修正而不触发 AI）。
+
+## 技术栈
+
+- **运行时与打包**：[Bun](https://bun.sh/)（开发 `bun run`，单二进制 `bun build --compile`）
+- **TUI**：[OpenTUI](https://opentui.com/)（`@opentui/react` + `@opentui/core`）
+- **存储**：`bun:sqlite` WAL 模式（`~/.local/share/slatui/slatui.db`）
+- **会议同步**：`ccf-ddl`（`allconf.yml`）+ `~/.config/slatui/conferences.toml`
+- **AI**：Vercel AI SDK（`ai`、`@ai-sdk/openai-compatible`、`@ai-sdk/anthropic`、`@ai-sdk/openai`、
+  `@ai-sdk/google`）+ Zod
+
+## 快速开始
+
+```bash
+# 安装依赖
+bun install
+
+# 开发模式启动 TUI
+bun run slt
+
+# 查看帮助与数据库健康自检
+bun run slt --help
+bun run slt doctor
+
+# 运行完整质量门禁（Biome + TypeScript + 测试）
+bun run check
+
+# 编译单二进制（dist/slt）或安装到 ~/.local/bin/slt
+bun run build:bin
+bun run install:bin
+```
+
+## CLI 速查表
+
+| 命令 | 说明 |
+| --- | --- |
+| `slt` | 启动 Board-first 交互式 TUI |
+| `slt add "<text>" [flags]` | 行内快录创建任务/项目/阶段（`#kind @area/proj !prio due: defer: +weekly`） |
+| `slt ls [flags]` | 列表查询任务/项目/阶段（`-a`、`-p`、`--scope`、`-s`、`-k`、`--deferred`、`--json`） |
+| `slt show <#id\|slug>` | 查看节点完整详情、子清单、依赖、外链与备注 |
+| `slt mv <#id> <status>` | 流转状态（`backlog` \| `wip` \| `waiting` \| `done`） |
+| `slt done <#id>` | 标记完成（周期任务自动滚动生成下一期） |
+| `slt undo` | 撤销最近一次可撤操作 |
+| `slt sync [--force] [--notify]` | 同步 `ccf-ddl` 与 `conferences.toml`（可选推送变更提醒） |
+| `slt conf <cmd>` | `list`、`watch`、`unwatch`、`bind`、`retarget`、`changes` |
+| `slt milestone <add\|ls>` | 管理跨领域硬 DDL 与里程碑 |
+| `slt notify [--dry-run] [--json]` | 评估并推送待发 `notify-send` 提醒 |
+| `slt waybar [--area <keys>]` | 毫秒级输出 Waybar 自定义模块 JSON |
+| `slt report [--since 7d] [--area <key>] [--ai]` | 生成确定性或 AI 润色 Markdown/JSON 汇报 |
+| `slt export [--format md\|json] [-o <path>]` | 导出完整工作区快照 |
+| `slt init-desktop [--install-systemd] [--print]` | 生成 `systemd --user`、Waybar 与 Hyprland 集成文件 |
+| `slt ask "<question>"` | 只读自然语言查询（零写工具） |
+| `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | 带安全护栏的自然语言写入指令 |
+| `slt ingest [text] [--notify]` | 管道/剪贴板/文本摄入至 Inbox 草稿（Fail-Closed） |
+| `slt triage [--area <key>] [--refresh] [--json]` | 按日缓存的 Top-3 聚焦与风险提示 |
+| `slt "<natural language>"` | 自由自然语言入口（默认走私有本地模型） |
+| `slt doctor [--ai]` | 检查 XDG 路径、配置、WAL 状态与 AI 端点（仅 `GET /models`） |
+
+## 常用快捷键
+
+| 范围 | 按键 | 功能 |
+| --- | --- | --- |
+| 全局 | `1` / `2` / `3` / `4` | 切换 Board / Tree / Radar / Inbox |
+| 全局 | `i` / `Ctrl+K` | 打开 AI 拆解浮窗（`input`/`error` 态按 `Tab` 切路由） |
+| 全局 | `/` / `Ctrl+P` | 模糊跳转节点与会议 |
+| 全局 | `u` / `?` / `q` | 撤销 / 帮助 / 退出 |
+| Board | `h` `j` `k` `l` | 跨列与卡片移动焦点 |
+| Board | `g` | 切换 Area / Status 双分列 |
+| Board | `Space` / `H` `L` | 推进状态 / 左右跨列移动卡片 |
+| Board | `a` / `Enter` / `f` | 行内快录 / 卡片详情 / Scope 过滤 |
+| Board | `D` / `V` / `A` | 展开 Done / 显示延后卡 / 归档 Done |
+| Detail | `j` `k` `Space` / `c` `C` `x` | 清单移动与勾选 / 新增、AI 拆清单、删除 |
+| Detail | `s` / `p` / `b` `d` `f` `r` / `l` `o` | 状态 / 优先级 / 行内编辑 / 外链增开 |
+| Tree | `h` `l` / `Enter` / `n` / `a` | 折叠展开 / Scope 或详情 / 新建子节点 / 快录 |
+| Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | 切分区 / 浏览、取关、绑定、改投、锁定、确认、同步、Triage |
+| Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | 移动 / 验收 / AI 解析 / 改 Area / 切原文 / 丢弃 |
+
+## 配置示例（`~/.config/slatui/config.toml`）
+
+切勿在 `config.toml` 中写入明文 API Key，请使用 `api_key_env` 或 `api_key_cmd`。
+
+```toml
+[general]
+default_area = "research"
+archive_done_after_days = 14
+
+[ui]
+transparent = true
+default_board_group = "area"
+board_wide_cols = 130
+board_medium_cols = 90
+
+[waybar]
+areas = ["all"]
+
+[ai]
+default_privacy = "private"
+default_private_profile = "qwen-local"
+default_cloud_profile = "kimi"
+cli_write_mode = "smart" # smart | confirm | inbox
+max_tool_steps = 5
+timeout_ms = 120000
+
+[ai.routes]
+cli_nl = "qwen-local"
+decompose = "qwen-local"
+ingest = "qwen-local"
+triage = "qwen-local"
+report = "qwen-local"
+
+# 本机 Strata Qwen4-35B（支持懒加载待机，`slt doctor --ai` 不唤醒显存）
+[ai.profiles.qwen-local]
+protocol = "openai-compatible"
+trust = "private"
+base_url = "http://127.0.0.1:8184/v1"
+model = "qwen4-35b"
+temperature = 0.2
+
+# 云端模型（仅公开领域或显式 --route cloud / Tab 切换时使用）
+[ai.profiles.kimi]
+protocol = "openai-compatible"
+trust = "cloud"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.5"
+api_key_env = "MOONSHOT_API_KEY"
+
+[ai.profiles.claude]
+protocol = "anthropic"
+trust = "cloud"
+model = "claude-sonnet-4-5"
+api_key_cmd = "secret-tool lookup service anthropic"
+
+[ai.profiles.openai]
+protocol = "openai"
+trust = "cloud"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[ai.profiles.gemini]
+protocol = "google"
+trust = "cloud"
+model = "gemini-2.5-pro"
+api_key_env = "GEMINI_API_KEY"
+```
+
+## 桌面集成（Arch / Hyprland）
+
+```bash
+# 仅打印模板预览（不写盘）
+slt init-desktop --print
+
+# 输出 Waybar / Hyprland 片段并写入 systemd --user 定时器
+slt init-desktop --install-systemd
+```
+
+生成的 `~/.config/slatui/desktop/` 文件中包含 Waybar 紧急度样式类（`.critical`、`.warning`、
+`.normal`、`.idle`）以及 `special:slatui` 浮窗终端规则。
+
+## 文档导航
+
+- [README.md](README.md) — 英文 README
+- [docs/PRD-zh.md](docs/PRD-zh.md) — 产品需求、多领域视图、会议监测与路线图
+- [docs/ARCHITECTURE-zh.md](docs/ARCHITECTURE-zh.md) — 技术架构、SQLite Schema、同步引擎与桌面集成
+- [docs/AI-DESIGN-zh.md](docs/AI-DESIGN-zh.md) — 多协议 AI SDK 设计、隐私路由、结构化容错与 Tool Calling

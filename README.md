@@ -1,14 +1,69 @@
 # slatui (`slt`)
 
-Local-first, **Board-first** modern terminal task kanban & conference deadline radar built for researchers and high-concurrency engineering workflows on Linux (Arch / CachyOS + Hyprland / Wayland).
+English | [简体中文](README-zh.md)
+
+Local-first, **Board-first** terminal task kanban & conference deadline radar built for researchers
+and high-concurrency engineering workflows on Linux (Arch / CachyOS + Hyprland / Wayland).
+
+## Features
+
+- **Multi-area Board-first TUI (`research` / `oss` / `life`)**:
+  - Glassmorphism-friendly transparent canvas (`ui.transparent = true` by default).
+  - Dual Board perspectives toggled with `g`: **Area** columns (cross-area overview) and **Status**
+    columns (`Backlog` / `In Progress` / `Waiting` / `Done`).
+  - Three responsive layout breakpoints: **wide** (`>= 130` cols), **medium** (`90–129` cols with
+    smooth sliding column window), and **narrow** (`< 90` cols single-column tabs).
+  - Inline Quick Capture (`a`), deferred-task hiding/toggle (`V`), Done folding/toggle (`D`), bulk
+    archiving (`A`), recurring task rollover (`+daily`/`+weekly`/`+monthly`/`+yearly`), and `u`
+    undo.
+- **Four cohesive views + global overlays**:
+  - **`[1] Board`**: Task-only Kanban board (`node_type = 'task'`) with project/stage context,
+    checklist progress, dependency blocker counts, and deadline urgency badges.
+  - **`[2] Tree`**: 65/35 split hierarchy (`Area → Project → Stage → Task`) plus Scope Inspector,
+    fold/expand (`h`/`l`), child creation (`n`), and Scope-to-Board jump (`Enter`).
+  - **`[3] Radar`**: Cross-area active hard deadlines & multi-stage conference pipelines, watched
+    conference updates, and Today & Next 7d Agenda, with Conference Browser (`c`), bind (`b`),
+    re-target (`R`), lock toggle (`L`), change ack (`x`), sync (`s`), and Daily Triage (`t`).
+  - **`[4] Inbox`**: 36/64 split AI draft review queue (`[PIPE]`/`[CLIP]`/`[MANUAL]`,
+    `[LOCAL]`/`[CLOUD]`, `[PARSED]`/`[UNPARSED]`/`[FAILED]`), raw/structured toggle (`r`), area
+    override (`e`), AI parse/re-parse (`p`), transactional accept (`y`/`Enter`), and discard (`d`).
+  - **Global overlays**: Card Detail (`Enter` — interactive checklists, dependencies, `xdg-open`
+    links, inline edits, `C` AI checklist split), AI Decompose (`i` / `Ctrl+K`), Fuzzy Jump (`/` /
+    `Ctrl+P`), Scope filter (`f`), and Help (`?`).
+- **Automated conference monitoring (`ccf-ddl` + custom TOML)**:
+  - Incremental `allconf.yml` sync with `ETag` (`304 Not Modified`) plus local
+    `~/.config/slatui/conferences.toml` support (flat and nested formats).
+  - Accurate `AoE` / timezone conversion, watchlist diff detection (`NEW_EDITION`, `TBD_RESOLVED`,
+    `DEADLINE_MOVED`, `MILESTONE_ADDED`), `locked = 1` protection against upstream overwrites, and
+    lossless one-key project re-targeting (tasks, checklists, and custom milestones preserved).
+- **Linux / Hyprland desktop integration**:
+  - Millisecond-fast `slt waybar` JSON output (all areas or `--area`-filtered).
+  - Deduplicated desktop notifications via `slt notify` (`15m` meetings, `7d`/`3d`/`24h`/`overdue`
+    deadlines, and conference changes).
+  - `slt init-desktop` generates statically inlined `systemd --user` timers/services, Waybar JSONC,
+    and Hyprland Scratchpad (`special:slatui`) configuration templates.
+- **Privacy-first multi-protocol AI (Vercel AI SDK)**:
+  - Supports four protocols: `openai-compatible` (e.g. local Strata `Qwen4-35B` on `127.0.0.1:8184`,
+    llama.cpp, vLLM, Kimi), `anthropic` (Claude), `openai`, and `google` (Gemini).
+  - **Fail-closed privacy routing**: `research`, `life`, `privacy = "private"` nodes, and
+    unspecified free-text CLI inputs (`slt <text>`) strictly require a `trust = "private"` profile
+    and never silently fall back to cloud.
+  - Three-layer structured output pipeline with real-time `<think>...</think>` stream filtering,
+    single corrective retry, fatal network/timeout fast-fail, and lazy-load-safe `GET /models`
+    endpoint probing (`slt doctor --ai`).
+  - Controlled Tool Calling with `smart` / `confirm` / `inbox` write guardrails (no delete tools),
+    read-only `slt ask`, and typo protection so mistyped commands like `slt doctro` never trigger
+    AI.
 
 ## Core Stack
 
-- **Runtime & Bundler**: [Bun](https://bun.sh/) (`bun run` for dev, `bun build --compile` for standalone binary)
+- **Runtime & Bundler**: [Bun](https://bun.sh/) (`bun run` for dev, `bun build --compile` for
+  standalone binary)
 - **TUI**: [OpenTUI](https://opentui.com/) (`@opentui/react` + `@opentui/core`)
 - **Storage**: `bun:sqlite` in WAL mode (`~/.local/share/slatui/slatui.db`)
-- **Conference Sync**: `ccf-ddl` (`allconf.yml`) + local `~/.config/slatui/conferences.toml`
-- **AI**: Vercel AI SDK + Zod structured outputs with local-first privacy routing
+- **Conference Sync**: `ccf-ddl` (`allconf.yml`) + `~/.config/slatui/conferences.toml`
+- **AI**: Vercel AI SDK (`ai`, `@ai-sdk/openai-compatible`, `@ai-sdk/anthropic`, `@ai-sdk/openai`,
+  `@ai-sdk/google`) + Zod
 
 ## Quickstart
 
@@ -16,21 +71,153 @@ Local-first, **Board-first** modern terminal task kanban & conference deadline r
 # Install dependencies
 bun install
 
-# Run CLI / TUI in development
-bun run slt --help
+# Launch interactive TUI in development
 bun run slt
 
-# Typecheck & test
-bun run typecheck
-bun test
+# Inspect CLI help and database health
+bun run slt --help
+bun run slt doctor
+
+# Full verification gate (Biome check + TypeScript + tests)
+bun run check
 
 # Build standalone binary (dist/slt) or install to ~/.local/bin/slt
 bun run build:bin
 bun run install:bin
 ```
 
+## CLI Quick Reference
+
+| Command | Purpose |
+| --- | --- |
+| `slt` | Launch interactive Board-first TUI |
+| `slt add "<text>" [flags]` | Quick-capture task, project, or stage (`#kind @area/proj !prio due: defer: +weekly`) |
+| `slt ls [flags]` | List tasks, projects, or stages (`-a`, `-p`, `--scope`, `-s`, `-k`, `--deferred`, `--json`) |
+| `slt show <#id\|slug>` | Show full details, checklists, dependencies, links, and notes |
+| `slt mv <#id> <status>` | Move status (`backlog` \| `wip` \| `waiting` \| `done`) |
+| `slt done <#id>` | Mark node done (automatically rolls recurring tasks) |
+| `slt undo` | Undo the last reversible action |
+| `slt sync [--force] [--notify]` | Sync `ccf-ddl` and custom `conferences.toml` (optional change alerts) |
+| `slt conf <cmd>` | `list`, `watch`, `unwatch`, `bind`, `retarget`, `changes` |
+| `slt milestone <add\|ls>` | Manage cross-area hard deadlines and milestones |
+| `slt notify [--dry-run] [--json]` | Evaluate and dispatch pending `notify-send` alerts |
+| `slt waybar [--area <keys>]` | Output millisecond Waybar custom module JSON |
+| `slt report [--since 7d] [--area <key>] [--ai]` | Generate deterministic or AI-polished Markdown/JSON report |
+| `slt export [--format md\|json] [-o <path>]` | Export workspace snapshot |
+| `slt init-desktop [--install-systemd] [--print]` | Generate `systemd --user`, Waybar, and Hyprland integration files |
+| `slt ask "<question>"` | Read-only natural-language query (zero write tools) |
+| `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | Natural-language action with controlled write guardrails |
+| `slt ingest [text] [--notify]` | Parse piped/clipboard/manual text into Inbox draft (fail-closed) |
+| `slt triage [--area <key>] [--refresh] [--json]` | Cached daily top-3 focus & warnings |
+| `slt "<natural language>"` | Free-text AI command (defaults to private local profile) |
+| `slt doctor [--ai]` | Check XDG paths, config, SQLite WAL health, and AI endpoints (`GET /models` only) |
+
+## Keybindings Overview
+
+| Scope | Keys | Action |
+| --- | --- | --- |
+| Global | `1` / `2` / `3` / `4` | Switch Board / Tree / Radar / Inbox |
+| Global | `i` / `Ctrl+K` | AI Decompose overlay (`Tab` switches local/cloud in input/error) |
+| Global | `/` / `Ctrl+P` | Fuzzy Jump across nodes & conferences |
+| Global | `u` / `?` / `q` | Undo / Help / Quit |
+| Board | `h` `j` `k` `l` | Navigate columns and cards |
+| Board | `g` | Toggle Area / Status grouping |
+| Board | `Space` / `H` `L` | Cycle status / move card across columns |
+| Board | `a` / `Enter` / `f` | Quick Capture / Detail / Scope filter |
+| Board | `D` / `V` / `A` | Toggle Done / toggle deferred / archive Done |
+| Detail | `j` `k` `Space` / `c` `C` `x` | Checklist nav & toggle / add, AI split, delete |
+| Detail | `s` / `p` / `b` `d` `f` `r` / `l` `o` | Status / priority / inline edits / add & open link |
+| Tree | `h` `l` / `Enter` / `n` / `a` | Fold & expand / Scope or Detail / new child / Quick Capture |
+| Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | Switch pane / browse, unwatch, bind, retarget, lock, ack, sync, triage |
+| Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | Navigate / accept / AI parse / area override / raw toggle / discard |
+
+## Configuration Example (`~/.config/slatui/config.toml`)
+
+Do **not** store raw API keys in `config.toml`; use `api_key_env` or `api_key_cmd`.
+
+```toml
+[general]
+default_area = "research"
+archive_done_after_days = 14
+
+[ui]
+transparent = true
+default_board_group = "area"
+board_wide_cols = 130
+board_medium_cols = 90
+
+[waybar]
+areas = ["all"]
+
+[ai]
+default_privacy = "private"
+default_private_profile = "qwen-local"
+default_cloud_profile = "kimi"
+cli_write_mode = "smart" # smart | confirm | inbox
+max_tool_steps = 5
+timeout_ms = 120000
+
+[ai.routes]
+cli_nl = "qwen-local"
+decompose = "qwen-local"
+ingest = "qwen-local"
+triage = "qwen-local"
+report = "qwen-local"
+
+# Local Strata Qwen4-35B (lazy-load friendly; `slt doctor --ai` never wakes the GPU)
+[ai.profiles.qwen-local]
+protocol = "openai-compatible"
+trust = "private"
+base_url = "http://127.0.0.1:8184/v1"
+model = "qwen4-35b"
+temperature = 0.2
+
+# Cloud providers (explicitly opted into for public areas or via --route cloud / Tab)
+[ai.profiles.kimi]
+protocol = "openai-compatible"
+trust = "cloud"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.5"
+api_key_env = "MOONSHOT_API_KEY"
+
+[ai.profiles.claude]
+protocol = "anthropic"
+trust = "cloud"
+model = "claude-sonnet-4-5"
+api_key_cmd = "secret-tool lookup service anthropic"
+
+[ai.profiles.openai]
+protocol = "openai"
+trust = "cloud"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[ai.profiles.gemini]
+protocol = "google"
+trust = "cloud"
+model = "gemini-2.5-pro"
+api_key_env = "GEMINI_API_KEY"
+```
+
+## Desktop Integration (Arch / Hyprland)
+
+```bash
+# Preview generated templates without writing files
+slt init-desktop --print
+
+# Write systemd --user units, Waybar snippet, and Hyprland config
+slt init-desktop --install-systemd
+```
+
+See the generated `~/.config/slatui/desktop/` files for Waybar styling classes
+(`.critical`, `.warning`, `.normal`, `.idle`) and the `special:slatui` scratchpad rule.
+
 ## Documentation
 
-- [docs/PRD-zh.md](docs/PRD-zh.md) — Product requirements, multi-area Board/Tree/Radar/Inbox views, conference monitoring & roadmap (Simplified Chinese)
-- [docs/ARCHITECTURE-zh.md](docs/ARCHITECTURE-zh.md) — Technical architecture, SQLite schema, sync engine & desktop integration (Simplified Chinese)
-- [docs/AI-DESIGN-zh.md](docs/AI-DESIGN-zh.md) — Universal AI SDK protocols, `slt <natural language>` routing, privacy guardrails & Tool Calling spec (Simplified Chinese)
+- [README-zh.md](README-zh.md) — Simplified Chinese README
+- [docs/PRD-zh.md](docs/PRD-zh.md) — Product requirements, views, conference monitoring & roadmap
+  (Simplified Chinese)
+- [docs/ARCHITECTURE-zh.md](docs/ARCHITECTURE-zh.md) — Technical architecture, SQLite schema, sync
+  engine & desktop integration (Simplified Chinese)
+- [docs/AI-DESIGN-zh.md](docs/AI-DESIGN-zh.md) — Multi-protocol AI SDK design, privacy routing,
+  structured output pipeline & Tool Calling spec (Simplified Chinese)
