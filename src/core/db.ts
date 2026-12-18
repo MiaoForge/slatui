@@ -43,10 +43,7 @@ export function runMigrations(db: Database): number {
     .all();
   const applied = new Set(appliedRows.map((row) => row.version));
 
-  const insertMigration = db.prepare<
-    void,
-    [number, string, string]
-  >(
+  const insertMigration = db.prepare<void, [number, string, string]>(
     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
   );
 
@@ -68,16 +65,12 @@ export function runMigrations(db: Database): number {
 
 export function getSchemaVersion(db: Database): number {
   const row = db
-    .query<{ version: number | null }, []>(
-      "SELECT MAX(version) AS version FROM schema_migrations",
-    )
+    .query<{ version: number | null }, []>("SELECT MAX(version) AS version FROM schema_migrations")
     .get();
   return row?.version ?? 0;
 }
 
 export function getDataVersion(db: Database): number {
-  const row = db
-    .query<{ data_version: number }, []>("PRAGMA data_version;")
-    .get();
+  const row = db.query<{ data_version: number }, []>("PRAGMA data_version;").get();
   return row?.data_version ?? 0;
 }

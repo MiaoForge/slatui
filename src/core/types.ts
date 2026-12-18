@@ -51,27 +51,14 @@ export interface ChecklistItem {
 }
 
 export type MilestonePhase =
-  | "abstract"
-  | "full"
-  | "rebuttal"
-  | "decision"
-  | "camera_ready"
-  | "custom";
+  "abstract" | "full" | "rebuttal" | "decision" | "camera_ready" | "custom";
 
 export type MilestoneStatus = "upcoming" | "done" | "missed" | "skipped";
 
 export type SubmissionStatus =
-  | "target"
-  | "submitted"
-  | "under_review"
-  | "accepted"
-  | "rejected"
-  | "withdrawn";
+  "target" | "submitted" | "under_review" | "accepted" | "rejected" | "withdrawn";
 
 export type ConferenceChangeType =
-  | "NEW_EDITION"
-  | "TBD_RESOLVED"
-  | "DEADLINE_MOVED"
-  | "MILESTONE_ADDED";
+  "NEW_EDITION" | "TBD_RESOLVED" | "DEADLINE_MOVED" | "MILESTONE_ADDED";
 
 export type BoardLayoutMode = "wide" | "medium" | "narrow";

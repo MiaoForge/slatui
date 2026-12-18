@@ -41,7 +41,7 @@ function App({ schemaVersion, dbPath, wideCols, mediumCols, defaultPrivacy }: Ap
         paddingRight={1}
         backgroundColor="#181825"
       >
-        <text fg="#cdd6f4">[1] Board   [2] Tree   [3] Radar   [4] Inbox</text>
+        <text fg="#cdd6f4">{"[1] Board   [2] Tree   [3] Radar   [4] Inbox"}</text>
         <text fg="#89b4fa">Scope: All</text>
         <text fg="#f9e2af">DDL: No active target</text>
       </box>
@@ -67,7 +67,9 @@ function App({ schemaVersion, dbPath, wideCols, mediumCols, defaultPrivacy }: Ap
           <text fg="#cdd6f4">
             Viewport: {width}x{height} ({layoutMode} board mode)
           </text>
-          <text fg="#bac2de">Schema: v{schemaVersion} | DB: {dbPath}</text>
+          <text fg="#bac2de">
+            Schema: v{schemaVersion} | DB: {dbPath}
+          </text>
           <text fg="#a6adc8">Press q or Ctrl+C to exit.</text>
         </box>
       </box>
@@ -82,8 +84,8 @@ function App({ schemaVersion, dbPath, wideCols, mediumCols, defaultPrivacy }: Ap
         paddingRight={1}
         backgroundColor="#181825"
       >
-        <text fg="#a6adc8">1-4:view  q:quit</text>
-        <text fg="#94e2d5">DB:WAL  AI:{defaultPrivacy.toUpperCase()}</text>
+        <text fg="#a6adc8">{"1-4:view  q:quit"}</text>
+        <text fg="#94e2d5">{`DB:WAL  AI:${defaultPrivacy.toUpperCase()}`}</text>
       </box>
     </box>
   );

@@ -41,9 +41,7 @@ describe("core/db", () => {
         "sync_meta",
       ]);
 
-      const fk = db
-        .query<{ foreign_keys: number }, []>("PRAGMA foreign_keys;")
-        .get();
+      const fk = db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys;").get();
       expect(fk?.foreign_keys).toBe(1);
     } finally {
       db.close();

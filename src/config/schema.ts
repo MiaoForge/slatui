@@ -32,10 +32,7 @@ export const ConfigSchema = z.object({
     }),
   sync: z
     .object({
-      ccfddl_url: z
-        .string()
-        .url()
-        .default("https://ccfddl.com/conference/allconf.yml"),
+      ccfddl_url: z.string().url().default("https://ccfddl.com/conference/allconf.yml"),
       auto_sync_interval_hours: z.number().int().min(1).default(24),
       notify_on_conf_change: z.boolean().default(true),
     })

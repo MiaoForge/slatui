@@ -4,6 +4,14 @@
   "description": "Local-first, Board-first TUI task kanban & conference deadline radar for researchers and engineers",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MiaoForge/slatui.git"
+  },
+  "homepage": "https://github.com/MiaoForge/slatui",
+  "bugs": {
+    "url": "https://github.com/MiaoForge/slatui/issues"
+  },
   "bin": {
     "slt": "./src/cli/index.ts"
   },
@@ -11,8 +19,11 @@
     "dev": "bun run src/cli/index.ts",
     "slt": "bun run src/cli/index.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
     "test": "bun test",
-    "check": "bun run typecheck && bun test",
+    "check": "biome check . && bun run typecheck && bun test",
     "build:bin": "bun run scripts/build.ts",
     "install:bin": "bun run scripts/build.ts --install"
   },
@@ -34,6 +45,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/bun": "^1.4.5",
     "@types/react": "^19.3.4",
     "typescript": "^7.1.2"

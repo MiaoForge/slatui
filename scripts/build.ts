@@ -1,14 +1,13 @@
 #!/usr/bin/env bun
-import { mkdir, chmod, copyFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, copyFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
+import { join } from "node:path";
 
 const args = new Set(process.argv.slice(2));
 const shouldInstall = args.has("--install");
 const libc = process.env.SLATUI_LIBC ?? "glibc";
 const target =
-  process.env.SLATUI_TARGET ??
-  (libc === "musl" ? "bun-linux-x64-musl" : "bun-linux-x64");
+  process.env.SLATUI_TARGET ?? (libc === "musl" ? "bun-linux-x64-musl" : "bun-linux-x64");
 
 const outDir = join(process.cwd(), "dist");
 const outFile = join(outDir, "slt");

@@ -23,8 +23,7 @@ export function resolvePaths(env: NodeJS.ProcessEnv = process.env): SlatuiPaths 
   return {
     configDir,
     configFile: env.SLATUI_CONFIG || join(configDir, "config.toml"),
-    customConferencesFile:
-      env.SLATUI_CUSTOM_CONFS || join(configDir, "conferences.toml"),
+    customConferencesFile: env.SLATUI_CUSTOM_CONFS || join(configDir, "conferences.toml"),
     dataDir,
     dbFile: join(dataDir, "slatui.db"),
     cacheDir,

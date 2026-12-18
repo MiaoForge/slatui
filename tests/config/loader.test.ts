@@ -32,9 +32,7 @@ describe("config/loader", () => {
       expect(loaded.config.ai.default_privacy).toBe("private");
       expect(loaded.config.ui.board_wide_cols).toBe(130);
       expect(loaded.config.ui.board_medium_cols).toBe(90);
-      expect(loaded.config.sync.ccfddl_url).toBe(
-        "https://ccfddl.com/conference/allconf.yml",
-      );
+      expect(loaded.config.sync.ccfddl_url).toBe("https://ccfddl.com/conference/allconf.yml");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

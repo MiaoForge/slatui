@@ -91,7 +91,7 @@ Maintain explicit module boundaries and one-way dependencies:
 - Verification workflow:
   1. Run targeted tests first: `bun test <file-path>`.
   2. Run the repository check suite before handoff or commit: `bun run check`
-     (`tsc --noEmit` + `bun test`).
+     (`biome check` + `tsc --noEmit` + `bun test`).
   3. Whenever dependencies, `scripts/build.ts`, migrations, or OpenTUI imports
      change, also verify `bun run build:bin` and smoke-test `./dist/slt doctor`
      against a temporary `SLATUI_DATA_DIR`.
