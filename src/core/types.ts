@@ -115,6 +115,91 @@ export type SubmissionStatus =
 export type ConferenceChangeType =
   "NEW_EDITION" | "TBD_RESOLVED" | "DEADLINE_MOVED" | "MILESTONE_ADDED";
 
+export type ConferenceSource = "ccfddl" | "custom";
+
+export interface ConferenceCatalogRecord {
+  id: string;
+  source: ConferenceSource;
+  conf_key: string;
+  title: string;
+  description: string;
+  sub: string;
+  rank_ccf: string | null;
+  rank_core: string | null;
+  rank_thcpl: string | null;
+  year: number;
+  edition_id: string;
+  round_key: string;
+  round_label: string;
+  timezone: string;
+  abstract_at: string | null;
+  deadline_at: string | null;
+  rebuttal_at: string | null;
+  decision_at: string | null;
+  is_tbd: boolean;
+  date_text: string;
+  place: string;
+  link: string;
+  raw_hash: string;
+  synced_at: string;
+}
+
+export interface ConferenceWatchRecord {
+  conf_key: string;
+  notify_on_change: boolean;
+  pinned: boolean;
+  created_at: string;
+}
+
+export interface ConferenceChangeRecord {
+  id: string;
+  conf_key: string;
+  catalog_id: string;
+  change_type: ConferenceChangeType;
+  summary: string;
+  old_value: string | null;
+  new_value: string | null;
+  acknowledged: boolean;
+  detected_at: string;
+}
+
+export interface WatchedConferenceSummary {
+  watch: ConferenceWatchRecord;
+  catalog: ConferenceCatalogRecord | null;
+  unacknowledged_changes: number;
+  latest_change_summary: string | null;
+  bound_project_slugs: string[];
+}
+
+export interface ProjectSubmissionRecord {
+  id: string;
+  project_id: string;
+  catalog_id: string | null;
+  venue_label: string;
+  status: SubmissionStatus;
+  is_active: boolean;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MilestoneRecord {
+  id: string;
+  area_key: string;
+  project_id: string | null;
+  submission_id: string | null;
+  venue: string;
+  phase: MilestonePhase;
+  label: string;
+  deadline_at: string;
+  timezone: string;
+  source: "conference" | "custom";
+  locked: boolean;
+  status: MilestoneStatus;
+  created_at: string;
+  updated_at: string;
+}
+
 export type InboxParseState = "parsed" | "unparsed" | "failed";
 
 export type BoardGroupMode = "area" | "status";

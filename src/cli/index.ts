@@ -3,9 +3,12 @@ import pkg from "../../package.json";
 import { loadConfig } from "../config/loader.ts";
 import { getDataVersion, getSchemaVersion, openDatabase } from "../core/db.ts";
 import { runAddCommand } from "./commands/add.ts";
+import { runConfCommand } from "./commands/conf.ts";
 import { runLsCommand } from "./commands/ls.ts";
+import { runMilestoneCommand } from "./commands/milestone.ts";
 import { runDoneCommand, runMvCommand, runUndoCommand } from "./commands/move.ts";
 import { runShowCommand } from "./commands/show.ts";
+import { runSyncCommand } from "./commands/sync.ts";
 
 const HELP_TEXT = `slatui (slt) v${pkg.version} — Board-first TUI task kanban & conference radar
 
@@ -17,12 +20,15 @@ Usage:
   slt mv <#id> <status>      Move node status (backlog|wip|waiting|done)
   slt done <#id>             Mark node done (rolls recurring tasks automatically)
   slt undo                   Undo the last reversible action
+  slt sync [--force]         Sync ccf-ddl and custom conferences
+  slt conf <cmd>             Manage conferences (list|watch|unwatch|bind|retarget|changes)
+  slt milestone <add|ls>     Manage cross-area hard deadlines & milestones
   slt doctor                 Verify paths, config, and SQLite WAL database health
   slt --version, -v          Show version
   slt --help, -h             Show this help message
 
-Planned subcommands (Phase 2–4):
-  sync, conf, notify, waybar, report, export, ingest, triage, init-desktop, ask, do
+Planned subcommands (Phase 3–4):
+  notify, waybar, report, export, ingest, triage, init-desktop, ask, do
 `;
 
 function runDoctor(): void {
@@ -100,6 +106,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
       case "undo":
         runUndoCommand(rest);
+        return;
+
+      case "sync":
+        await runSyncCommand(rest);
+        return;
+
+      case "conf":
+        runConfCommand(rest);
+        return;
+
+      case "milestone":
+        runMilestoneCommand(rest);
         return;
 
       default:

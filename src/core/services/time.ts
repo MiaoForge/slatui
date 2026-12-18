@@ -232,3 +232,96 @@ export function advanceByRecurrence(iso: string, recurrence: RecurrenceRule): st
     }
   }
 }
+
+const CONF_TZ_ABBR_OFFSETS: Record<string, number> = {
+  AOE: -12 * 60,
+  UTC: 0,
+  GMT: 0,
+  PT: -8 * 60,
+  PST: -8 * 60,
+  PDT: -7 * 60,
+  ET: -5 * 60,
+  EST: -5 * 60,
+  EDT: -4 * 60,
+  CET: 1 * 60,
+  CEST: 2 * 60,
+  JST: 9 * 60,
+  KST: 9 * 60,
+  BST: 1 * 60,
+  IST: 5 * 60 + 30,
+};
+
+const CONF_TZ_OFFSET_RE = /^(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$/i;
+const CONF_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/;
+
+function resolveTimezoneOffsetMinutes(timezone: string | null | undefined): number | null {
+  const raw = timezone?.trim();
+  if (!raw) {
+    return -12 * 60; // Default to AoE per ccf-ddl convention.
+  }
+
+  const upper = raw.toUpperCase();
+  const abbr = CONF_TZ_ABBR_OFFSETS[upper];
+  if (abbr !== undefined) {
+    return abbr;
+  }
+
+  const match = CONF_TZ_OFFSET_RE.exec(raw);
+  if (match) {
+    const sign = match[1] === "-" ? -1 : 1;
+    const hours = Number(match[2]);
+    const mins = match[3] ? Number(match[3]) : 0;
+    if (hours > 14 || mins > 59) {
+      return null;
+    }
+    return sign * (hours * 60 + mins);
+  }
+
+  return null;
+}
+
+export function parseConferenceDeadline(
+  rawDate: string | null | undefined,
+  timezone?: string | null,
+): string | null {
+  const input = rawDate?.trim();
+  if (!input || input.toUpperCase() === "TBD") {
+    return null;
+  }
+
+  if (ISO_WITH_TZ_RE.test(input)) {
+    const parsed = new Date(input);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  const match = CONF_DATETIME_RE.exec(input);
+  if (!match) {
+    return null;
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hasTime = match[4] !== undefined;
+  const hour = hasTime ? Number(match[4]) : 23;
+  const minute = hasTime ? Number(match[5]) : 59;
+  const second = match[6] !== undefined ? Number(match[6]) : hasTime ? 0 : 59;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInUtcMonth(year, month - 1) ||
+    !isValidClock(hour, minute, second)
+  ) {
+    return null;
+  }
+
+  const offsetMinutes = resolveTimezoneOffsetMinutes(timezone);
+  if (offsetMinutes === null) {
+    return null;
+  }
+
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, 0) - offsetMinutes * 60_000;
+  return new Date(utcMs).toISOString();
+}

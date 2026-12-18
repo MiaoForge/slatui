@@ -4,6 +4,7 @@ import {
   formatCountdown,
   formatLocalDateTime,
   formatWaitingDuration,
+  parseConferenceDeadline,
   parseTimeInput,
 } from "../../src/core/services/time.ts";
 
@@ -106,5 +107,28 @@ describe("core/services/time", () => {
     expect(advanceByRecurrence("2024-02-29T09:00:00.000Z", "yearly")).toBe(
       "2025-02-28T09:00:00.000Z",
     );
+  });
+
+  test("parseConferenceDeadline handles AoE cross-day, offsets, abbreviations, defaults, and TBD", () => {
+    expect(parseConferenceDeadline("TBD", "AoE")).toBeNull();
+    expect(parseConferenceDeadline("", "AoE")).toBeNull();
+    expect(parseConferenceDeadline(null, "AoE")).toBeNull();
+
+    // AoE cross-day exact check
+    expect(parseConferenceDeadline("2026-11-15 23:59:59", "AoE")).toBe("2026-11-16T11:59:59.000Z");
+    // Date-only defaults to 23:59:59 in AoE when timezone omitted
+    expect(parseConferenceDeadline("2026-11-15")).toBe("2026-11-16T11:59:59.000Z");
+    // HH:mm without seconds
+    expect(parseConferenceDeadline("2026-11-15 17:00", "UTC-8")).toBe("2026-11-16T01:00:00.000Z");
+    // UTC+H:MM offset
+    expect(parseConferenceDeadline("2026-06-01 12:00:00", "UTC+5:30")).toBe(
+      "2026-06-01T06:30:00.000Z",
+    );
+    // GMT and common abbreviations
+    expect(parseConferenceDeadline("2026-06-01 12:00:00", "GMT+8")).toBe(
+      "2026-06-01T04:00:00.000Z",
+    );
+    expect(parseConferenceDeadline("2026-06-01 12:00:00", "PDT")).toBe("2026-06-01T19:00:00.000Z");
+    expect(parseConferenceDeadline("2026-06-01 12:00:00", "JST")).toBe("2026-06-01T03:00:00.000Z");
   });
 });
