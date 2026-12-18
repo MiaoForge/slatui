@@ -1,0 +1,339 @@
+# slatui (`slt`) AI 能力与架构设计规范
+
+本文档配套 [PRD-zh.md](./PRD-zh.md) 与 [ARCHITECTURE-zh.md](./ARCHITECTURE-zh.md)，详细定义 `slatui` 的通用 AI SDK 接入、多协议 Profile 配置、`slt <自然语言>` CLI 直通设计、隐私路由护栏、Tool Calling 清单、Zod 输出契约及本地模型容错方案。
+
+---
+
+## 1. 设计目标与 6 大高频场景
+
+### 1.1 设计原则
+
+1. **Task-Graph Native，不做通用聊天窗**：`slatui` 不内置长对话侧边栏；AI 的唯一职责是把自然语言、CFP、邮件、审稿意见、GitHub 讨论或生活备忘，转化为**结构化任务操作（录入/归类/拆解/更新）**或**基于真实数据库的精准问答与聚焦建议**。
+2. **协议级通用，零手写适配**：完全基于 **Vercel AI SDK** 官方协议适配器接入模型，无论本机 `Qwen4 35B`（`llama.cpp` / `vLLM` / `Ollama`）、实验室服务器还是云端 `Kimi` / `Claude` / `OpenAI` / `Gemini`，仅改 `config.toml` 即可切换。
+3. **免进 TUI 的自然语言直通**：在终端直接输入 `slt <一句话>` 即可完成自动分类建卡、更新卡片状态或直接输出 DDL / 进展问答；同时保留毫秒级确定性子命令（`slt ls` / `slt add` / `slt waybar` 等），互不干扰。
+4. **默认私有（Fail-Closed）与安全可撤**：自由文本及 `research`/`life` 领域默认强制路由至私有模型，永不静默降级至云端；AI 绝不拥有删除权限，所有写入均进 `activity_logs`，随时可用 `slt undo` 撤回。
+5. **严格懒加载**：AI SDK 与协议包仅在调用 AI 功能时动态 `import()`，不增加常规 CLI / Waybar / TUI 启动延迟。
+
+### 1.2 核心 AI 场景矩阵
+
+| 场景 | 触发入口 | 核心能力 | 写入/输出去向 |
+| :--- | :--- | :--- | :--- |
+| **1. CLI 自然语言直通** | `slt <一句话>` / `slt ask` / `slt do` | 自动判断记事/更新卡片或查询/总结问答，免进 TUI | 只读流式输出；写操作按 `cli_write_mode` 落盘或进 Inbox（支持 `slt undo`） |
+| **2. TUI 全局结构化拆解** | 任意页 `i` 或 `Ctrl+K` | 贴想法/CFP/审稿意见/Issue 讨论，匹配已有项目拆成卡片与里程碑 | 浮窗 Zod 预览后回车直推 Board 或 `Ctrl+I` 进 Inbox |
+| **3. 无感后台摄入** | `wl-paste \| slt ingest --notify`（Hyprland 快捷键/管道） | 后台提取 Action Items，离线时原文先落盘 `unparsed` 不丢数据 | 异步写入 `[4] Inbox`，`notify-send` 提示审查 |
+| **4. 每日聚焦与风险预警** | Radar 按 `t` / `slt triage` | 综合全领域硬 DDL × 剩余任务、今日日程、WIP 与 Waiting 天数 | 输出当日 Top 3 聚焦（可回车跳卡）+ 催办预警（按日缓存） |
+| **5. 单卡拆子清单** | Card Detail 浮窗按 `C` | 根据单卡标题与备注生成 3–6 条具体可勾选步骤 | 预览确认后追加至该卡 `checklists` |
+| **6. 周报 / 组会汇报润色** | `slt report --area research --ai` | 将确定性流水润色为可直接粘贴的组会/周报总结（支持 `--lang zh\|en`） | 遵守对应 Area 隐私路由，流式输出 Markdown |
+
+---
+
+## 2. 通用 AI SDK 与多协议 Profile 配置
+
+### 2.1 SDK 选型与协议覆盖
+
+核心使用 `ai` + `zod` + 4 个官方协议适配器，覆盖全部主流本地与云端服务：
+
+| 配置 `protocol` | 依赖包 | 适用服务示例 |
+| :--- | :--- | :--- |
+| **`openai-compatible`** | `@ai-sdk/openai-compatible` | 本机/内网 **Qwen4 35B**（`llama.cpp`、`vLLM`、`Ollama`、`SGLang`、`LM Studio`）、**Kimi (Moonshot)**、DeepSeek、DashScope、SiliconFlow、OpenRouter、任意 OpenAI 兼容中转 |
+| **`anthropic`** | `@ai-sdk/anthropic` | 原生 Claude，以及提供 Anthropic 协议端点的第三方服务（如 Kimi / DeepSeek / 中转服务的 Anthropic 兼容端） |
+| **`openai`** | `@ai-sdk/openai` | 原生 OpenAI API |
+| **`google`** | `@ai-sdk/google` | 原生 Google Gemini API |
+
+### 2.2 `config.toml` 的 `[ai]` 完整配置规范
+
+每个 Profile 显式声明 `protocol` 与 `trust`（`"private"` = 本地或受信任自托管节点；`"cloud"` = 第三方云端 API）。配置文件**禁止存放明文 API Key**，仅允许通过 `api_key_env` 或 `api_key_cmd` 获取：
+
+```toml
+[ai]
+default_privacy = "private"            # 兜底策略
+default_private_profile = "qwen-local"
+default_cloud_profile = "kimi"
+cli_write_mode = "smart"               # smart | confirm | inbox
+max_tool_steps = 5                     # 单次对话最大工具调用步数上限
+timeout_ms = 45000                     # 单次请求超时（支持 Esc / Ctrl+C 随时取消）
+
+# 可按任务场景覆写所用 Profile（同样受隐私护栏校验）
+[ai.routes]
+cli_nl = "qwen-local"
+decompose = "qwen-local"
+ingest = "qwen-local"
+triage = "qwen-local"
+report = "qwen-local"
+
+# 1. 本机大模型（如 Qwen4 35B via llama.cpp / vLLM / Ollama）
+[ai.profiles.qwen-local]
+protocol = "openai-compatible"
+trust = "private"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen4-35b"
+temperature = 0.2
+
+# 2. 实验室自托管 GPU 节点（非 localhost 但数据不出组，可标为 private）
+[ai.profiles.lab-vllm]
+protocol = "openai-compatible"
+trust = "private"
+base_url = "http://10.10.0.5:8000/v1"
+model = "qwen4-35b-instruct"
+api_key_env = "LAB_VLLM_KEY"
+
+# 3. Kimi (Moonshot) — OpenAI 兼容协议（或按端点改为 protocol = "anthropic"）
+[ai.profiles.kimi]
+protocol = "openai-compatible"
+trust = "cloud"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.5"
+api_key_env = "MOONSHOT_API_KEY"
+
+# 4. Claude（Anthropic 协议）
+[ai.profiles.claude]
+protocol = "anthropic"
+trust = "cloud"
+model = "claude-sonnet-4-5"
+api_key_cmd = "secret-tool lookup service anthropic"
+
+# 5. Gemini（Google 协议）
+[ai.profiles.gemini]
+protocol = "google"
+trust = "cloud"
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+```
+
+---
+
+## 3. `slt <自然语言>` CLI 分发与意图路由
+
+### 3.1 CLI 三层入口与防误触规则
+
+```mermaid
+flowchart TD
+    A["slt <argv>"] --> B{"无参数?"}
+    B -- 是 --> C["动态 import src/tui (启动看板)"]
+    B -- 否 --> D{"首词是保留子命令?"}
+    D -- 是 --> E["确定性快路径 (毫秒级, 不加载 AI SDK)"]
+    D -- 否 --> F{"单词纯 ASCII 且与保留子命令编辑距离 <= 2?"}
+    F -- 是 --> G["Typo 拦截提示: Did you mean ...?"]
+    F -- 否 --> H["动态 import src/ai (自然语言意图路由器)"]
+    H --> I{"显式 slt ask?"}
+    I -- 是 --> J["仅注入 Read Tools (流式输出信息, 绝不写库)"]
+    I -- 否 --> K["注入 Read + 受控 Write Tools"]
+    K --> L{"AI 判断意图"}
+    L -- 查询/总结 --> M["调用只读工具 -> 终端流式输出答案"]
+    L -- 建卡/更新/拆解 --> N["通过 cli_write_mode 策略校验并执行"]
+```
+
+- **保留子命令表**：`add`, `ls`, `list`, `show`, `mv`, `move`, `done`, `undo`, `sync`, `conf`, `notify`, `waybar`, `report`, `export`, `ingest`, `triage`, `init-desktop`, `doctor`, `ask`, `do`, `help`。
+- **防打错字误调 AI**：像 `slt doctro`、`slt syncc`、`slt wyabar` 这类单个纯英文词且接近保留子命令的输入，直接报错建议正确命令，绝不误建一条名为 `"doctro"` 的任务。
+- **显式兜底入口**：
+  - `slt ask "<问题>"`：强制**只读问答**，绝不向模型暴露任何写工具；
+  - `slt do "<指令>"`：强制走 AI（适用于句首恰好撞上保留字的情况，例如 `slt do "add a checklist to cvpr paper"`）；
+  - `slt add "<语法>"`：100% 确定性无 AI 毫秒快录。
+
+### 3.2 典型使用体验示例
+
+**A. 随手记事与状态更新（Write Intent）**
+
+```bash
+$ slt 下周三前补完 cvpr 消融实验，还要画一个显存对比图
+✓ Added #34 [Research / @cvpr27] 补完消融实验并画显存对比图
+  kind: exp · prio: high · due: 2026-12-23 · checklist: 2 items
+  route: private (qwen-local) · revert: `slt undo`
+
+$ slt 房租下周一续签，记得带身份证和旧合同
+✓ Added #35 [Life] 续签房租合同
+  kind: errand · prio: high · due: 2026-12-21 · checklist: 2 items
+  route: private (qwen-local) · revert: `slt undo`
+
+$ slt llvm 那个 clang lexer pr 现在卡在等 reviewer 回复
+✓ Updated #18 [OSS / @llvm] Address Clang Lexer PR review
+  status: in_progress -> waiting · blocker: "等 reviewer 回复"
+  route: private (qwen-local) · revert: `slt undo`
+```
+
+**B. 直接问答与信息输出（Read / Query Intent）**
+
+```bash
+$ slt 这周还有哪些硬 ddl？
+[qwen-local · read-only]
+1. [LIFE] Apartment Lease Renewal — 剩 2d (2026-12-21) · 2 项未勾 (#25)
+2. [RES]  CVPR '27 Full Paper      — 剩 12d (Nov 15 AoE) · 4 卡未完 (@cvpr27)
+3. [OSS]  slatui v0.1 Release      — 剩 19d (2027-01-08) · 6 卡未完 (@slatui)
+
+$ slt 帮我总结一下这周科研进展，准备开组会
+[qwen-local · research-only]
+## 本周科研进展 (Dec 12 – Dec 19)
+- 已完成：#09 Baseline PSNR 对比表、#08 清理 Mesh 数据加载器
+- 进行中：#12 SparseGS 消融实验 (2/5)、#15 不透明度剪枝调度 (1/3)
+- 阻塞中：#14 等待 4xA100 节点排队 (已等 2d)
+```
+
+### 3.3 `cli_write_mode` 写入安全策略
+
+| 模式 | 单条明确建卡 / 状态更新 | 多卡拆解（≥3 张） / 新建 Project / 批量修改 | 非 TTY（管道 / 快捷键后台） |
+| :--- | :--- | :--- | :--- |
+| **`smart`** *(默认)* | 直接事务落盘 + 清晰回显 + `slt undo` 提示 | 终端渲染结构化预览，交互提示 `[Y/n/i(进Inbox)]` | 自动写入 `[4] Inbox` 等待审查 |
+| **`confirm`** | 终端渲染预览，提示 `[Y/n/i]` 确认 | 终端渲染预览，提示 `[Y/n/i]` 确认 | 自动写入 `[4] Inbox` |
+| **`inbox`** | 全部写入 `[4] Inbox` | 全部写入 `[4] Inbox` | 自动写入 `[4] Inbox` |
+
+---
+
+## 4. 隐私路由决策链与 Fail-Closed 护栏
+
+### 4.1 隐私继承与判定顺序
+
+```text
+1. 显式覆盖：CLI `--route local|cloud` / `--profile <name>`，或 TUI `Ctrl+K` 手动按 `Tab` 切换
+2. 目标项目/节点：`target_node.privacy`（若能确定目标项目）
+3. 所属领域：`areas[area_key].default_privacy`（默认 research/life = private, oss = public）
+4. 全局兜底：`config.ai.default_privacy`（默认 "private"）
+```
+
+**自由文本 `slt <text>` 特殊保护**：在送往模型解析之前，程序尚未解析出内容归属哪个领域，因此**未显式传 `--route cloud` 或 `--area oss` 的自由文本一律视为 `private`**，强制走 `trust = "private"` 的本地/自托管 Profile（例如本机 Qwen4 35B）。
+
+### 4.2 Fail-Closed 失败处理矩阵
+
+| 入口 | 当 `private` 请求遇到私有模型不可达/超时 | 是否允许回退云端 |
+| :--- | :--- | :--- |
+| `slt <text>` / `slt ask` / `slt triage` | 立即打印清晰错误（含 `base_url` 与排查提示 `slt doctor --ai`），返回非零退出码 | **严禁** |
+| TUI `Ctrl+K` / 单卡拆清单 | 浮窗红字报错并提示“私密数据拒绝发往云端；若确认内容公开可按 `Tab` 显式切云端” | **严禁自动回退** |
+| `wl-paste \| slt ingest --notify` | 将原文安全存入 `inbox_drafts (parse_state = 'unparsed')` 并弹窗提示“本地模型离线，原文已暂存 Inbox” | **严禁** |
+
+---
+
+## 5. 受控 Tool Calling 清单
+
+所有工具均通过 Vercel AI SDK 的 `tool({ description, inputSchema, execute })` 注册，底层直接调用 `src/core/repos/*`，不重复拼 SQL。
+
+### 5.1 只读工具（Read Tools）
+
+| 工具名 | 职责 | 关键入参 |
+| :--- | :--- | :--- |
+| `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
+| `query_tasks` | 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `status?`, `kind?`, `include_deferred?`, `search?`, `limit?` |
+| `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
+| `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
+| `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
+| `query_agenda` | 查询今日及未来 N 天日程、周期事项与延后浮现项 | `days?`, `area_key?` |
+| `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
+
+### 5.2 受控写工具（Write Tools，仅写意图可用）
+
+**安全红线：绝不暴露 `delete_node` 或批量删除工具；所有写工具经过 `cli_write_mode` 拦截层。**
+
+| 工具名 | 职责 | 事务与审计 |
+| :--- | :--- | :--- |
+| `propose_create_tasks` | 提出创建 1~N 张卡片（含 `area_key`、`target_project_ref?`、`target_stage_ref?`、`kind`、`priority`、`due_at?`、`defer_until?`、`external_ref?`、`recurrence?`、`checklist[]`） | 事务落盘 + `activity_logs (actor: "ai")` |
+| `propose_update_task` | 修改已有卡片的状态、阻塞原因、截止/延后时间、优先级或追加子清单 | 事务落盘 + `before` 快照支持 `slt undo` |
+| `propose_create_milestone` | 新增跨领域硬截止里程碑（如发版日、续签日、自定义论文节点） | 事务落盘 + 记录日志 |
+| `propose_create_project` | 仅当现有项目均不匹配时提出新建项目 | `smart` 模式下强制确认或进 Inbox |
+
+---
+
+## 6. 核心 Zod Structured Output 契约
+
+用于 `Ctrl+K` 浮窗、`slt ingest`、Daily Triage 与单卡拆子清单等确定性结构化输出场景：
+
+```ts
+// 1. Decompose / Ingest 草稿契约（存入 inbox_drafts.parsed_payload_json）
+export const DraftTaskSchema = z.object({
+  title: z.string().min(1),
+  area_key: z.string().min(1),
+  target_project_ref: z.string().nullable().default(null), // 优先复用已有项目 slug/id
+  target_stage_title: z.string().nullable().default(null),
+  kind: z.string().default("misc"),
+  priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
+  status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
+  due_at: z.string().nullable().default(null),             // ISO8601 或相对表达
+  defer_until: z.string().nullable().default(null),
+  external_ref: z.string().nullable().default(null),
+  recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().default(null),
+  blocker_note: z.string().nullable().default(null),
+  notes: z.string().default(""),
+  checklist: z.array(z.string().min(1)).default([]),
+});
+
+export const DraftMilestoneSchema = z.object({
+  area_key: z.string().min(1),
+  target_project_ref: z.string().nullable().default(null),
+  venue: z.string().min(1),
+  phase: z.enum(["abstract", "full", "rebuttal", "decision", "camera_ready", "release", "deadline", "custom"]),
+  deadline_at: z.string().min(1),
+  timezone: z.string().default("local"),
+});
+
+export const DecomposeDraftSchema = z.object({
+  summary: z.string().min(1),
+  suggested_area: z.string().min(1),
+  create_project: z.object({
+    area_key: z.string().min(1),
+    slug: z.string().min(1),
+    title: z.string().min(1),
+  }).nullable().default(null),
+  tasks: z.array(DraftTaskSchema).default([]),
+  milestones: z.array(DraftMilestoneSchema).default([]),
+});
+
+// 2. Daily Triage 契约（按日缓存）
+export const DailyTriageSchema = z.object({
+  top_focus: z.array(z.object({
+    seq_id: z.number().int().positive(),
+    reason: z.string().min(1),
+    next_action: z.string().min(1),
+  })).max(3),
+  warnings: z.array(z.object({
+    severity: z.enum(["critical", "warning", "info"]),
+    area_key: z.string(),
+    message: z.string().min(1),
+    seq_id: z.number().int().positive().nullable().default(null),
+  })).max(5),
+});
+
+// 3. 单卡智能拆子清单契约（Card Detail 按 C）
+export const ChecklistSplitSchema = z.object({
+  items: z.array(z.string().min(1)).min(1).max(8),
+});
+```
+
+---
+
+## 7. 上下文骨架注入与 Token 预算
+
+每次调用 AI 前，由 `src/ai/context.ts` 构造一份控制在 **~350–500 tokens** 的轻量工作区骨架注入 System Prompt（包含当前本机日期与时区，确保“下周三 / 明天”时间换算精准）：
+
+- **当前时间**：`Now: 2026-12-19 (Sat) 02:14 UTC+8`
+- **Areas**：`research (private) | oss (public) | life (private)`
+- **活跃 Projects & Stages**：仅列 `{ slug, area, title, next_ddl, stages[] }`
+- **关注会议**：`CVPR '27 (12d), SIGGRAPH (34d), ICCV '27 (88d)...`
+- **可用 Kinds**：`paper, exp, meet, read, pr, issue, review, release, code, doc, errand, finance, health, trip, misc`
+
+这样本地 35B 模型在单轮 prefill 阶段延迟极低，同时几乎不会重复造已有项目名。
+
+---
+
+## 8. 本地模型容错、离线入箱与健康诊断
+
+### 8.1 三层结构化输出容错管线（适配本地与推理模型）
+1. **Layer 1（原生模式）**：调用 Vercel AI SDK 原生 `Output.object({ schema })` / Tool Calling。
+2. **Layer 2（文本提取降级）**：当某些本地 OpenAI 兼容服务端不完全支持 strict JSON Schema 时，自动降级为 `generateText` → **正则剥离 `<think>...</think>` 思考过程**（原生兼容 Qwen / DeepSeek 推理输出）→ 提取最外层 JSON 代码块 → `zod.safeParse()`。
+3. **Layer 3（单次纠错重试）**：若 Zod 校验失败，将精简字段错误拼成 1 条纠正消息重试 **1 次**；仍失败则返回明确解析错误并保留原文，绝不静默丢弃。
+
+### 8.2 异步体验与取消
+- 问答类命令（`slt <问题>` / `slt ask` / `slt report --ai`）采用 `streamText` 流式输出到终端，首字延迟低；
+- 所有 AI 调用透传 `AbortController`：TUI 按 `Esc`、CLI 按 `Ctrl+C` 立即中断 HTTP 请求并释放资源；
+- `inbox_drafts` 增设 `parse_state`（`'parsed' | 'unparsed' | 'failed'`）字段，支持离线先存原文、联网或启动本地模型后在 `[4] Inbox` 按 `p` 补解析。
+
+### 8.3 健康诊断命令：`slt doctor --ai`
+- 逐一检查配置的 Profile（验证环境变量 / `api_key_cmd` 是否存在、尝试向 `base_url` 发轻量探测请求、汇报首字节延迟与 `trust` 档位），快速定位本地服务未启动或端口错误。
+
+---
+
+## 9. 离线确定性测试策略
+
+- 通过依赖注入将 Vercel AI SDK 的 `LanguageModel` 工厂抽象在 `src/ai/router.ts`，单测全部注入内存 Mock Model，**0 真实网络请求**；
+- 必测回归集：
+  1. **隐私路由红线**：`research`/`life` 与自由文本 `slt <text>` 在私有模型缺失时必须抛错，绝不路由至 `trust = "cloud"`；
+  2. **Typo 防误触**：`slt doctro` / `slt syncc` 命中拼写提示，绝不触发 AI；`slt 明天交房租` / `slt what is due this week` 正常进入 AI 分发；
+  3. **Write Mode 护栏**：验证 `smart` 模式下单卡直写并可 `slt undo`、≥3 张卡/建项目/非 TTY 触发确认或转存 `Inbox`；`slt ask` 绝不注册写工具；
+  4. **本地推理模型容错**：含 `<think>...</think>` 包裹的 JSON、带多余 markdown 围栏的 JSON、首轮字段缺漏经 1 次重试修复后通过 Zod 校验；
+  5. **离线降级入箱**：私有模型连接失败时 `slt ingest` 将原文以 `parse_state = 'unparsed'` 安全写入 `inbox_drafts`。

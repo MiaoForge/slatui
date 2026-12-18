@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Local database & runtime state
+*.db
+*.db-shm
+*.db-wal
+.slatui/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+
+# Coverage
+coverage/
