@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { loadConfig } from "../../config/loader.ts";
 import { openDatabase } from "../../core/db.ts";
+import { dispatchPendingNotifications } from "../../integrations/notify.ts";
 import { syncConferences } from "../../sync/engine.ts";
 
 export async function runSyncCommand(argv: string[]): Promise<void> {
@@ -9,6 +10,7 @@ export async function runSyncCommand(argv: string[]): Promise<void> {
     allowPositionals: false,
     options: {
       force: { type: "boolean", default: false },
+      notify: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
   });
@@ -23,8 +25,14 @@ export async function runSyncCommand(argv: string[]): Promise<void> {
       force: values.force,
     });
 
+    const notifyReport = values.notify
+      ? dispatchPendingNotifications(db, config, { targetTypes: ["conf_change"] })
+      : null;
+
     if (values.json) {
-      console.log(JSON.stringify(report, null, 2));
+      console.log(
+        JSON.stringify(notifyReport ? { ...report, notifications: notifyReport } : report, null, 2),
+      );
       return;
     }
 
@@ -43,6 +51,11 @@ export async function runSyncCommand(argv: string[]): Promise<void> {
     }
     for (const change of report.changes) {
       console.log(`  [${change.change_type}] ${change.summary}`);
+    }
+    if (notifyReport) {
+      console.log(
+        `  notifications: ${notifyReport.sent.length} sent, ${notifyReport.failed.length} failed`,
+      );
     }
   } finally {
     db.close();

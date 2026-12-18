@@ -4,11 +4,16 @@ import { loadConfig } from "../config/loader.ts";
 import { getDataVersion, getSchemaVersion, openDatabase } from "../core/db.ts";
 import { runAddCommand } from "./commands/add.ts";
 import { runConfCommand } from "./commands/conf.ts";
+import { runExportCommand } from "./commands/export.ts";
+import { runInitDesktopCommand } from "./commands/init-desktop.ts";
 import { runLsCommand } from "./commands/ls.ts";
 import { runMilestoneCommand } from "./commands/milestone.ts";
 import { runDoneCommand, runMvCommand, runUndoCommand } from "./commands/move.ts";
+import { runNotifyCommand } from "./commands/notify.ts";
+import { runReportCommand } from "./commands/report.ts";
 import { runShowCommand } from "./commands/show.ts";
 import { runSyncCommand } from "./commands/sync.ts";
+import { runWaybarCommand } from "./commands/waybar.ts";
 
 const HELP_TEXT = `slatui (slt) v${pkg.version} — Board-first TUI task kanban & conference radar
 
@@ -20,15 +25,20 @@ Usage:
   slt mv <#id> <status>      Move node status (backlog|wip|waiting|done)
   slt done <#id>             Mark node done (rolls recurring tasks automatically)
   slt undo                   Undo the last reversible action
-  slt sync [--force]         Sync ccf-ddl and custom conferences
+  slt sync [--force] [--notify] Sync ccf-ddl and custom conferences
   slt conf <cmd>             Manage conferences (list|watch|unwatch|bind|retarget|changes)
   slt milestone <add|ls>     Manage cross-area hard deadlines & milestones
+  slt notify [--dry-run]     Dispatch pending desktop notifications
+  slt waybar [--area <keys>] Output Waybar custom module JSON
+  slt report [flags]         Generate Markdown/JSON progress report
+  slt export [flags]         Export full workspace snapshot (md|json)
+  slt init-desktop [flags]   Generate systemd/Waybar/Hyprland integration configs
   slt doctor                 Verify paths, config, and SQLite WAL database health
   slt --version, -v          Show version
   slt --help, -h             Show this help message
 
-Planned subcommands (Phase 3–4):
-  notify, waybar, report, export, ingest, triage, init-desktop, ask, do
+Planned subcommands (Phase 4):
+  ingest, triage, ask, do
 `;
 
 function runDoctor(): void {
@@ -118,6 +128,26 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
       case "milestone":
         runMilestoneCommand(rest);
+        return;
+
+      case "notify":
+        runNotifyCommand(rest);
+        return;
+
+      case "waybar":
+        runWaybarCommand(rest);
+        return;
+
+      case "report":
+        runReportCommand(rest);
+        return;
+
+      case "export":
+        runExportCommand(rest);
+        return;
+
+      case "init-desktop":
+        runInitDesktopCommand(rest);
         return;
 
       default:
