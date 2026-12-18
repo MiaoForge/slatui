@@ -1,11 +1,16 @@
 import type { SlatuiConfig } from "../../config/schema.ts";
-import type { NodeRecord } from "../../core/types.ts";
+import { formatCountdown } from "../../core/services/time.ts";
+import type { ConferenceCatalogRecord, NodeRecord } from "../../core/types.ts";
 import { truncateDisplay } from "../state/board-model.ts";
 import { areaShort, PALETTE, STATUS_META, type ThemeSurfaces } from "../theme.ts";
 
+export type FuzzyJumpEntry =
+  | { kind: "node"; id: string; node: NodeRecord }
+  | { kind: "conf"; id: string; catalog: ConferenceCatalogRecord };
+
 export interface FuzzyJumpOverlayProps {
   query: string;
-  results: NodeRecord[];
+  results: FuzzyJumpEntry[];
   selectedIndex: number;
   width: number;
   config: SlatuiConfig;
@@ -68,7 +73,7 @@ export function FuzzyJumpOverlay({
         <input
           focused
           value={query}
-          placeholder="Search #id, @slug, ref, title, or tag..."
+          placeholder="Search #id, @slug, ref, title, tag, or conference..."
           backgroundColor={surfaces.inputBg}
           textColor={PALETTE.text}
           onInput={onQueryInput}
@@ -77,11 +82,29 @@ export function FuzzyJumpOverlay({
 
         <box flexDirection="column">
           {visibleResults.length === 0 ? (
-            <text fg={PALETTE.overlay0}>No matching nodes.</text>
+            <text fg={PALETTE.overlay0}>No matching nodes or conferences.</text>
           ) : (
-            visibleResults.map((node, localIdx) => {
+            visibleResults.map((entry, localIdx) => {
               const absoluteIdx = startIndex + localIdx;
               const active = absoluteIdx === clampedIdx;
+
+              if (entry.kind === "conf") {
+                const cat = entry.catalog;
+                const cd = cat.deadline_at ? formatCountdown(cat.deadline_at).text : "TBD";
+                const rank = cat.rank_ccf ? ` CCF-${cat.rank_ccf}` : "";
+                const line = `${active ? ">" : " "} [CONF] ${cat.conf_key} ${cat.year} (${cat.edition_id}${rank}) · ${cd}`;
+                return (
+                  <text
+                    key={entry.id}
+                    fg={active ? PALETTE.blue : PALETTE.yellow}
+                    bg={active ? PALETTE.surface0 : undefined}
+                  >
+                    {truncateDisplay(line, innerWidth)}
+                  </text>
+                );
+              }
+
+              const node = entry.node;
               const statusIcon = STATUS_META[node.status].icon;
               const areaBadge = areaShort(config, node.area_key);
               const extra =
@@ -93,7 +116,7 @@ export function FuzzyJumpOverlay({
               const line = `${active ? ">" : " "} ${statusIcon} #${node.seq_id} [${areaBadge}] ${node.node_type}:${node.title}${extra}`;
               return (
                 <text
-                  key={node.id}
+                  key={entry.id}
                   fg={active ? PALETTE.blue : PALETTE.text}
                   bg={active ? PALETTE.surface0 : undefined}
                 >

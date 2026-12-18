@@ -2,6 +2,7 @@ import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
 import { loadConfig } from "../config/loader.ts";
 import { openDatabase } from "../core/db.ts";
+import { syncConferences } from "../sync/engine.ts";
 import { App } from "./App.tsx";
 
 export async function launchTui(): Promise<void> {
@@ -29,6 +30,13 @@ export async function launchTui(): Promise<void> {
         db={db}
         dbPath={paths.dbFile}
         config={config}
+        customConferencesFile={paths.customConferencesFile}
+        syncRunner={(targetDb, cfg, customConfsFile) =>
+          syncConferences(targetDb, {
+            ccfddlUrl: cfg.sync.ccfddl_url,
+            customConferencesFile: customConfsFile,
+          })
+        }
         onQuit={() => {
           renderer.destroy();
         }}

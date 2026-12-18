@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import type { KeyEvent } from "@opentui/core";
 import { useKeyboard, useTerminalDimensions } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseLinkSpec, parseQuickCapture } from "../cli/parser.ts";
@@ -9,6 +8,18 @@ import {
   deleteChecklistItem,
   toggleChecklistItem,
 } from "../core/repos/checklists.ts";
+import {
+  acknowledgeConferenceChanges,
+  listCatalog,
+  unwatchConference,
+  watchConference,
+} from "../core/repos/conferences.ts";
+import {
+  bindProjectToConference,
+  listProjectSubmissions,
+  retargetProjectConference,
+  updateMilestone,
+} from "../core/repos/milestones.ts";
 import {
   archiveDoneTasks,
   countDeferredTasks,
@@ -25,13 +36,16 @@ import {
   updateNode,
 } from "../core/repos/nodes.ts";
 import { parseTimeInput } from "../core/services/time.ts";
-import type { BoardGroupMode, NodePriority } from "../core/types.ts";
+import type { BoardGroupMode, ConferenceCatalogRecord, NodeRecord } from "../core/types.ts";
 import { openExternalTarget } from "../integrations/open.ts";
+import type { SyncReport } from "../sync/types.ts";
 import { BottomBar } from "./components/BottomBar.tsx";
 import { type AppView, TopBar } from "./components/TopBar.tsx";
+import { ConfBrowserOverlay } from "./overlays/ConfBrowserOverlay.tsx";
 import { type DetailEditField, DetailOverlay } from "./overlays/DetailOverlay.tsx";
-import { FuzzyJumpOverlay } from "./overlays/FuzzyJumpOverlay.tsx";
+import { type FuzzyJumpEntry, FuzzyJumpOverlay } from "./overlays/FuzzyJumpOverlay.tsx";
 import { HelpOverlay } from "./overlays/HelpOverlay.tsx";
+import { type ProjectBindOption, ProjectBindOverlay } from "./overlays/ProjectBindOverlay.tsx";
 import { type ScopeOption, ScopeOverlay } from "./overlays/ScopeOverlay.tsx";
 import {
   buildAreaBoardColumns,
@@ -41,38 +55,62 @@ import {
   getBoardLayoutMode,
   getNextCycleStatus,
 } from "./state/board-model.ts";
+import {
+  getPlainChar,
+  isShiftedLetter,
+  PRIORITY_CYCLE,
+  parseProjectInput,
+  RADAR_SECTIONS,
+  RANK_FILTERS,
+} from "./state/keys.ts";
+import { buildRadarModel } from "./state/radar-model.ts";
+import {
+  buildTreeModel,
+  flattenTree,
+  getTreeLeftAction,
+  getTreeRightAction,
+} from "./state/tree-model.ts";
 import { useDbSync } from "./state/use-db-sync.ts";
 import { areaLabel, areaShort, getThemeSurfaces, PALETTE } from "./theme.ts";
 import { BoardView } from "./views/BoardView.tsx";
+import { type RadarSection, RadarView } from "./views/RadarView.tsx";
+import { TreeView } from "./views/TreeView.tsx";
+
+export type SyncRunner = (
+  db: Database,
+  config: SlatuiConfig,
+  customConferencesFile: string,
+) => Promise<SyncReport>;
 
 export interface AppProps {
   db: Database;
   dbPath: string;
   config: SlatuiConfig;
+  customConferencesFile?: string;
+  syncRunner?: SyncRunner;
   onQuit: () => void;
 }
 
-type ActiveOverlay = null | "detail" | "scope" | "fuzzy" | "help";
+type ActiveOverlay = null | "detail" | "scope" | "fuzzy" | "help" | "conf_browser" | "project_bind";
 
 type ScopeState =
   | { kind: "all" }
   | { kind: "area"; areaKey: string; label: string }
   | { kind: "node"; nodeId: string; label: string; areaKey: string };
 
-const PRIORITY_CYCLE: readonly NodePriority[] = ["low", "med", "high", "urgent"];
+type ProjectBindState =
+  | { kind: "bind"; catalog: ConferenceCatalogRecord }
+  | { kind: "retarget-project"; catalog: ConferenceCatalogRecord }
+  | { kind: "retarget-conf"; project: NodeRecord };
 
-function isShiftedLetter(key: KeyEvent, lower: string, upper: string): boolean {
-  return (key.shift && key.name === lower) || key.name === upper || key.sequence === upper;
-}
-
-function getPlainChar(key: KeyEvent): string | null {
-  if (key.ctrl || key.meta) return null;
-  if (key.sequence && key.sequence.length === 1) return key.sequence;
-  if (key.name && key.name.length === 1) return key.shift ? key.name.toUpperCase() : key.name;
-  return null;
-}
-
-export function App({ db, dbPath, config, onQuit }: AppProps) {
+export function App({
+  db,
+  dbPath,
+  config,
+  customConferencesFile = "",
+  syncRunner,
+  onQuit,
+}: AppProps) {
   const { width, height } = useTerminalDimensions();
   const surfaces = useMemo(() => getThemeSurfaces(config.ui.transparent), [config.ui.transparent]);
   const layoutMode = getBoardLayoutMode(
@@ -99,6 +137,21 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
 
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureText, setCaptureText] = useState("");
+  const [captureOverrideArea, setCaptureOverrideArea] = useState<string | null>(null);
+  const [captureOverrideParentId, setCaptureOverrideParentId] = useState<string | null>(null);
+
+  const [treeCollapsedIds, setTreeCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [treeSelectedIndex, setTreeSelectedIndex] = useState(0);
+  const [treeCreateOpen, setTreeCreateOpen] = useState(false);
+  const [treeCreateText, setTreeCreateText] = useState("");
+
+  const [radarSection, setRadarSection] = useState<RadarSection>("milestones");
+  const [radarIndices, setRadarIndices] = useState<Record<RadarSection, number>>({
+    milestones: 0,
+    watched: 0,
+    agenda: 0,
+  });
+  const [syncing, setSyncing] = useState(false);
 
   const [overlay, setOverlay] = useState<ActiveOverlay>(null);
   const [detailNodeId, setDetailNodeId] = useState<string | null>(null);
@@ -111,8 +164,18 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
   const [fuzzyQuery, setFuzzyQuery] = useState("");
   const [fuzzyIndex, setFuzzyIndex] = useState(0);
 
+  const [confQuery, setConfQuery] = useState("");
+  const [confSearchFocused, setConfSearchFocused] = useState(false);
+  const [confSubFilter, setConfSubFilter] = useState("");
+  const [confRankFilter, setConfRankFilter] = useState("");
+  const [confIndex, setConfIndex] = useState(0);
+
+  const [projectBindState, setProjectBindState] = useState<ProjectBindState | null>(null);
+  const [projectBindIndex, setProjectBindIndex] = useState(0);
+
   const [toast, setToast] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   const showToast = useCallback((text: string, tone: "info" | "error" = "info") => {
     if (toastTimerRef.current) {
@@ -126,7 +189,9 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
@@ -176,21 +241,110 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     return listProjects(db);
   }, [db, revision]);
 
+  const treeRoots = useMemo(() => {
+    void revision;
+    return buildTreeModel(db, config);
+  }, [db, revision, config]);
+
+  const treeRows = useMemo(
+    () => flattenTree(treeRoots, treeCollapsedIds),
+    [treeRoots, treeCollapsedIds],
+  );
+  const safeTreeIndex = clampSelection(treeSelectedIndex, treeRows.length);
+  const selectedTreeRow = treeRows[safeTreeIndex];
+
+  const radarData = useMemo(() => {
+    void revision;
+    return buildRadarModel(db, config);
+  }, [db, revision, config]);
+
+  const safeRadarIndices = useMemo<Record<RadarSection, number>>(
+    () => ({
+      milestones: clampSelection(radarIndices.milestones, radarData.milestones.length),
+      watched: clampSelection(radarIndices.watched, radarData.watched.length),
+      agenda: clampSelection(radarIndices.agenda, radarData.agenda.length),
+    }),
+    [radarIndices, radarData],
+  );
+
+  const watchedKeys = useMemo(
+    () => new Set(radarData.watched.map((w) => w.watch.conf_key)),
+    [radarData.watched],
+  );
+
+  const availableSubs = useMemo(() => {
+    void revision;
+    const subs = new Set<string>();
+    const rows = db
+      .query<{ sub: string }, []>("SELECT DISTINCT UPPER(sub) AS sub FROM conference_catalog")
+      .all();
+    for (const r of rows) {
+      if (r.sub) subs.add(r.sub);
+    }
+    return ["", ...Array.from(subs).sort()];
+  }, [db, revision]);
+
+  const confBrowserResults = useMemo(() => {
+    void revision;
+    if (overlay !== "conf_browser") return [];
+    return listCatalog(db, {
+      query: confQuery || undefined,
+      sub: confSubFilter || undefined,
+      rankCcf: confRankFilter || undefined,
+      limit: 100,
+    });
+  }, [db, revision, overlay, confQuery, confSubFilter, confRankFilter]);
+
+  const safeConfIndex = clampSelection(confIndex, confBrowserResults.length);
+
+  const projectBindOptions = useMemo<ProjectBindOption[]>(() => {
+    void revision;
+    if (!projectBindState) return [];
+    if (projectBindState.kind === "bind") {
+      return projects.map((proj) => {
+        const activeSub = listProjectSubmissions(db, proj.id).find((s) => s.is_active);
+        return {
+          id: proj.id,
+          label: `${proj.slug ? `@${proj.slug} ` : ""}${proj.title}`,
+          meta: activeSub ? `BOUND ${activeSub.venue_label}` : areaShort(config, proj.area_key),
+          color: activeSub ? PALETTE.yellow : PALETTE.green,
+        };
+      });
+    }
+    if (projectBindState.kind === "retarget-project") {
+      const items: ProjectBindOption[] = [];
+      for (const proj of projects) {
+        const activeSub = listProjectSubmissions(db, proj.id).find((s) => s.is_active);
+        if (!activeSub || activeSub.catalog_id === projectBindState.catalog.id) continue;
+        items.push({
+          id: proj.id,
+          label: `${proj.slug ? `@${proj.slug} ` : ""}${proj.title}`,
+          meta: `${activeSub.venue_label} →`,
+          color: PALETTE.peach,
+        });
+      }
+      return items;
+    }
+    const activeCatalogId = listProjectSubmissions(db, projectBindState.project.id).find(
+      (s) => s.is_active,
+    )?.catalog_id;
+    return listCatalog(db, { limit: 100 })
+      .filter((cat) => cat.id !== activeCatalogId)
+      .map((cat) => ({
+        id: cat.id,
+        label: `${cat.conf_key} ${cat.year} (${cat.edition_id})`,
+        meta: cat.rank_ccf ? `CCF-${cat.rank_ccf}` : cat.sub,
+        color: PALETTE.sky,
+      }));
+  }, [db, revision, projectBindState, projects, config]);
+
+  const safeProjectBindIndex = clampSelection(projectBindIndex, projectBindOptions.length);
+
   const inboxPendingCount = useMemo(() => {
     void revision;
     const row = db
       .query<{ count: number }, []>(
         "SELECT COUNT(*) AS count FROM inbox_drafts WHERE status = 'pending'",
-      )
-      .get();
-    return row?.count ?? 0;
-  }, [db, revision]);
-
-  const milestoneCount = useMemo(() => {
-    void revision;
-    const row = db
-      .query<{ count: number }, []>(
-        "SELECT COUNT(*) AS count FROM milestones WHERE status = 'upcoming'",
       )
       .get();
     return row?.count ?? 0;
@@ -262,10 +416,17 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     return opts;
   }, [config, projects]);
 
-  const fuzzyResults = useMemo(() => {
+  const fuzzyResults = useMemo<FuzzyJumpEntry[]>(() => {
     void revision;
     if (overlay !== "fuzzy") return [];
-    return searchNodes(db, fuzzyQuery, { limit: 15 });
+    const nodeEntries: FuzzyJumpEntry[] = searchNodes(db, fuzzyQuery, { limit: 12 }).map(
+      (node) => ({ kind: "node", id: `node:${node.id}`, node }),
+    );
+    const confEntries: FuzzyJumpEntry[] = listCatalog(db, {
+      query: fuzzyQuery || undefined,
+      limit: 6,
+    }).map((catalog) => ({ kind: "conf", id: `conf:${catalog.id}`, catalog }));
+    return [...nodeEntries, ...confEntries];
   }, [db, revision, overlay, fuzzyQuery]);
 
   const detailData = useMemo(() => {
@@ -278,22 +439,34 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     scope.kind === "all" ? "All" : scope.kind === "area" ? scope.label : scope.label;
 
   const captureDefaultArea =
-    groupMode === "area" && focusedColumn
+    captureOverrideArea ??
+    (groupMode === "area" && focusedColumn
       ? focusedColumn.key
       : scope.kind === "area" || scope.kind === "node"
         ? scope.areaKey
-        : config.general.default_area;
+        : config.general.default_area);
   const captureTargetLabel =
-    scope.kind === "node"
-      ? scope.label
-      : `${areaLabel(config, captureDefaultArea)} (${areaShort(config, captureDefaultArea)})`;
+    captureOverrideParentId !== null
+      ? (() => {
+          const parent = getNodeById(db, captureOverrideParentId);
+          return parent ? (parent.slug ? `@${parent.slug}` : parent.title) : captureDefaultArea;
+        })()
+      : scope.kind === "node" && captureOverrideArea === null
+        ? scope.label
+        : `${areaLabel(config, captureDefaultArea)} (${areaShort(config, captureDefaultArea)})`;
+
+  const closeCapture = useCallback(() => {
+    setCaptureOpen(false);
+    setCaptureText("");
+    setCaptureOverrideArea(null);
+    setCaptureOverrideParentId(null);
+  }, []);
 
   const applyCaptureSubmit = useCallback(
     (raw: string) => {
       const trimmed = raw.trim();
       if (!trimmed) {
-        setCaptureOpen(false);
-        setCaptureText("");
+        closeCapture();
         return;
       }
 
@@ -304,7 +477,12 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           return;
         }
 
-        let parentId: string | null = scope.kind === "node" ? scope.nodeId : null;
+        let parentId: string | null =
+          captureOverrideParentId !== null
+            ? captureOverrideParentId
+            : scope.kind === "node" && captureOverrideArea === null
+              ? scope.nodeId
+              : null;
         let areaKey = captureDefaultArea;
 
         if (parsed.targetRef) {
@@ -323,6 +501,7 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           }
         }
 
+        const parentPrivacy = parentId ? getNodeById(db, parentId)?.privacy : undefined;
         const created = createNode(db, {
           area_key: areaKey,
           parent_id: parentId,
@@ -331,7 +510,7 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           kind: parsed.kind ?? "misc",
           status: parsed.status ?? "backlog",
           priority: parsed.priority ?? "med",
-          privacy: resolveAreaPrivacy(config, areaKey),
+          privacy: parentPrivacy ?? resolveAreaPrivacy(config, areaKey),
           external_ref: parsed.externalRef,
           defer_until: parsed.deferUntil,
           due_at: parsed.dueAt,
@@ -339,6 +518,16 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           recurrence: parsed.recurrence,
           tags: parsed.tags,
         });
+
+        if (activeView === "tree") {
+          const expandId = parentId ?? `area:${areaKey}`;
+          setTreeCollapsedIds((prev) => {
+            if (!prev.has(expandId)) return prev;
+            const next = new Set(prev);
+            next.delete(expandId);
+            return next;
+          });
+        }
 
         const pos = locateTaskOnBoard(created.id, {
           groupMode,
@@ -350,8 +539,7 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           setFocusedCol(pos.col);
           setFocusedRow(pos.row);
         }
-        setCaptureOpen(false);
-        setCaptureText("");
+        closeCapture();
         bump();
         showToast(`Added #${created.seq_id} ${created.title}`);
       } catch (error) {
@@ -359,8 +547,12 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
       }
     },
     [
+      activeView,
       bump,
       captureDefaultArea,
+      captureOverrideArea,
+      captureOverrideParentId,
+      closeCapture,
       config,
       db,
       groupMode,
@@ -370,6 +562,124 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
       showDoneInArea,
       showToast,
     ],
+  );
+
+  const treeCreateMeta = useMemo(() => {
+    const item = selectedTreeRow?.item;
+    if (!item) return null;
+    if (item.kind === "area") {
+      return {
+        nodeType: "project" as const,
+        areaKey: item.areaKey,
+        parentId: null,
+        label: `Project under ${item.label}`,
+      };
+    }
+    if (item.kind === "project" && item.node) {
+      return {
+        nodeType: "stage" as const,
+        areaKey: item.areaKey,
+        parentId: item.node.id,
+        label: `Stage under ${item.node.slug ? `@${item.node.slug}` : item.node.title}`,
+      };
+    }
+    if (item.kind === "stage" && item.node) {
+      return {
+        nodeType: "task" as const,
+        areaKey: item.areaKey,
+        parentId: item.node.id,
+        label: `Task under ${item.node.title}`,
+      };
+    }
+    if (item.kind === "task" && item.node) {
+      return {
+        nodeType: "task" as const,
+        areaKey: item.areaKey,
+        parentId: item.node.parent_id,
+        label: `Sibling task in ${areaShort(config, item.areaKey)}`,
+      };
+    }
+    return null;
+  }, [selectedTreeRow, config]);
+
+  const applyTreeCreateSubmit = useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed || !treeCreateMeta) {
+        setTreeCreateOpen(false);
+        setTreeCreateText("");
+        return;
+      }
+
+      try {
+        const expandParentId = treeCreateMeta.parentId ?? `area:${treeCreateMeta.areaKey}`;
+        const parentPrivacy = treeCreateMeta.parentId
+          ? getNodeById(db, treeCreateMeta.parentId)?.privacy
+          : undefined;
+        const resolvedPrivacy = parentPrivacy ?? resolveAreaPrivacy(config, treeCreateMeta.areaKey);
+
+        if (treeCreateMeta.nodeType === "project") {
+          const { slug, title } = parseProjectInput(trimmed);
+          if (!title) {
+            showToast("Project title cannot be empty", "error");
+            return;
+          }
+          const created = createNode(db, {
+            area_key: treeCreateMeta.areaKey,
+            parent_id: null,
+            node_type: "project",
+            slug,
+            title,
+            privacy: resolvedPrivacy,
+          });
+          showToast(`Created project #${created.seq_id} ${created.title}`);
+        } else if (treeCreateMeta.nodeType === "stage") {
+          const created = createNode(db, {
+            area_key: treeCreateMeta.areaKey,
+            parent_id: treeCreateMeta.parentId,
+            node_type: "stage",
+            title: trimmed,
+            privacy: resolvedPrivacy,
+          });
+          showToast(`Created stage #${created.seq_id} ${created.title}`);
+        } else {
+          const parsed = parseQuickCapture(trimmed, Object.keys(config.kinds));
+          if (!parsed.title) {
+            showToast("Task title cannot be empty", "error");
+            return;
+          }
+          const created = createNode(db, {
+            area_key: treeCreateMeta.areaKey,
+            parent_id: treeCreateMeta.parentId,
+            node_type: "task",
+            title: parsed.title,
+            kind: parsed.kind ?? "misc",
+            status: parsed.status ?? "backlog",
+            priority: parsed.priority ?? "med",
+            privacy: resolvedPrivacy,
+            external_ref: parsed.externalRef,
+            defer_until: parsed.deferUntil,
+            due_at: parsed.dueAt,
+            scheduled_at: parsed.scheduledAt,
+            recurrence: parsed.recurrence,
+            tags: parsed.tags,
+          });
+          showToast(`Created task #${created.seq_id} ${created.title}`);
+        }
+        setTreeCollapsedIds((prev) => {
+          if (!prev.has(expandParentId)) return prev;
+          const next = new Set(prev);
+          next.delete(expandParentId);
+          return next;
+        });
+        setTreeCreateOpen(false);
+        setTreeCreateText("");
+        bump();
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+    [bump, config, db, showToast, treeCreateMeta],
   );
 
   const applyDetailEditSubmit = useCallback(
@@ -431,12 +741,35 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
   );
 
   const applyFuzzyJump = useCallback(() => {
-    const target = fuzzyResults[clampSelection(fuzzyIndex, fuzzyResults.length)];
-    if (!target) {
+    const entry = fuzzyResults[clampSelection(fuzzyIndex, fuzzyResults.length)];
+    if (!entry) {
       setOverlay(null);
       return;
     }
 
+    if (entry.kind === "conf") {
+      const cat = entry.catalog;
+      const watchedIdx = radarData.watched.findIndex((w) => w.watch.conf_key === cat.conf_key);
+      setActiveView("radar");
+      setFuzzyQuery("");
+      if (watchedIdx >= 0) {
+        setRadarSection("watched");
+        setRadarIndices((prev) => ({ ...prev, watched: watchedIdx }));
+        setOverlay(null);
+        showToast(`Radar → ${cat.conf_key}`);
+      } else {
+        setConfQuery(cat.conf_key);
+        setConfSubFilter("");
+        setConfRankFilter("");
+        setConfIndex(0);
+        setConfSearchFocused(false);
+        setOverlay("conf_browser");
+        showToast(`Opened ${cat.conf_key} in browser`);
+      }
+      return;
+    }
+
+    const target = entry.node;
     if (target.node_type === "task") {
       const nextScope: ScopeState = { kind: "all" };
       const nextShowDone = showDoneInArea || (groupMode === "area" && target.status === "done");
@@ -489,6 +822,7 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     fuzzyResults,
     groupMode,
     locateTaskOnBoard,
+    radarData.watched,
     showDeferred,
     showDoneInArea,
     showToast,
@@ -524,6 +858,75 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     setOverlay(null);
   }, [preferredGlobalGroup, scopeIndex, scopeOptions, showToast]);
 
+  const applyProjectBindConfirm = useCallback(() => {
+    if (!projectBindState) {
+      setOverlay(null);
+      return;
+    }
+    const chosen = projectBindOptions[safeProjectBindIndex];
+    if (!chosen) {
+      setOverlay(null);
+      setProjectBindState(null);
+      return;
+    }
+
+    try {
+      if (projectBindState.kind === "bind") {
+        const existingActive = listProjectSubmissions(db, chosen.id).find((s) => s.is_active);
+        if (existingActive) {
+          showToast(
+            `Already bound to ${existingActive.venue_label} — press R to retarget`,
+            "error",
+          );
+          return;
+        }
+        const result = bindProjectToConference(db, chosen.id, projectBindState.catalog.id);
+        showToast(
+          `Bound → ${result.submission.venue_label} (${result.milestones.length} milestones)`,
+        );
+      } else if (projectBindState.kind === "retarget-project") {
+        const result = retargetProjectConference(db, chosen.id, projectBindState.catalog.id);
+        showToast(
+          `Retargeted → ${result.submission.venue_label} (skipped ${result.skippedMilestoneCount}, created ${result.milestones.length})`,
+        );
+      } else {
+        const result = retargetProjectConference(db, projectBindState.project.id, chosen.id);
+        showToast(
+          `Retargeted → ${result.submission.venue_label} (skipped ${result.skippedMilestoneCount}, created ${result.milestones.length})`,
+        );
+      }
+      setOverlay(null);
+      setProjectBindState(null);
+      bump();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [bump, db, projectBindOptions, projectBindState, safeProjectBindIndex, showToast]);
+
+  const triggerSync = useCallback(async () => {
+    if (syncing) return;
+    if (!syncRunner) {
+      showToast("Sync runner not configured", "error");
+      return;
+    }
+    setSyncing(true);
+    showToast("Syncing conferences...");
+    try {
+      const report = await syncRunner(db, config, customConferencesFile);
+      if (!mountedRef.current) return;
+      bump();
+      const status = report.notModified ? "304 unchanged" : `${report.upserted} synced`;
+      showToast(`Sync done: ${status}, ${report.changes.length} change(s)`);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      showToast(`Sync failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+    } finally {
+      if (mountedRef.current) {
+        setSyncing(false);
+      }
+    }
+  }, [bump, config, customConferencesFile, db, showToast, syncRunner, syncing]);
+
   useKeyboard((key) => {
     if (key.ctrl && key.name === "c") {
       onQuit();
@@ -536,6 +939,105 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
     if (overlay === "help") {
       if (key.name === "escape" || ch === "?") {
         setOverlay(null);
+      }
+      return;
+    }
+
+    if (overlay === "project_bind") {
+      if (key.name === "escape") {
+        setOverlay(null);
+        setProjectBindState(null);
+        return;
+      }
+      if (ch === "j" || key.name === "down") {
+        setProjectBindIndex(clampSelection(safeProjectBindIndex + 1, projectBindOptions.length));
+        return;
+      }
+      if (ch === "k" || key.name === "up") {
+        setProjectBindIndex(clampSelection(safeProjectBindIndex - 1, projectBindOptions.length));
+        return;
+      }
+      if (key.name === "return" || key.name === "enter") {
+        applyProjectBindConfirm();
+      }
+      return;
+    }
+
+    if (overlay === "conf_browser") {
+      if (key.name === "escape") {
+        if (confSearchFocused) {
+          setConfSearchFocused(false);
+        } else {
+          setOverlay(null);
+        }
+        return;
+      }
+      if (key.name === "down") {
+        setConfIndex(clampSelection(safeConfIndex + 1, confBrowserResults.length));
+        return;
+      }
+      if (key.name === "up") {
+        setConfIndex(clampSelection(safeConfIndex - 1, confBrowserResults.length));
+        return;
+      }
+      if (key.name === "tab") {
+        const curIdx = availableSubs.indexOf(confSubFilter);
+        const nextSub = availableSubs[(curIdx + 1) % availableSubs.length] ?? "";
+        setConfSubFilter(nextSub);
+        setConfIndex(0);
+        return;
+      }
+      if (key.ctrl && key.name === "r") {
+        const curIdx = RANK_FILTERS.indexOf(confRankFilter);
+        const nextRank = RANK_FILTERS[(curIdx + 1) % RANK_FILTERS.length] ?? "";
+        setConfRankFilter(nextRank);
+        setConfIndex(0);
+        return;
+      }
+      if (confSearchFocused) {
+        return;
+      }
+      if (ch === "/") {
+        setConfSearchFocused(true);
+        return;
+      }
+      if (ch === "j") {
+        setConfIndex(clampSelection(safeConfIndex + 1, confBrowserResults.length));
+        return;
+      }
+      if (ch === "k") {
+        setConfIndex(clampSelection(safeConfIndex - 1, confBrowserResults.length));
+        return;
+      }
+      const selected = confBrowserResults[safeConfIndex];
+      if (!selected) return;
+      if (ch === "w") {
+        if (watchedKeys.has(selected.conf_key)) {
+          unwatchConference(db, selected.conf_key);
+          showToast(`Unwatched ${selected.conf_key}`);
+        } else {
+          watchConference(db, selected.conf_key);
+          showToast(`Watching ${selected.conf_key}`);
+        }
+        bump();
+        return;
+      }
+      if (ch === "b") {
+        setProjectBindState({ kind: "bind", catalog: selected });
+        setProjectBindIndex(0);
+        setOverlay("project_bind");
+        return;
+      }
+      if (ch === "o") {
+        if (!selected.link) {
+          showToast("No URL for this conference", "error");
+          return;
+        }
+        const opened = openExternalTarget(selected.link);
+        showToast(
+          opened.ok ? `Opened ${selected.conf_key}` : `Open failed: ${opened.error ?? "error"}`,
+          opened.ok ? "info" : "error",
+        );
       }
       return;
     }
@@ -662,11 +1164,10 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           return;
         }
         const opened = openExternalTarget(link.target);
-        if (opened.ok) {
-          showToast(`Opened ${link.label}`);
-        } else {
-          showToast(`Open failed: ${opened.error ?? "unknown error"}`, "error");
-        }
+        showToast(
+          opened.ok ? `Opened ${link.label}` : `Open failed: ${opened.error ?? "unknown error"}`,
+          opened.ok ? "info" : "error",
+        );
         return;
       }
       if (ch === "s") {
@@ -686,11 +1187,17 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
       return;
     }
 
-    // 2. Quick capture input owns typing keys.
+    // 2. Active inline inputs own typing keys.
     if (captureOpen) {
       if (key.name === "escape") {
-        setCaptureOpen(false);
-        setCaptureText("");
+        closeCapture();
+      }
+      return;
+    }
+    if (treeCreateOpen) {
+      if (key.name === "escape") {
+        setTreeCreateOpen(false);
+        setTreeCreateText("");
       }
       return;
     }
@@ -727,7 +1234,291 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
       return;
     }
 
-    // 4. Board hotkeys.
+    // 4. View-specific hotkeys: Tree
+    if (activeView === "tree") {
+      if (ch === "j" || key.name === "down") {
+        setTreeSelectedIndex(clampSelection(safeTreeIndex + 1, treeRows.length));
+        return;
+      }
+      if (ch === "k" || key.name === "up") {
+        setTreeSelectedIndex(clampSelection(safeTreeIndex - 1, treeRows.length));
+        return;
+      }
+      if (ch === "h" || key.name === "left") {
+        const action = getTreeLeftAction(treeRows, safeTreeIndex);
+        if (!action) return;
+        if (action.action === "collapse") {
+          setTreeCollapsedIds((prev) => new Set([...prev, action.id]));
+        } else if (action.action === "focus") {
+          setTreeSelectedIndex(action.index);
+        }
+        return;
+      }
+      if (ch === "l" || key.name === "right") {
+        const action = getTreeRightAction(treeRows, safeTreeIndex);
+        if (!action) return;
+        if (action.action === "expand") {
+          setTreeCollapsedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(action.id);
+            return next;
+          });
+        } else if (action.action === "focus") {
+          setTreeSelectedIndex(action.index);
+        }
+        return;
+      }
+      if (ch === "n" && treeCreateMeta) {
+        setTreeCreateText("");
+        setTreeCreateOpen(true);
+        return;
+      }
+      if (ch === "a" && selectedTreeRow) {
+        const item = selectedTreeRow.item;
+        const parentId =
+          item.kind === "project" || item.kind === "stage"
+            ? (item.node?.id ?? null)
+            : item.kind === "task"
+              ? (item.node?.parent_id ?? null)
+              : null;
+        setCaptureOverrideArea(item.areaKey);
+        setCaptureOverrideParentId(parentId);
+        setCaptureText("");
+        setCaptureOpen(true);
+        return;
+      }
+      if (
+        key.name === "space" &&
+        selectedTreeRow?.item.kind === "task" &&
+        selectedTreeRow.item.node
+      ) {
+        const taskNode = selectedTreeRow.item.node;
+        const nextStatus = getNextCycleStatus(taskNode.status);
+        moveNodeStatus(db, taskNode.id, nextStatus);
+        bump();
+        showToast(`#${taskNode.seq_id} -> ${nextStatus}`);
+        return;
+      }
+      if (ch === "o" && selectedTreeRow?.item.node) {
+        const firstLink = selectedTreeRow.item.node.links[0];
+        if (!firstLink) {
+          showToast("No links on this node", "error");
+          return;
+        }
+        const opened = openExternalTarget(firstLink.target);
+        showToast(
+          opened.ok ? `Opened ${firstLink.label}` : `Open failed: ${opened.error ?? "error"}`,
+          opened.ok ? "info" : "error",
+        );
+        return;
+      }
+      if ((key.name === "return" || key.name === "enter") && selectedTreeRow) {
+        const item = selectedTreeRow.item;
+        if (item.kind === "task" && item.node) {
+          setDetailNodeId(item.node.id);
+          setDetailChecklistIdx(0);
+          setDetailLinkIdx(0);
+          setDetailEditField(null);
+          setDetailEditValue("");
+          setOverlay("detail");
+        } else if (item.kind === "area") {
+          setScope({ kind: "area", areaKey: item.areaKey, label: item.label });
+          setGroupMode("status");
+          setActiveView("board");
+          setFocusedCol(0);
+          setFocusedRow(0);
+          showToast(`Scope: ${item.label}`);
+        } else if (item.node) {
+          setScope({
+            kind: "node",
+            nodeId: item.node.id,
+            label: item.node.slug ? `@${item.node.slug}` : item.node.title,
+            areaKey: item.areaKey,
+          });
+          setGroupMode("status");
+          setActiveView("board");
+          setFocusedCol(0);
+          setFocusedRow(0);
+          showToast(`Scope: ${item.node.slug ? `@${item.node.slug}` : item.node.title}`);
+        }
+        return;
+      }
+      if (ch === "u") {
+        const undone = undoLastActivity(db);
+        bump();
+        showToast(undone ? undone.message : "Nothing to undo");
+      }
+      return;
+    }
+
+    // 5. View-specific hotkeys: Radar
+    if (activeView === "radar") {
+      if (key.name === "tab") {
+        const idx = RADAR_SECTIONS.indexOf(radarSection);
+        const step = key.shift ? -1 : 1;
+        const nextIdx = (idx + step + RADAR_SECTIONS.length) % RADAR_SECTIONS.length;
+        const nextSection = RADAR_SECTIONS[nextIdx] ?? "milestones";
+        setRadarSection(nextSection);
+        return;
+      }
+      if (ch === "j" || key.name === "down") {
+        const len =
+          radarSection === "milestones"
+            ? radarData.milestones.length
+            : radarSection === "watched"
+              ? radarData.watched.length
+              : radarData.agenda.length;
+        setRadarIndices((prev) => ({
+          ...prev,
+          [radarSection]: clampSelection(safeRadarIndices[radarSection] + 1, len),
+        }));
+        return;
+      }
+      if (ch === "k" || key.name === "up") {
+        const len =
+          radarSection === "milestones"
+            ? radarData.milestones.length
+            : radarSection === "watched"
+              ? radarData.watched.length
+              : radarData.agenda.length;
+        setRadarIndices((prev) => ({
+          ...prev,
+          [radarSection]: clampSelection(safeRadarIndices[radarSection] - 1, len),
+        }));
+        return;
+      }
+      if (ch === "c") {
+        setConfQuery("");
+        setConfSubFilter("");
+        setConfRankFilter("");
+        setConfIndex(0);
+        setConfSearchFocused(false);
+        setOverlay("conf_browser");
+        return;
+      }
+      if (ch === "s") {
+        void triggerSync();
+        return;
+      }
+      if (ch === "u") {
+        const undone = undoLastActivity(db);
+        bump();
+        showToast(undone ? undone.message : "Nothing to undo");
+        return;
+      }
+      if (radarSection === "milestones") {
+        const row = radarData.milestones[safeRadarIndices.milestones];
+        if (!row) return;
+        if (isShiftedLetter(key, "l", "L")) {
+          const updated = updateMilestone(db, row.primaryMilestoneId, { locked: !row.locked });
+          bump();
+          showToast(
+            `${row.title} (${row.primaryPhaseLabel}): ${updated.locked ? "locked" : "unlocked"}`,
+          );
+          return;
+        }
+        if (isShiftedLetter(key, "r", "R") && row.project_id) {
+          const proj = getNodeById(db, row.project_id);
+          if (proj) {
+            setProjectBindState({ kind: "retarget-conf", project: proj });
+            setProjectBindIndex(0);
+            setOverlay("project_bind");
+          }
+          return;
+        }
+        if (key.name === "return" || key.name === "enter") {
+          if (row.project_id) {
+            setScope({
+              kind: "node",
+              nodeId: row.project_id,
+              label: row.project_slug ? `@${row.project_slug}` : (row.project_title ?? row.title),
+              areaKey: row.area_key,
+            });
+          } else {
+            setScope({
+              kind: "area",
+              areaKey: row.area_key,
+              label: areaLabel(config, row.area_key),
+            });
+          }
+          setGroupMode("status");
+          setActiveView("board");
+          setFocusedCol(0);
+          setFocusedRow(0);
+          showToast(`Scope: ${row.title}`);
+        }
+        return;
+      }
+      if (radarSection === "watched") {
+        const item = radarData.watched[safeRadarIndices.watched];
+        if (!item) return;
+        if (ch === "w") {
+          unwatchConference(db, item.watch.conf_key);
+          bump();
+          showToast(`Unwatched ${item.watch.conf_key}`);
+          return;
+        }
+        if (ch === "x") {
+          const count = acknowledgeConferenceChanges(db, { confKey: item.watch.conf_key });
+          bump();
+          showToast(
+            count > 0
+              ? `Acknowledged ${count} change(s) for ${item.watch.conf_key}`
+              : `No unread changes for ${item.watch.conf_key}`,
+          );
+          return;
+        }
+        if (ch === "b" && item.catalog) {
+          setProjectBindState({ kind: "bind", catalog: item.catalog });
+          setProjectBindIndex(0);
+          setOverlay("project_bind");
+          return;
+        }
+        if (isShiftedLetter(key, "r", "R") && item.catalog) {
+          setProjectBindState({ kind: "retarget-project", catalog: item.catalog });
+          setProjectBindIndex(0);
+          setOverlay("project_bind");
+          return;
+        }
+        if (ch === "o") {
+          const url = item.catalog?.link;
+          if (!url) {
+            showToast("No URL for this conference", "error");
+            return;
+          }
+          const opened = openExternalTarget(url);
+          showToast(
+            opened.ok ? `Opened ${item.watch.conf_key}` : `Open failed: ${opened.error ?? "error"}`,
+            opened.ok ? "info" : "error",
+          );
+          return;
+        }
+        if (key.name === "return" || key.name === "enter") {
+          setConfQuery(item.watch.conf_key);
+          setConfSubFilter("");
+          setConfRankFilter("");
+          setConfIndex(0);
+          setConfSearchFocused(false);
+          setOverlay("conf_browser");
+        }
+        return;
+      }
+      if (radarSection === "agenda") {
+        const entry = radarData.agenda[safeRadarIndices.agenda];
+        if (!entry) return;
+        if (key.name === "return" || key.name === "enter") {
+          setDetailNodeId(entry.task.id);
+          setDetailChecklistIdx(0);
+          setDetailLinkIdx(0);
+          setDetailEditField(null);
+          setDetailEditValue("");
+          setOverlay("detail");
+        }
+      }
+      return;
+    }
+
+    // 6. Board hotkeys.
     if (activeView !== "board") {
       return;
     }
@@ -830,6 +1621,8 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
       return;
     }
     if (ch === "a") {
+      setCaptureOverrideArea(null);
+      setCaptureOverrideParentId(null);
       setCaptureText("");
       setCaptureOpen(true);
       return;
@@ -889,11 +1682,39 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
         ? "Scope: j/k move · Enter apply · Esc close"
         : overlay === "fuzzy"
           ? "Jump: type to filter · Up/Down move · Enter jump · Esc close"
-          : captureOpen
-            ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due: defer: +weekly"
-            : activeView === "board"
-              ? "h/j/k/l:nav  g:group  Space:step  H/L:move  a:add  Enter:detail  f:scope  D:done  V:defer  u:undo  /:jump  ?:help  q:quit"
-              : "1-4:views  /:jump  ?:help  q:quit";
+          : overlay === "conf_browser"
+            ? confSearchFocused
+              ? "Browser search: type query · Up/Down move · Enter done · Esc cancel"
+              : "Browser: / search · j/k move · Tab sub · Ctrl+R rank · w watch · b bind · o open · Esc close"
+            : overlay === "project_bind"
+              ? "Select: j/k move · Enter confirm · Esc close"
+              : captureOpen
+                ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due: defer: +weekly"
+                : treeCreateOpen
+                  ? "New node: Enter create · Esc cancel"
+                  : activeView === "board"
+                    ? "h/j/k/l:nav  g:group  Space:step  H/L:move  a:add  Enter:detail  f:scope  D:done  V:defer  u:undo  /:jump  ?:help  q:quit"
+                    : activeView === "tree"
+                      ? "j/k:nav  h/l:fold  Enter:scope/detail  Space:step  n:child  a:add  o:open  u:undo  /:jump  ?:help  q:quit"
+                      : activeView === "radar"
+                        ? "Tab:pane  j/k:nav  Enter:open  c:browse  w:unwatch  b:bind  R:retarget  L:lock  x:ack  s:sync  o:url  ?:help"
+                        : "1-4:views  /:jump  ?:help  q:quit";
+
+  const bindTitle =
+    projectBindState?.kind === "bind"
+      ? `Bind Project → ${projectBindState.catalog.conf_key} ${projectBindState.catalog.year}`
+      : projectBindState?.kind === "retarget-project"
+        ? `Retarget Project → ${projectBindState.catalog.conf_key} ${projectBindState.catalog.year}`
+        : projectBindState?.kind === "retarget-conf"
+          ? `Retarget ${projectBindState.project.slug ? `@${projectBindState.project.slug}` : projectBindState.project.title}`
+          : "";
+
+  const bindSubtitle =
+    projectBindState?.kind === "bind"
+      ? "Choose a project to bind to this conference."
+      : projectBindState?.kind === "retarget-project"
+        ? "Choose an already-bound project to retarget here."
+        : "Choose the target conference edition.";
 
   return (
     <box flexDirection="column" width="100%" height="100%" backgroundColor={surfaces.rootBg}>
@@ -923,6 +1744,29 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
           onCaptureInput={setCaptureText}
           onCaptureSubmit={applyCaptureSubmit}
         />
+      ) : activeView === "tree" ? (
+        <TreeView
+          rows={treeRows}
+          selectedIndex={safeTreeIndex}
+          width={width}
+          config={config}
+          surfaces={surfaces}
+          createChildOpen={treeCreateOpen}
+          createChildText={treeCreateText}
+          createChildLabel={treeCreateMeta?.label ?? "Node"}
+          onCreateChildInput={setTreeCreateText}
+          onCreateChildSubmit={applyTreeCreateSubmit}
+        />
+      ) : activeView === "radar" ? (
+        <RadarView
+          data={radarData}
+          activeSection={radarSection}
+          indices={safeRadarIndices}
+          width={width}
+          config={config}
+          surfaces={surfaces}
+          syncing={syncing}
+        />
       ) : (
         <box
           flexGrow={1}
@@ -940,27 +1784,41 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
             padding={1}
             flexDirection="column"
             gap={1}
-            title={` ${activeView.toUpperCase()} — Coming Next `}
+            title=" INBOX — Coming Next "
           >
-            {activeView === "tree" ? (
-              <text fg={PALETTE.text}>
-                {`Tree view lands in Phase 2. Active projects: ${projects.length}, visible tasks: ${boardCards.length}.`}
-              </text>
-            ) : null}
-            {activeView === "radar" ? (
-              <text fg={PALETTE.text}>
-                {`Radar & ccf-ddl sync land in Phase 2. Upcoming milestones: ${milestoneCount}.`}
-              </text>
-            ) : null}
-            {activeView === "inbox" ? (
-              <text fg={PALETTE.text}>
-                {`AI Inbox lands in Phase 4. Pending drafts: ${inboxPendingCount}.`}
-              </text>
-            ) : null}
+            <text fg={PALETTE.text}>
+              {`AI Inbox lands in Phase 4. Pending drafts: ${inboxPendingCount}.`}
+            </text>
             <text fg={PALETTE.subtext0}>Press 1 to return to [1] Board.</text>
           </box>
         </box>
       )}
+
+      {/* Allow Quick Capture opened from Tree to render cleanly while activeView === "tree" */}
+      {captureOpen && activeView !== "board" ? (
+        <box
+          height={3}
+          width="100%"
+          border
+          borderStyle="rounded"
+          borderColor={PALETTE.green}
+          backgroundColor={surfaces.overlayBg}
+          title={` Quick Capture → ${captureTargetLabel} `}
+          paddingLeft={1}
+          paddingRight={1}
+          justifyContent="center"
+        >
+          <input
+            focused
+            value={captureText}
+            placeholder="e.g. Fix ablation table #exp @cvpr27 !high due:3d"
+            backgroundColor={surfaces.inputBg}
+            textColor={PALETTE.text}
+            onInput={setCaptureText}
+            onSubmit={applyCaptureSubmit}
+          />
+        </box>
+      ) : null}
 
       <BottomBar
         hints={bottomHints}
@@ -1014,7 +1872,41 @@ export function App({ db, dbPath, config, onQuit }: AppProps) {
         />
       ) : null}
 
-      {overlay === "help" ? <HelpOverlay width={width} surfaces={surfaces} /> : null}
+      {overlay === "conf_browser" ? (
+        <ConfBrowserOverlay
+          query={confQuery}
+          searchFocused={confSearchFocused}
+          subFilter={confSubFilter}
+          rankFilter={confRankFilter}
+          results={confBrowserResults}
+          watchedKeys={watchedKeys}
+          selectedIndex={safeConfIndex}
+          width={width}
+          height={height}
+          surfaces={surfaces}
+          onQueryInput={(val) => {
+            setConfQuery(val);
+            setConfIndex(0);
+          }}
+          onQuerySubmit={() => setConfSearchFocused(false)}
+        />
+      ) : null}
+
+      {overlay === "project_bind" && projectBindState ? (
+        <ProjectBindOverlay
+          title={bindTitle}
+          subtitle={bindSubtitle}
+          options={projectBindOptions}
+          selectedIndex={safeProjectBindIndex}
+          width={width}
+          height={height}
+          surfaces={surfaces}
+        />
+      ) : null}
+
+      {overlay === "help" ? (
+        <HelpOverlay width={width} height={height} surfaces={surfaces} />
+      ) : null}
     </box>
   );
 }
