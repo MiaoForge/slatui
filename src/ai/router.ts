@@ -148,14 +148,14 @@ export function resolveAiRoute(
   if (!candidateName || !profile) {
     throw new PrivacyRouteError(
       requiredPrivacy === "private"
-        ? `No private AI profile available (tried "${candidateName ?? "none"}"). Refusing to fall back to cloud. Check [ai.profiles] with \`slt doctor --ai\`.`
-        : `No AI profile configured for "${candidateName ?? "none"}". Check [ai.profiles] with \`slt doctor --ai\`.`,
+        ? `No private AI profile available (tried "${candidateName ?? "none"}"). Refusing to fall back to cloud. Add one with \`slt config ai add <name> --trust private --base-url <url> --set-default\` or inspect with \`slt doctor --ai\`.`
+        : `No AI profile configured for "${candidateName ?? "none"}". Add one with \`slt config ai add <name> --trust cloud --set-default\` or inspect with \`slt doctor --ai\`.`,
     );
   }
 
   if (requiredPrivacy === "private" && profile.trust !== "private") {
     throw new PrivacyRouteError(
-      `Fail-closed privacy guard: request requires trust="private" (${reason}), but profile "${candidateName}" has trust="${profile.trust}". Refusing to route to cloud.`,
+      `Fail-closed privacy guard: request requires trust="private" (${reason}), but profile "${candidateName}" has trust="${profile.trust}". Refusing to route to cloud. Fix with \`slt config ai add <name> --trust private --base-url <url> --set-default\`.`,
     );
   }
 

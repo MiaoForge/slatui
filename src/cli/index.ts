@@ -5,6 +5,7 @@ import { loadConfig } from "../config/loader.ts";
 import { getDataVersion, getSchemaVersion, openDatabase } from "../core/db.ts";
 import { runAddCommand } from "./commands/add.ts";
 import { runConfCommand } from "./commands/conf.ts";
+import { runConfigCommand } from "./commands/config.ts";
 import { runExportCommand } from "./commands/export.ts";
 import { runInitDesktopCommand } from "./commands/init-desktop.ts";
 import { runLsCommand } from "./commands/ls.ts";
@@ -35,6 +36,7 @@ Usage:
   slt report [--ai] [flags]  Generate Markdown/JSON progress report (optional AI polish)
   slt export [flags]         Export full workspace snapshot (md|json)
   slt init-desktop [flags]   Generate systemd/Waybar/Hyprland integration configs
+  slt config <cmd>           Manage config.toml and AI profiles (show|path|init|get|set|edit|ai)
   slt ask "<question>"       Read-only natural-language query (zero write tools)
   slt do "<instruction>"     Natural-language action with smart/confirm/inbox write guard
   slt ingest [text] [flags]  Parse clipboard/piped text into Inbox draft (fail-closed)
@@ -166,6 +168,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
       case "init-desktop":
         runInitDesktopCommand(rest);
+        return;
+
+      case "config":
+        await runConfigCommand(rest);
         return;
 
       case "ask": {

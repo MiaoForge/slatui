@@ -99,6 +99,7 @@ bun run install:bin
 | `slt report [--since 7d] [--area <key>] [--ai]` | 生成确定性或 AI 润色 Markdown/JSON 汇报 |
 | `slt export [--format md\|json] [-o <path>]` | 导出完整工作区快照 |
 | `slt init-desktop [--install-systemd] [--print]` | 生成 `systemd --user`、Waybar 与 Hyprland 集成文件 |
+| `slt config <cmd>` | 管理 `config.toml` 与 AI Profile（`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `ai`） |
 | `slt ask "<question>"` | 只读自然语言查询（零写工具） |
 | `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | 带安全护栏的自然语言写入指令 |
 | `slt ingest [text] [--notify]` | 管道/剪贴板/文本摄入至 Inbox 草稿（Fail-Closed） |
@@ -125,7 +126,29 @@ bun run install:bin
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | 切分区 / 浏览、取关、绑定、改投、锁定、确认、同步、Triage |
 | Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | 移动 / 验收 / AI 解析 / 改 Area / 切原文 / 丢弃 |
 
-## 配置示例（`~/.config/slatui/config.toml`）
+## 配置管理（`~/.config/slatui/config.toml`）
+
+无需手写 TOML，可直接使用 `slt config` 管理配置与 AI Profile：
+
+```bash
+# 初始化带注释配置模板并查看路径
+slt config init
+slt config path
+
+# 一行接入本机 Strata Qwen4-35B（通过 GET /v1/models 自动发现模型名，不唤醒 GPU）
+slt config ai add qwen-local --protocol openai-compatible --trust private \
+  --base-url http://127.0.0.1:8184/v1 --set-default
+
+# 接入云端 Profile（仅传环境变量名，禁止明文密钥）
+slt config ai add kimi --protocol openai-compatible --trust cloud \
+  --base-url https://api.moonshot.cn/v1 --model kimi-k2.5 \
+  --api-key-env MOONSHOT_API_KEY --set-default
+
+# 查看 Profile、切换路由或修改单项配置
+slt config ai list
+slt config ai use triage qwen-local
+slt config set ui.transparent true
+```
 
 切勿在 `config.toml` 中写入明文 API Key，请使用 `api_key_env` 或 `api_key_cmd`。
 

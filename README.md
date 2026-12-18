@@ -105,6 +105,7 @@ bun run install:bin
 | `slt report [--since 7d] [--area <key>] [--ai]` | Generate deterministic or AI-polished Markdown/JSON report |
 | `slt export [--format md\|json] [-o <path>]` | Export workspace snapshot |
 | `slt init-desktop [--install-systemd] [--print]` | Generate `systemd --user`, Waybar, and Hyprland integration files |
+| `slt config <cmd>` | Manage `config.toml` & AI profiles (`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `ai`) |
 | `slt ask "<question>"` | Read-only natural-language query (zero write tools) |
 | `slt do "<instruction>" [--mode smart\|confirm\|inbox]` | Natural-language action with controlled write guardrails |
 | `slt ingest [text] [--notify]` | Parse piped/clipboard/manual text into Inbox draft (fail-closed) |
@@ -131,7 +132,29 @@ bun run install:bin
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | Switch pane / browse, unwatch, bind, retarget, lock, ack, sync, triage |
 | Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | Navigate / accept / AI parse / area override / raw toggle / discard |
 
-## Configuration Example (`~/.config/slatui/config.toml`)
+## Configuration (`~/.config/slatui/config.toml`)
+
+You can configure `slatui` without editing TOML by hand using `slt config`:
+
+```bash
+# Create an annotated config template and inspect paths
+slt config init
+slt config path
+
+# One-line setup for local Strata Qwen4-35B (auto-discovers model via GET /v1/models)
+slt config ai add qwen-local --protocol openai-compatible --trust private \
+  --base-url http://127.0.0.1:8184/v1 --set-default
+
+# Add a cloud profile (env var name only — never plaintext keys)
+slt config ai add kimi --protocol openai-compatible --trust cloud \
+  --base-url https://api.moonshot.cn/v1 --model kimi-k2.5 \
+  --api-key-env MOONSHOT_API_KEY --set-default
+
+# Inspect profiles, switch routes, or tweak settings
+slt config ai list
+slt config ai use triage qwen-local
+slt config set ui.transparent true
+```
 
 Do **not** store raw API keys in `config.toml`; use `api_key_env` or `api_key_cmd`.
 

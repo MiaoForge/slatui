@@ -15,6 +15,7 @@ export const RESERVED_COMMANDS = [
   "report",
   "export",
   "init-desktop",
+  "config",
   "ingest",
   "triage",
   "doctor",
@@ -32,6 +33,9 @@ export function levenshteinDistance(a: string, b: string): number {
   if (m === 0) return n;
   if (n === 0) return m;
 
+  // Optimal string alignment (Damerau-Levenshtein) treats adjacent transpositions
+  // like "confgi" -> "config" or "doctro" -> "doctor" as edit distance 1.
+  let prev2 = new Array<number>(n + 1).fill(0);
   let prev = new Array<number>(n + 1);
   let curr = new Array<number>(n + 1);
 
@@ -43,15 +47,21 @@ export function levenshteinDistance(a: string, b: string): number {
     curr[0] = i;
     const chA = a[i - 1];
     for (let j = 1; j <= n; j += 1) {
-      const cost = chA === b[j - 1] ? 0 : 1;
+      const chB = b[j - 1];
+      const cost = chA === chB ? 0 : 1;
       const del = (prev[j] ?? 0) + 1;
       const ins = (curr[j - 1] ?? 0) + 1;
       const sub = (prev[j - 1] ?? 0) + cost;
-      curr[j] = Math.min(del, ins, sub);
+      let val = Math.min(del, ins, sub);
+      if (i > 1 && j > 1 && chA === b[j - 2] && a[i - 2] === chB) {
+        val = Math.min(val, (prev2[j - 2] ?? 0) + 1);
+      }
+      curr[j] = val;
     }
-    const tmp = prev;
+    const recycled = prev2;
+    prev2 = prev;
     prev = curr;
-    curr = tmp;
+    curr = recycled;
   }
 
   return prev[n] ?? Math.max(m, n);
