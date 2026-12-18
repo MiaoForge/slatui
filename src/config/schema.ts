@@ -1,35 +1,111 @@
 import { z } from "zod";
 
+export const AreaConfigSchema = z.object({
+  key: z.string().min(1),
+  label: z.string().min(1),
+  short: z.string().min(1),
+  color: z.string().min(1),
+  default_privacy: z.enum(["private", "public"]).default("private"),
+});
+
+export const KindConfigSchema = z.object({
+  color: z.string().min(1),
+});
+
+export const DEFAULT_AREAS: AreaConfig[] = [
+  {
+    key: "research",
+    label: "Research",
+    short: "RES",
+    color: "#cba6f7",
+    default_privacy: "private",
+  },
+  {
+    key: "oss",
+    label: "OSS",
+    short: "OSS",
+    color: "#74c7ec",
+    default_privacy: "public",
+  },
+  {
+    key: "life",
+    label: "Life",
+    short: "LIFE",
+    color: "#a6e3a1",
+    default_privacy: "private",
+  },
+];
+
+export const DEFAULT_KINDS: Record<string, KindConfig> = {
+  paper: { color: "#cba6f7" },
+  exp: { color: "#74c7ec" },
+  meet: { color: "#f9e2af" },
+  read: { color: "#b4befe" },
+  pr: { color: "#89b4fa" },
+  issue: { color: "#fab387" },
+  review: { color: "#f5c2e7" },
+  release: { color: "#94e2d5" },
+  code: { color: "#89b4fa" },
+  doc: { color: "#bac2de" },
+  errand: { color: "#a6e3a1" },
+  finance: { color: "#f9e2af" },
+  health: { color: "#f38ba8" },
+  trip: { color: "#94e2d5" },
+  misc: { color: "#a6adc8" },
+};
+
 export const AiProfileSchema = z.object({
-  provider: z
-    .enum(["openai-compatible", "openai", "anthropic", "google", "openrouter"])
+  protocol: z
+    .enum(["openai-compatible", "anthropic", "openai", "google"])
     .default("openai-compatible"),
+  trust: z.enum(["private", "cloud"]).default("private"),
   base_url: z.string().optional(),
-  model: z.string().default("qwen3-14b-instruct"),
+  model: z.string().min(1),
   api_key_env: z.string().optional(),
+  api_key_cmd: z.string().optional(),
+  temperature: z.number().min(0).max(2).optional(),
+});
+
+export const AiRoutesSchema = z.object({
+  cli_nl: z.string().optional(),
+  decompose: z.string().optional(),
+  ingest: z.string().optional(),
+  triage: z.string().optional(),
+  report: z.string().optional(),
 });
 
 export const ConfigSchema = z.object({
   general: z
     .object({
       timezone: z.string().default("local"),
+      default_area: z.string().min(1).default("research"),
       archive_done_after_days: z.number().int().min(0).default(14),
     })
     .default({
       timezone: "local",
+      default_area: "research",
       archive_done_after_days: 14,
     }),
   ui: z
     .object({
       theme: z.string().default("catppuccin-mocha"),
+      transparent: z.boolean().default(true),
+      default_board_group: z.enum(["area", "status"]).default("area"),
       board_wide_cols: z.number().int().min(80).default(130),
       board_medium_cols: z.number().int().min(60).default(90),
     })
     .default({
       theme: "catppuccin-mocha",
+      transparent: true,
+      default_board_group: "area",
       board_wide_cols: 130,
       board_medium_cols: 90,
     }),
+  areas: z.array(AreaConfigSchema).min(1).default(DEFAULT_AREAS),
+  kinds: z
+    .record(z.string(), KindConfigSchema)
+    .default(DEFAULT_KINDS)
+    .transform((userKinds) => ({ ...DEFAULT_KINDS, ...userKinds })),
   sync: z
     .object({
       ccfddl_url: z.string().url().default("https://ccfddl.com/conference/allconf.yml"),
@@ -52,20 +128,47 @@ export const ConfigSchema = z.object({
       meeting_windows: ["15m"],
       critical_within_hours: 24,
     }),
+  waybar: z
+    .object({
+      areas: z.array(z.string().min(1)).default(["all"]),
+    })
+    .default({
+      areas: ["all"],
+    }),
   ai: z
     .object({
       default_privacy: z.enum(["private", "public"]).default("private"),
-      default_local_profile: z.string().default("local"),
-      default_cloud_profile: z.string().default("cloud"),
+      default_private_profile: z.string().default("qwen-local"),
+      default_cloud_profile: z.string().default("kimi"),
+      cli_write_mode: z.enum(["smart", "confirm", "inbox"]).default("smart"),
+      max_tool_steps: z.number().int().min(1).max(20).default(5),
+      timeout_ms: z.number().int().min(1000).default(45000),
+      routes: AiRoutesSchema.default({}),
       profiles: z.record(z.string(), AiProfileSchema).default({}),
     })
     .default({
       default_privacy: "private",
-      default_local_profile: "local",
-      default_cloud_profile: "cloud",
+      default_private_profile: "qwen-local",
+      default_cloud_profile: "kimi",
+      cli_write_mode: "smart",
+      max_tool_steps: 5,
+      timeout_ms: 45000,
+      routes: {},
       profiles: {},
     }),
 });
 
-export type SlatuiConfig = z.infer<typeof ConfigSchema>;
+export type AreaConfig = z.infer<typeof AreaConfigSchema>;
+export type KindConfig = z.infer<typeof KindConfigSchema>;
 export type AiProfileConfig = z.infer<typeof AiProfileSchema>;
+export type AiRoutesConfig = z.infer<typeof AiRoutesSchema>;
+export type SlatuiConfig = z.infer<typeof ConfigSchema>;
+
+export function getAreaConfig(config: SlatuiConfig, areaKey: string): AreaConfig | undefined {
+  const normalized = areaKey.trim().toLowerCase();
+  return config.areas.find((area) => area.key.toLowerCase() === normalized);
+}
+
+export function resolveAreaPrivacy(config: SlatuiConfig, areaKey: string): "private" | "public" {
+  return getAreaConfig(config, areaKey)?.default_privacy ?? config.ai.default_privacy;
+}

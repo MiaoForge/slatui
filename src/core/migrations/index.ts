@@ -16,20 +16,23 @@ export const MIGRATIONS: readonly Migration[] = [
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
   seq_id INTEGER NOT NULL UNIQUE,
+  area_key TEXT NOT NULL DEFAULT 'research',
   parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
   node_type TEXT NOT NULL CHECK (node_type IN ('project', 'stage', 'task')),
   slug TEXT UNIQUE,
   title TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
-  category TEXT NOT NULL DEFAULT 'misc' CHECK (category IN ('paper', 'exp', 'meet', 'misc')),
+  kind TEXT NOT NULL DEFAULT 'misc',
   status TEXT NOT NULL DEFAULT 'backlog' CHECK (status IN ('backlog', 'in_progress', 'waiting', 'done')),
   priority TEXT NOT NULL DEFAULT 'med' CHECK (priority IN ('low', 'med', 'high', 'urgent')),
   privacy TEXT NOT NULL DEFAULT 'private' CHECK (privacy IN ('private', 'public')),
+  external_ref TEXT,
   blocker_note TEXT,
   waiting_since TEXT,
+  defer_until TEXT,
   due_at TEXT,
   scheduled_at TEXT,
-  recurrence TEXT CHECK (recurrence IS NULL OR recurrence IN ('weekly')),
+  recurrence TEXT CHECK (recurrence IS NULL OR recurrence IN ('daily', 'weekly', 'monthly', 'yearly')),
   tags_json TEXT NOT NULL DEFAULT '[]',
   links_json TEXT NOT NULL DEFAULT '[]',
   sort_order REAL NOT NULL DEFAULT 0,
@@ -40,10 +43,13 @@ CREATE TABLE IF NOT EXISTS nodes (
   updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_nodes_area ON nodes(area_key, node_type, archived_at);
 CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_board ON nodes(node_type, archived_at, status, sort_order);
 CREATE INDEX IF NOT EXISTS idx_nodes_due ON nodes(due_at) WHERE due_at IS NOT NULL AND archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_nodes_sched ON nodes(scheduled_at) WHERE scheduled_at IS NOT NULL AND archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_nodes_defer ON nodes(defer_until) WHERE defer_until IS NOT NULL AND archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_nodes_extref ON nodes(external_ref) WHERE external_ref IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS checklists (
   id TEXT PRIMARY KEY,
@@ -139,13 +145,16 @@ CREATE INDEX IF NOT EXISTS idx_submissions_project ON project_submissions(projec
 
 CREATE TABLE IF NOT EXISTS milestones (
   id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  area_key TEXT NOT NULL DEFAULT 'research',
+  project_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
   submission_id TEXT REFERENCES project_submissions(id) ON DELETE CASCADE,
-  venue TEXT NOT NULL,
-  phase TEXT NOT NULL CHECK (phase IN ('abstract', 'full', 'rebuttal', 'decision', 'camera_ready', 'custom')),
+  venue TEXT NOT NULL DEFAULT '',
+  phase TEXT NOT NULL DEFAULT 'deadline' CHECK (phase IN (
+    'abstract', 'full', 'rebuttal', 'decision', 'camera_ready', 'release', 'deadline', 'custom'
+  )),
   label TEXT NOT NULL DEFAULT '',
   deadline_at TEXT NOT NULL,
-  timezone TEXT NOT NULL DEFAULT 'AoE',
+  timezone TEXT NOT NULL DEFAULT 'local',
   source TEXT NOT NULL DEFAULT 'custom' CHECK (source IN ('conference', 'custom')),
   locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
   status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming', 'done', 'missed', 'skipped')),
@@ -153,15 +162,19 @@ CREATE TABLE IF NOT EXISTS milestones (
   updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_milestones_area ON milestones(area_key, status, deadline_at);
 CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones(project_id, deadline_at);
 CREATE INDEX IF NOT EXISTS idx_milestones_upcoming ON milestones(status, deadline_at);
 
 CREATE TABLE IF NOT EXISTS inbox_drafts (
   id TEXT PRIMARY KEY,
+  area_key TEXT,
   source TEXT NOT NULL CHECK (source IN ('clipboard', 'pipe', 'manual')),
-  route_used TEXT NOT NULL DEFAULT 'local',
+  route_used TEXT NOT NULL DEFAULT 'private',
+  model_used TEXT NOT NULL DEFAULT '',
+  parse_state TEXT NOT NULL DEFAULT 'parsed' CHECK (parse_state IN ('parsed', 'unparsed', 'failed')),
   raw_text TEXT NOT NULL,
-  parsed_payload_json TEXT NOT NULL,
+  parsed_payload_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'discarded')),
   created_at TEXT NOT NULL,
   resolved_at TEXT
@@ -172,12 +185,14 @@ CREATE INDEX IF NOT EXISTS idx_inbox_pending ON inbox_drafts(status, created_at 
 CREATE TABLE IF NOT EXISTS activity_logs (
   id TEXT PRIMARY KEY,
   node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+  area_key TEXT,
   action TEXT NOT NULL,
   payload_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_time ON activity_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_area ON activity_logs(area_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS notification_logs (
   id TEXT PRIMARY KEY,

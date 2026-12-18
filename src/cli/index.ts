@@ -2,17 +2,27 @@
 import pkg from "../../package.json";
 import { loadConfig } from "../config/loader.ts";
 import { getDataVersion, getSchemaVersion, openDatabase } from "../core/db.ts";
+import { runAddCommand } from "./commands/add.ts";
+import { runLsCommand } from "./commands/ls.ts";
+import { runDoneCommand, runMvCommand, runUndoCommand } from "./commands/move.ts";
+import { runShowCommand } from "./commands/show.ts";
 
 const HELP_TEXT = `slatui (slt) v${pkg.version} — Board-first TUI task kanban & conference radar
 
 Usage:
-  slt                 Launch interactive TUI (Board-first)
-  slt doctor          Verify paths, config, and SQLite WAL database health
-  slt --version, -v   Show version
-  slt --help, -h      Show this help message
+  slt                        Launch interactive TUI (Board-first)
+  slt add "<text>" [flags]   Create a task, project, or stage (quick-capture syntax)
+  slt ls [flags]             List tasks, projects, or stages
+  slt show <#id|slug>        Show full details for a node
+  slt mv <#id> <status>      Move node status (backlog|wip|waiting|done)
+  slt done <#id>             Mark node done (rolls recurring tasks automatically)
+  slt undo                   Undo the last reversible action
+  slt doctor                 Verify paths, config, and SQLite WAL database health
+  slt --version, -v          Show version
+  slt --help, -h             Show this help message
 
-Planned subcommands (Phase 1–4):
-  add, ls, show, mv, done, sync, conf, notify, waybar, report, export, ingest, triage, init-desktop
+Planned subcommands (Phase 2–4):
+  sync, conf, notify, waybar, report, export, ingest, triage, init-desktop, ask, do
 `;
 
 function runDoctor(): void {
@@ -32,6 +42,7 @@ function runDoctor(): void {
     console.log(`journal_mode:   ${journalMode}`);
     console.log(`schema_version: v${schemaVersion}`);
     console.log(`data_version:   ${dataVersion}`);
+    console.log(`default_area:   ${config.general.default_area}`);
     console.log(`privacy route:  ${config.ai.default_privacy}`);
   } finally {
     db.close();
@@ -39,7 +50,7 @@ function runDoctor(): void {
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
-  const [command] = argv;
+  const [command, ...rest] = argv;
 
   if (!command) {
     // Strictly lazy-load OpenTUI only when launching the interactive TUI.
@@ -48,26 +59,58 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
-  switch (command) {
-    case "-h":
-    case "--help":
-    case "help":
-      console.log(HELP_TEXT.trimEnd());
-      return;
+  try {
+    switch (command) {
+      case "-h":
+      case "--help":
+      case "help":
+        console.log(HELP_TEXT.trimEnd());
+        return;
 
-    case "-v":
-    case "--version":
-      console.log(`slatui ${pkg.version}`);
-      return;
+      case "-v":
+      case "--version":
+        console.log(`slatui ${pkg.version}`);
+        return;
 
-    case "doctor":
-      runDoctor();
-      return;
+      case "doctor":
+        runDoctor();
+        return;
 
-    default:
-      console.error(`Unknown command: ${command}\n`);
-      console.error(HELP_TEXT.trimEnd());
-      process.exitCode = 1;
+      case "add":
+        runAddCommand(rest);
+        return;
+
+      case "ls":
+      case "list":
+        runLsCommand(rest);
+        return;
+
+      case "show":
+        runShowCommand(rest);
+        return;
+
+      case "mv":
+      case "move":
+        runMvCommand(rest);
+        return;
+
+      case "done":
+        runDoneCommand(rest);
+        return;
+
+      case "undo":
+        runUndoCommand(rest);
+        return;
+
+      default:
+        console.error(`Unknown command: ${command}\n`);
+        console.error(HELP_TEXT.trimEnd());
+        process.exitCode = 1;
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`error: ${message}`);
+    process.exitCode = 1;
   }
 }
 
