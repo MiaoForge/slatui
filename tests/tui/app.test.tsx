@@ -1,0 +1,380 @@
+import { describe, expect, test } from "bun:test";
+import { testRender } from "@opentui/react/test-utils";
+import { act } from "react";
+import { ConfigSchema } from "../../src/config/schema.ts";
+import { openDatabase } from "../../src/core/db.ts";
+import { addChecklistItem, getChecklistProgress } from "../../src/core/repos/checklists.ts";
+import { createNode, getNodeById, listBoardTasks } from "../../src/core/repos/nodes.ts";
+import { App } from "../../src/tui/App.tsx";
+
+function createSeededDb() {
+  const db = openDatabase({ dbPath: ":memory:" });
+  const proj = createNode(db, {
+    area_key: "research",
+    node_type: "project",
+    slug: "cvpr27",
+    title: "CVPR 27",
+  });
+  const activeTask = createNode(db, {
+    area_key: "research",
+    parent_id: proj.id,
+    node_type: "task",
+    title: "Run ablation",
+    kind: "exp",
+    priority: "high",
+    status: "backlog",
+  });
+  const doneTask = createNode(db, {
+    area_key: "research",
+    parent_id: proj.id,
+    node_type: "task",
+    title: "Finished baseline",
+    kind: "paper",
+    status: "done",
+  });
+  const deferredTask = createNode(db, {
+    area_key: "life",
+    node_type: "task",
+    title: "Buy groceries",
+    kind: "errand",
+    defer_until: "2099-01-01T00:00:00.000Z",
+  });
+  const ossTask = createNode(db, {
+    area_key: "oss",
+    node_type: "task",
+    title: "Fix lexer PR",
+    kind: "pr",
+    privacy: "public",
+  });
+  return { db, activeTask, doneTask, deferredTask, ossTask };
+}
+
+describe("tui/App headless rendering & interactions", () => {
+  test("renders wide, medium, and narrow breakpoints cleanly", async () => {
+    const config = ConfigSchema.parse({});
+    const { db } = createSeededDb();
+
+    const wide = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40 },
+    );
+    await wide.renderOnce();
+    const wideFrame = wide.captureCharFrame();
+    expect(wideFrame).toContain("Research");
+    expect(wideFrame).toContain("OSS");
+    expect(wideFrame).toContain("Life");
+    expect(wideFrame).toContain("wide");
+    expect(wideFrame).toContain("Run ablation");
+    await wide.dispose();
+
+    const medium = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 105, height: 35 },
+    );
+    await medium.renderOnce();
+    const mediumFrame = medium.captureCharFrame();
+    expect(mediumFrame).toContain("medium");
+    expect(mediumFrame).toContain("Run ablation");
+    await medium.dispose();
+
+    const narrow = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 75, height: 30 },
+    );
+    await narrow.renderOnce();
+    const narrowFrame = narrow.captureCharFrame();
+    expect(narrowFrame).toContain("narrow");
+    expect(narrowFrame).toContain("RES(");
+    expect(narrowFrame).toContain("Run ablation");
+    await narrow.dispose();
+
+    db.close();
+  });
+
+  test("handles g, Space, u, D, V, Enter/Esc, f, and / interactions", async () => {
+    const config = ConfigSchema.parse({});
+    const { db, activeTask } = createSeededDb();
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40, kittyKeyboard: true },
+    );
+
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await setup.renderOnce();
+      };
+
+      await setup.renderOnce();
+      let frame = setup.captureCharFrame();
+      expect(frame).toContain("Group: Area (g)");
+      expect(frame).not.toContain("Finished baseline");
+      expect(frame).not.toContain("Buy groceries");
+
+      // D shows Done cards in Area view
+      await step(() => setup.mockInput.pressKey("D", { shift: true }));
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Finished baseline");
+
+      // V shows deferred tasks
+      await step(() => setup.mockInput.pressKey("V", { shift: true }));
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Buy groceries");
+
+      // Space advances active task status from backlog -> in_progress and persists to DB
+      await step(() => setup.mockInput.pressKey(" "));
+      expect(getNodeById(db, activeTask.id)?.status).toBe("in_progress");
+
+      // u undoes status transition
+      await step(() => setup.mockInput.pressKey("u"));
+      expect(getNodeById(db, activeTask.id)?.status).toBe("backlog");
+
+      // g toggles Area -> Status grouping
+      await step(() => setup.mockInput.pressKey("g"));
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Group: Status (g)");
+      expect(frame).toContain("Backlog");
+      expect(frame).toContain("In Progress");
+
+      // Enter opens Detail overlay; Esc closes it
+      await step(() => setup.mockInput.pressEnter());
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Checklist (0/0)");
+      await step(() => setup.mockInput.pressEscape());
+      frame = setup.captureCharFrame();
+      expect(frame).not.toContain("Checklist (0/0)");
+
+      // f opens Scope overlay; g does not leak through while open; Esc closes it
+      await step(() => setup.mockInput.pressKey("f"));
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Focus Scope");
+      await step(() => setup.mockInput.pressKey("g"));
+      await step(() => setup.mockInput.pressEscape());
+      frame = setup.captureCharFrame();
+      expect(frame).not.toContain("Focus Scope");
+
+      // Select OSS area via Scope overlay: switches scope & keeps Status view
+      await step(() => setup.mockInput.pressKey("f"));
+      await step(() => setup.mockInput.pressArrow("down")); // research
+      await step(() => setup.mockInput.pressArrow("down")); // oss
+      await step(() => setup.mockInput.pressEnter());
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Scope: OSS");
+      expect(frame).toContain("Fix lexer PR");
+      expect(frame).not.toContain("Run ablation");
+
+      // / opens Fuzzy Jump overlay; Esc closes it
+      await step(() => setup.mockInput.pressKey("/"));
+      frame = setup.captureCharFrame();
+      expect(frame).toContain("Fuzzy Jump");
+      await step(() => setup.mockInput.pressEscape());
+      frame = setup.captureCharFrame();
+      expect(frame).not.toContain("Fuzzy Jump");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+
+  test("L moves card across areas, clears cross-area parent_id, and keeps focus", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const resProj = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "cvpr27",
+      title: "CVPR 27",
+    });
+    const movingTask = createNode(db, {
+      area_key: "research",
+      parent_id: resProj.id,
+      node_type: "task",
+      title: "Move me to OSS",
+      priority: "med",
+      status: "backlog",
+    });
+    // Higher-priority task already sitting at top of OSS column
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Existing urgent OSS",
+      priority: "urgent",
+      status: "in_progress",
+    });
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40, kittyKeyboard: true },
+    );
+
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await setup.renderOnce();
+      };
+
+      await setup.renderOnce();
+      await step(() => setup.mockInput.pressKey("L", { shift: true }));
+
+      const moved = getNodeById(db, movingTask.id);
+      expect(moved?.area_key).toBe("oss");
+      expect(moved?.parent_id).toBeNull();
+
+      // Focus should still follow movingTask (not jump to Existing urgent OSS)
+      await step(() => setup.mockInput.pressEnter());
+      const frame = setup.captureCharFrame();
+      expect(frame).toContain(`#${movingTask.seq_id} Move me to OSS`);
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+
+  test("Quick Capture creates card in focused area and focuses it", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Urgent WIP blocker",
+      priority: "urgent",
+      status: "in_progress",
+    });
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40, kittyKeyboard: true },
+    );
+
+    try {
+      const step = async (fn: () => void | Promise<void>) => {
+        await act(async () => {
+          await fn();
+        });
+        await setup.renderOnce();
+      };
+
+      await setup.renderOnce();
+      await step(() => setup.mockInput.pressKey("a"));
+      await step(() => setup.mockInput.typeText("Captured draft #exp"));
+      await step(() => setup.mockInput.pressEnter());
+
+      const tasks = listBoardTasks(db, { areaKey: "research" });
+      const created = tasks.find((t) => t.title === "Captured draft");
+      expect(created).toBeDefined();
+      expect(created?.kind).toBe("exp");
+
+      // Focus should land on the newly created task
+      await step(() => setup.mockInput.pressEnter());
+      const frame = setup.captureCharFrame();
+      expect(frame).toContain(`#${created?.seq_id} Captured draft`);
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+
+  test("Fuzzy Jump targets exact task even when a hidden deferred card sorts ahead", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    // Hidden deferred task in same area with higher priority (would sit at row 0 if included)
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Hidden deferred WIP",
+      priority: "urgent",
+      status: "in_progress",
+      defer_until: "2099-01-01T00:00:00.000Z",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Visible first",
+      priority: "high",
+      status: "backlog",
+    });
+    const target = createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Jump target zeta",
+      priority: "low",
+      status: "backlog",
+    });
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40, kittyKeyboard: true },
+    );
+
+    try {
+      const step = async (fn: () => void | Promise<void>) => {
+        await act(async () => {
+          await fn();
+        });
+        await setup.renderOnce();
+      };
+
+      await setup.renderOnce();
+      await step(() => setup.mockInput.pressKey("/"));
+      await step(() => setup.mockInput.typeText("zeta"));
+      await step(() => setup.mockInput.pressEnter());
+
+      // Pressing Enter opens detail for the focused card — must match target exactly
+      await step(() => setup.mockInput.pressEnter());
+      const frame = setup.captureCharFrame();
+      expect(frame).toContain(`#${target.seq_id} Jump target zeta`);
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+
+  test("DetailOverlay toggles checklist, cycles status, and cycles priority with persistence", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const task = createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Detail mutations",
+      status: "backlog",
+      priority: "med",
+    });
+    addChecklistItem(db, task.id, "First step");
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 40, kittyKeyboard: true },
+    );
+
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await setup.renderOnce();
+      };
+
+      await setup.renderOnce();
+      await step(() => setup.mockInput.pressEnter());
+      expect(setup.captureCharFrame()).toContain("Checklist (0/1)");
+
+      await step(() => setup.mockInput.pressKey(" "));
+      expect(getChecklistProgress(db, task.id)).toEqual({ done: 1, total: 1 });
+      expect(setup.captureCharFrame()).toContain("Checklist (1/1)");
+
+      await step(() => setup.mockInput.pressKey("s"));
+      expect(getNodeById(db, task.id)?.status).toBe("in_progress");
+
+      await step(() => setup.mockInput.pressKey("p"));
+      expect(getNodeById(db, task.id)?.priority).toBe("high");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+});
