@@ -13,6 +13,12 @@ import {
 
 export type DetailEditField = "checklist" | "link" | "notes" | "blocker" | "due" | "defer" | "ref";
 
+export type DetailSplitState =
+  | { phase: "idle" }
+  | { phase: "loading" }
+  | { phase: "error"; message: string }
+  | { phase: "preview"; items: string[]; routeLabel: string };
+
 const EDIT_FIELD_LABELS: Record<DetailEditField, string> = {
   checklist: "New checklist item",
   link: "Add link (label|kind|target or url)",
@@ -33,6 +39,7 @@ export interface DetailOverlayProps {
   linkIndex: number;
   editField: DetailEditField | null;
   editValue: string;
+  splitState?: DetailSplitState;
   onEditInput: (value: string) => void;
   onEditSubmit: (value: string) => void;
 }
@@ -47,6 +54,7 @@ export function DetailOverlay({
   linkIndex,
   editField,
   editValue,
+  splitState = { phase: "idle" },
   onEditInput,
   onEditSubmit,
 }: DetailOverlayProps) {
@@ -199,6 +207,62 @@ export function DetailOverlay({
           </box>
         </scrollbox>
 
+        {splitState.phase !== "idle" ? (
+          <box
+            flexDirection="column"
+            flexShrink={0}
+            height={
+              splitState.phase === "preview"
+                ? Math.min(Math.max(4, splitState.items.length + 3), Math.max(6, maxHeight - 8))
+                : 3
+            }
+            border
+            borderStyle="rounded"
+            borderColor={
+              splitState.phase === "error"
+                ? PALETTE.red
+                : splitState.phase === "loading"
+                  ? PALETTE.yellow
+                  : PALETTE.green
+            }
+            title={
+              splitState.phase === "loading"
+                ? " AI Checklist Split "
+                : splitState.phase === "error"
+                  ? " AI Checklist Split — Error "
+                  : ` AI Checklist Split (${splitState.routeLabel}) `
+            }
+            paddingLeft={1}
+            paddingRight={1}
+          >
+            {splitState.phase === "loading" ? (
+              <text fg={PALETTE.yellow}>Generating checklist steps with AI... (Esc cancel)</text>
+            ) : splitState.phase === "error" ? (
+              <text fg={PALETTE.red}>
+                {truncateDisplay(`${splitState.message} (Esc dismiss)`, innerWidth - 2)}
+              </text>
+            ) : (
+              <box flexDirection="column" flexGrow={1}>
+                <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY>
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return splitState.items.map((item) => {
+                      const count = (seen.get(item) ?? 0) + 1;
+                      seen.set(item, count);
+                      return (
+                        <text key={`${item}#${count}`} fg={PALETTE.text}>
+                          {truncateDisplay(`  + [ ] ${item}`, innerWidth - 2)}
+                        </text>
+                      );
+                    });
+                  })()}
+                </scrollbox>
+                <text fg={PALETTE.overlay1}>Enter/y: append items Esc/n: cancel</text>
+              </box>
+            )}
+          </box>
+        ) : null}
+
         {editField ? (
           <box
             height={3}
@@ -222,7 +286,7 @@ export function DetailOverlay({
         ) : (
           <text fg={PALETTE.overlay1}>
             {truncateDisplay(
-              "s:status  p:prio  b:blocker  d:due  f:defer  r:ref  c:check  l:link  n:notes  o:open  Esc:close",
+              "s:status p:prio b:blocker d:due f:defer r:ref c:check C:ai-split l:link n:notes o:open Esc:close",
               innerWidth,
             )}
           </text>

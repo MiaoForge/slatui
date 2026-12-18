@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export type CliWriteMode = "smart" | "confirm" | "inbox";
+
 export const AreaConfigSchema = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
@@ -142,7 +144,7 @@ export const ConfigSchema = z.object({
       default_cloud_profile: z.string().default("kimi"),
       cli_write_mode: z.enum(["smart", "confirm", "inbox"]).default("smart"),
       max_tool_steps: z.number().int().min(1).max(20).default(5),
-      timeout_ms: z.number().int().min(1000).default(45000),
+      timeout_ms: z.number().int().min(1000).default(120000),
       routes: AiRoutesSchema.default({}),
       profiles: z.record(z.string(), AiProfileSchema).default({}),
     })
@@ -152,7 +154,7 @@ export const ConfigSchema = z.object({
       default_cloud_profile: "kimi",
       cli_write_mode: "smart",
       max_tool_steps: 5,
-      timeout_ms: 45000,
+      timeout_ms: 120000,
       routes: {},
       profiles: {},
     }),

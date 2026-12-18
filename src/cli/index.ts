@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { parseArgs } from "node:util";
 import pkg from "../../package.json";
 import { loadConfig } from "../config/loader.ts";
 import { getDataVersion, getSchemaVersion, openDatabase } from "../core/db.ts";
@@ -14,6 +15,7 @@ import { runReportCommand } from "./commands/report.ts";
 import { runShowCommand } from "./commands/show.ts";
 import { runSyncCommand } from "./commands/sync.ts";
 import { runWaybarCommand } from "./commands/waybar.ts";
+import { suggestReservedCommand } from "./typo.ts";
 
 const HELP_TEXT = `slatui (slt) v${pkg.version} — Board-first TUI task kanban & conference radar
 
@@ -30,18 +32,28 @@ Usage:
   slt milestone <add|ls>     Manage cross-area hard deadlines & milestones
   slt notify [--dry-run]     Dispatch pending desktop notifications
   slt waybar [--area <keys>] Output Waybar custom module JSON
-  slt report [flags]         Generate Markdown/JSON progress report
+  slt report [--ai] [flags]  Generate Markdown/JSON progress report (optional AI polish)
   slt export [flags]         Export full workspace snapshot (md|json)
   slt init-desktop [flags]   Generate systemd/Waybar/Hyprland integration configs
-  slt doctor                 Verify paths, config, and SQLite WAL database health
+  slt ask "<question>"       Read-only natural-language query (zero write tools)
+  slt do "<instruction>"     Natural-language action with smart/confirm/inbox write guard
+  slt ingest [text] [flags]  Parse clipboard/piped text into Inbox draft (fail-closed)
+  slt triage [--refresh]     Generate cached daily top-3 focus & stale-waiting triage
+  slt "<natural language>"   Free-text AI command (defaults to private local profile)
+  slt doctor [--ai]          Verify paths, config, SQLite WAL health (and AI endpoints)
   slt --version, -v          Show version
   slt --help, -h             Show this help message
-
-Planned subcommands (Phase 4):
-  ingest, triage, ask, do
 `;
 
-function runDoctor(): void {
+async function runDoctor(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      ai: { type: "boolean", default: false },
+    },
+  });
+
   const { config, paths, exists } = loadConfig();
   const db = openDatabase({ dbPath: paths.dbFile });
   try {
@@ -62,6 +74,12 @@ function runDoctor(): void {
     console.log(`privacy route:  ${config.ai.default_privacy}`);
   } finally {
     db.close();
+  }
+
+  if (values.ai) {
+    console.log("");
+    const { runDoctorAi } = await import("./commands/ai.ts");
+    await runDoctorAi();
   }
 }
 
@@ -89,7 +107,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         return;
 
       case "doctor":
-        runDoctor();
+        await runDoctor(rest);
         return;
 
       case "add":
@@ -139,7 +157,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         return;
 
       case "report":
-        runReportCommand(rest);
+        await runReportCommand(rest);
         return;
 
       case "export":
@@ -150,10 +168,48 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         runInitDesktopCommand(rest);
         return;
 
-      default:
-        console.error(`Unknown command: ${command}\n`);
-        console.error(HELP_TEXT.trimEnd());
-        process.exitCode = 1;
+      case "ask": {
+        const { runAskCommand } = await import("./commands/ai.ts");
+        await runAskCommand(rest);
+        return;
+      }
+
+      case "do": {
+        const { runDoCommand } = await import("./commands/ai.ts");
+        await runDoCommand(rest);
+        return;
+      }
+
+      case "ingest": {
+        const { runIngestCommand } = await import("./commands/ai.ts");
+        await runIngestCommand(rest);
+        return;
+      }
+
+      case "triage": {
+        const { runTriageCommand } = await import("./commands/ai.ts");
+        await runTriageCommand(rest);
+        return;
+      }
+
+      default: {
+        if (command.startsWith("-")) {
+          console.error(`Unknown option: ${command}\n`);
+          console.error(HELP_TEXT.trimEnd());
+          process.exitCode = 1;
+          return;
+        }
+        if (argv.length === 1) {
+          const suggestion = suggestReservedCommand(command);
+          if (suggestion) {
+            console.error(`Unknown command: ${command}\nDid you mean \`slt ${suggestion}\`?`);
+            process.exitCode = 1;
+            return;
+          }
+        }
+        const { runFreeTextAiCommand } = await import("./commands/ai.ts");
+        await runFreeTextAiCommand(argv);
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

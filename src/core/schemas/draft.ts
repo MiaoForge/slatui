@@ -1,0 +1,100 @@
+import { z } from "zod";
+
+export const DraftTaskSchema = z.object({
+  title: z.string().min(1),
+  area_key: z.string().min(1),
+  target_project_ref: z.string().nullable().default(null),
+  target_stage_title: z.string().nullable().default(null),
+  kind: z.string().default("misc"),
+  priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
+  status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
+  due_at: z.string().nullable().default(null),
+  defer_until: z.string().nullable().default(null),
+  external_ref: z.string().nullable().default(null),
+  recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().default(null),
+  blocker_note: z.string().nullable().default(null),
+  notes: z.string().default(""),
+  checklist: z.array(z.string().min(1)).default([]),
+});
+
+export const DraftMilestoneSchema = z.object({
+  area_key: z.string().min(1),
+  target_project_ref: z.string().nullable().default(null),
+  venue: z.string().min(1),
+  phase: z.enum([
+    "abstract",
+    "full",
+    "rebuttal",
+    "decision",
+    "camera_ready",
+    "release",
+    "deadline",
+    "custom",
+  ]),
+  deadline_at: z.string().min(1),
+  timezone: z.string().default("local"),
+});
+
+export const DecomposeDraftSchema = z.object({
+  summary: z.string().min(1),
+  suggested_area: z.string().min(1),
+  create_project: z
+    .object({
+      area_key: z.string().min(1),
+      slug: z.string().min(1),
+      title: z.string().min(1),
+    })
+    .nullable()
+    .default(null),
+  tasks: z.array(DraftTaskSchema).default([]),
+  milestones: z.array(DraftMilestoneSchema).default([]),
+});
+
+export const DailyTriageSchema = z.object({
+  top_focus: z
+    .array(
+      z.object({
+        seq_id: z.number().int().positive(),
+        reason: z.string().min(1),
+        next_action: z.string().min(1),
+      }),
+    )
+    .max(3),
+  warnings: z
+    .array(
+      z.object({
+        severity: z.enum(["critical", "warning", "info"]),
+        area_key: z.string(),
+        message: z.string().min(1),
+        seq_id: z.number().int().positive().nullable().default(null),
+      }),
+    )
+    .max(5),
+});
+
+export const ChecklistSplitSchema = z.object({
+  items: z.array(z.string().min(1)).min(1).max(8),
+});
+
+export const UpdateTaskProposalSchema = z.object({
+  proposal_type: z.literal("update_task"),
+  ref: z.string().min(1),
+  patch: z.object({
+    title: z.string().optional(),
+    status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+    priority: z.enum(["low", "med", "high", "urgent"]).optional(),
+    blocker_note: z.string().nullable().optional(),
+    due_at: z.string().nullable().optional(),
+    defer_until: z.string().nullable().optional(),
+    scheduled_at: z.string().nullable().optional(),
+    notes: z.string().optional(),
+    add_checklist: z.array(z.string()).optional(),
+  }),
+});
+
+export type DraftTask = z.infer<typeof DraftTaskSchema>;
+export type DraftMilestone = z.infer<typeof DraftMilestoneSchema>;
+export type DecomposeDraft = z.infer<typeof DecomposeDraftSchema>;
+export type DailyTriage = z.infer<typeof DailyTriageSchema>;
+export type ChecklistSplit = z.infer<typeof ChecklistSplitSchema>;
+export type UpdateTaskProposal = z.infer<typeof UpdateTaskProposalSchema>;

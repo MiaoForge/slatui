@@ -51,7 +51,7 @@ default_private_profile = "qwen-local"
 default_cloud_profile = "kimi"
 cli_write_mode = "smart"               # smart | confirm | inbox
 max_tool_steps = 5                     # 单次对话最大工具调用步数上限
-timeout_ms = 45000                     # 单次请求超时（支持 Esc / Ctrl+C 随时取消）
+timeout_ms = 120000                    # 单次请求超时（适配本地大模型冷启与思考，支持 Esc / Ctrl+C 取消）
 
 # 可按任务场景覆写所用 Profile（同样受隐私护栏校验）
 [ai.routes]

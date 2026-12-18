@@ -15,6 +15,14 @@ import {
   watchConference,
 } from "../core/repos/conferences.ts";
 import {
+  acceptInboxDraft,
+  applyDecomposeDraft,
+  createInboxDraft,
+  discardInboxDraft,
+  listInboxDrafts,
+  updateInboxDraft,
+} from "../core/repos/inbox.ts";
+import {
   bindProjectToConference,
   listProjectSubmissions,
   retargetProjectConference,
@@ -26,6 +34,7 @@ import {
   createNode,
   getNextUpcomingDeadlineSummary,
   getNodeById,
+  getNodeBySeqId,
   getNodeDetail,
   listBoardTasks,
   listProjects,
@@ -35,18 +44,30 @@ import {
   undoLastActivity,
   updateNode,
 } from "../core/repos/nodes.ts";
+import {
+  type DailyTriage,
+  type DecomposeDraft,
+  DecomposeDraftSchema,
+} from "../core/schemas/draft.ts";
 import { parseTimeInput } from "../core/services/time.ts";
 import type { BoardGroupMode, ConferenceCatalogRecord, NodeRecord } from "../core/types.ts";
 import { openExternalTarget } from "../integrations/open.ts";
 import type { SyncReport } from "../sync/types.ts";
 import { BottomBar } from "./components/BottomBar.tsx";
 import { type AppView, TopBar } from "./components/TopBar.tsx";
+import { AiDecomposeOverlay, type AiDecomposePhase } from "./overlays/AiDecomposeOverlay.tsx";
 import { ConfBrowserOverlay } from "./overlays/ConfBrowserOverlay.tsx";
-import { type DetailEditField, DetailOverlay } from "./overlays/DetailOverlay.tsx";
+import {
+  type DetailEditField,
+  DetailOverlay,
+  type DetailSplitState,
+} from "./overlays/DetailOverlay.tsx";
 import { type FuzzyJumpEntry, FuzzyJumpOverlay } from "./overlays/FuzzyJumpOverlay.tsx";
 import { HelpOverlay } from "./overlays/HelpOverlay.tsx";
 import { type ProjectBindOption, ProjectBindOverlay } from "./overlays/ProjectBindOverlay.tsx";
 import { type ScopeOption, ScopeOverlay } from "./overlays/ScopeOverlay.tsx";
+import { TriageOverlay } from "./overlays/TriageOverlay.tsx";
+import { type AiTuiRunners, defaultAiTuiRunners } from "./state/ai-runners.ts";
 import {
   buildAreaBoardColumns,
   buildStatusBoardColumns,
@@ -73,6 +94,7 @@ import {
 import { useDbSync } from "./state/use-db-sync.ts";
 import { areaLabel, areaShort, getThemeSurfaces, PALETTE } from "./theme.ts";
 import { BoardView } from "./views/BoardView.tsx";
+import { InboxView } from "./views/InboxView.tsx";
 import { type RadarSection, RadarView } from "./views/RadarView.tsx";
 import { TreeView } from "./views/TreeView.tsx";
 
@@ -88,10 +110,30 @@ export interface AppProps {
   config: SlatuiConfig;
   customConferencesFile?: string;
   syncRunner?: SyncRunner;
+  aiRunners?: AiTuiRunners;
   onQuit: () => void;
 }
 
-type ActiveOverlay = null | "detail" | "scope" | "fuzzy" | "help" | "conf_browser" | "project_bind";
+type ActiveOverlay =
+  | null
+  | "detail"
+  | "scope"
+  | "fuzzy"
+  | "help"
+  | "conf_browser"
+  | "project_bind"
+  | "ai_decompose"
+  | "triage";
+
+function isPrivacyErrorObject(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "PrivacyRouteError" ||
+    /fail-closed privacy guard|refusing to fall back|refusing to route to cloud|no private ai profile/i.test(
+      error.message,
+    )
+  );
+}
 
 type ScopeState =
   | { kind: "all" }
@@ -109,6 +151,7 @@ export function App({
   config,
   customConferencesFile = "",
   syncRunner,
+  aiRunners = defaultAiTuiRunners,
   onQuit,
 }: AppProps) {
   const { width, height } = useTerminalDimensions();
@@ -159,6 +202,36 @@ export function App({
   const [detailLinkIdx, setDetailLinkIdx] = useState(0);
   const [detailEditField, setDetailEditField] = useState<DetailEditField | null>(null);
   const [detailEditValue, setDetailEditValue] = useState("");
+  const [detailSplitState, setDetailSplitState] = useState<DetailSplitState>({ phase: "idle" });
+
+  const [inboxSelectedIndex, setInboxSelectedIndex] = useState(0);
+  const [inboxShowRaw, setInboxShowRaw] = useState(false);
+  const [inboxNarrowPane, setInboxNarrowPane] = useState<"list" | "preview">("list");
+  const [inboxParsingId, setInboxParsingId] = useState<string | null>(null);
+  const [inboxEditAreaOpen, setInboxEditAreaOpen] = useState(false);
+  const [inboxEditAreaText, setInboxEditAreaText] = useState("");
+
+  const [decomposePhase, setDecomposePhase] = useState<AiDecomposePhase>("input");
+  const [decomposeRouteMode, setDecomposeRouteMode] = useState<"local" | "cloud">("local");
+  const [decomposeText, setDecomposeText] = useState("");
+  const [decomposeDraft, setDecomposeDraft] = useState<DecomposeDraft | null>(null);
+  const [decomposeRouteLabel, setDecomposeRouteLabel] = useState<string | null>(null);
+  const [decomposeRouteTrust, setDecomposeRouteTrust] = useState<string>("private");
+  const [decomposeModelUsed, setDecomposeModelUsed] = useState<string>("");
+  const [decomposeError, setDecomposeError] = useState<string | null>(null);
+  const [decomposeIsPrivacyError, setDecomposeIsPrivacyError] = useState(false);
+
+  const [triagePhase, setTriagePhase] = useState<"loading" | "error" | "ready">("loading");
+  const [triageData, setTriageData] = useState<DailyTriage | null>(null);
+  const [triageCached, setTriageCached] = useState(false);
+  const [triageRouteLabel, setTriageRouteLabel] = useState<string | null>(null);
+  const [triageError, setTriageError] = useState<string | null>(null);
+  const [triageSelectedIndex, setTriageSelectedIndex] = useState(0);
+
+  const decomposeAbortRef = useRef<AbortController | null>(null);
+  const inboxParseAbortRef = useRef<AbortController | null>(null);
+  const splitAbortRef = useRef<AbortController | null>(null);
+  const triageAbortRef = useRef<AbortController | null>(null);
 
   const [scopeIndex, setScopeIndex] = useState(0);
   const [fuzzyQuery, setFuzzyQuery] = useState("");
@@ -192,6 +265,10 @@ export function App({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      decomposeAbortRef.current?.abort();
+      inboxParseAbortRef.current?.abort();
+      splitAbortRef.current?.abort();
+      triageAbortRef.current?.abort();
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
@@ -340,15 +417,13 @@ export function App({
 
   const safeProjectBindIndex = clampSelection(projectBindIndex, projectBindOptions.length);
 
-  const inboxPendingCount = useMemo(() => {
+  const inboxDrafts = useMemo(() => {
     void revision;
-    const row = db
-      .query<{ count: number }, []>(
-        "SELECT COUNT(*) AS count FROM inbox_drafts WHERE status = 'pending'",
-      )
-      .get();
-    return row?.count ?? 0;
+    return listInboxDrafts(db, { status: "pending" });
   }, [db, revision]);
+  const inboxPendingCount = inboxDrafts.length;
+  const safeInboxIndex = clampSelection(inboxSelectedIndex, inboxDrafts.length);
+  const selectedInboxDraft = inboxDrafts[safeInboxIndex] ?? null;
 
   const upcomingDeadline = useMemo(() => {
     void revision;
@@ -927,6 +1002,282 @@ export function App({
     }
   }, [bump, config, customConferencesFile, db, showToast, syncRunner, syncing]);
 
+  const openAiDecompose = useCallback(() => {
+    decomposeAbortRef.current?.abort();
+    decomposeAbortRef.current = null;
+    setDecomposePhase("input");
+    setDecomposeRouteMode("local");
+    setDecomposeText("");
+    setDecomposeDraft(null);
+    setDecomposeRouteLabel(null);
+    setDecomposeError(null);
+    setDecomposeIsPrivacyError(false);
+    setOverlay("ai_decompose");
+  }, []);
+
+  const triggerAiDecompose = useCallback(
+    async (raw: string, routeModeOverride?: "local" | "cloud") => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        showToast("Enter some text to decompose", "error");
+        return;
+      }
+      const mode = routeModeOverride ?? decomposeRouteMode;
+      decomposeAbortRef.current?.abort();
+      const controller = new AbortController();
+      decomposeAbortRef.current = controller;
+
+      setDecomposePhase("loading");
+      setDecomposeError(null);
+      setDecomposeIsPrivacyError(false);
+
+      try {
+        const areaHint = scope.kind === "area" || scope.kind === "node" ? scope.areaKey : undefined;
+        const res = await aiRunners.decompose(db, config, trimmed, {
+          explicitRoute: mode,
+          areaKey: areaHint,
+          abortSignal: controller.signal,
+        });
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setDecomposeDraft(res.draft);
+        setDecomposeRouteLabel(`${res.route.profileName} · ${res.route.profile.model}`);
+        setDecomposeRouteTrust(res.route.trust);
+        setDecomposeModelUsed(res.route.profile.model);
+        setDecomposePhase("preview");
+      } catch (error) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setDecomposeError(message);
+        setDecomposeIsPrivacyError(isPrivacyErrorObject(error));
+        setDecomposePhase("error");
+      } finally {
+        if (decomposeAbortRef.current === controller) {
+          decomposeAbortRef.current = null;
+        }
+      }
+    },
+    [aiRunners, config, db, decomposeRouteMode, scope, showToast],
+  );
+
+  const applyDecomposeToBoard = useCallback(() => {
+    if (!decomposeDraft) return;
+    try {
+      const res = applyDecomposeDraft(db, decomposeDraft, config);
+      setOverlay(null);
+      setDecomposeDraft(null);
+      setDecomposeText("");
+      setDecomposePhase("input");
+      bump();
+      showToast(
+        `Applied: ${res.tasks.length} task(s), ${res.milestones.length} milestone(s), ${res.checklistCount} step(s)`,
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [bump, config, db, decomposeDraft, showToast]);
+
+  const saveDecomposeToInbox = useCallback(() => {
+    if (!decomposeDraft) return;
+    try {
+      const saved = createInboxDraft(db, {
+        area_key: decomposeDraft.tasks[0]?.area_key ?? decomposeDraft.suggested_area,
+        source: "manual",
+        route_used: decomposeRouteTrust,
+        model_used: decomposeModelUsed,
+        parse_state: "parsed",
+        raw_text: decomposeText.trim() || decomposeDraft.summary,
+        parsed_payload: decomposeDraft as unknown as Record<string, unknown>,
+      });
+      setOverlay(null);
+      setDecomposeDraft(null);
+      setDecomposeText("");
+      setDecomposePhase("input");
+      bump();
+      showToast(`Saved draft ${saved.id.slice(0, 8)} to [4] Inbox`);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [bump, db, decomposeDraft, decomposeModelUsed, decomposeRouteTrust, decomposeText, showToast]);
+
+  const triggerInboxParse = useCallback(
+    async (draftId: string) => {
+      inboxParseAbortRef.current?.abort();
+      const controller = new AbortController();
+      inboxParseAbortRef.current = controller;
+      setInboxParsingId(draftId);
+      showToast("Parsing draft with AI...");
+      try {
+        const updated = await aiRunners.parseDraft(db, config, draftId, {
+          abortSignal: controller.signal,
+        });
+        if (controller.signal.aborted || !mountedRef.current) return;
+        bump();
+        showToast(`Parsed draft → ${updated.route_used}/${updated.model_used || "ai"}`);
+      } catch (error) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        bump();
+        showToast(
+          `Parse failed: ${error instanceof Error ? error.message : String(error)}`,
+          "error",
+        );
+      } finally {
+        if (inboxParseAbortRef.current === controller) {
+          inboxParseAbortRef.current = null;
+          if (mountedRef.current) {
+            setInboxParsingId(null);
+          }
+        }
+      }
+    },
+    [aiRunners, bump, config, db, showToast],
+  );
+
+  const applyInboxAreaEditSubmit = useCallback(
+    (raw: string) => {
+      if (!selectedInboxDraft) {
+        setInboxEditAreaOpen(false);
+        return;
+      }
+      const trimmed = raw.trim();
+      const normalized = trimmed ? (getAreaConfig(config, trimmed)?.key ?? trimmed) : null;
+      if (trimmed && !getAreaConfig(config, trimmed)) {
+        showToast(`Unknown area "${trimmed}"`, "error");
+        return;
+      }
+      let nextPayload: Record<string, unknown> | undefined;
+      if (
+        normalized &&
+        selectedInboxDraft.parse_state === "parsed" &&
+        selectedInboxDraft.parsed_payload.proposal_type !== "update_task"
+      ) {
+        const parsed = DecomposeDraftSchema.safeParse(selectedInboxDraft.parsed_payload);
+        if (parsed.success) {
+          nextPayload = {
+            ...parsed.data,
+            suggested_area: normalized,
+            create_project: parsed.data.create_project
+              ? { ...parsed.data.create_project, area_key: normalized }
+              : null,
+            tasks: parsed.data.tasks.map((t) => ({ ...t, area_key: normalized })),
+            milestones: parsed.data.milestones.map((ms) => ({ ...ms, area_key: normalized })),
+          };
+        }
+      }
+      updateInboxDraft(
+        db,
+        selectedInboxDraft.id,
+        nextPayload
+          ? { area_key: normalized, parsed_payload: nextPayload }
+          : { area_key: normalized },
+      );
+      setInboxEditAreaOpen(false);
+      setInboxEditAreaText("");
+      bump();
+      showToast(normalized ? `Draft area → ${normalized}` : "Cleared draft area override");
+    },
+    [bump, config, db, selectedInboxDraft, showToast],
+  );
+
+  const triggerDetailChecklistSplit = useCallback(
+    async (nodeId: string) => {
+      splitAbortRef.current?.abort();
+      const controller = new AbortController();
+      splitAbortRef.current = controller;
+      setDetailSplitState({ phase: "loading" });
+      try {
+        const res = await aiRunners.checklistSplit(db, config, nodeId, {
+          abortSignal: controller.signal,
+        });
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setDetailSplitState({
+          phase: "preview",
+          items: res.result.items,
+          routeLabel: `${res.route.profileName} · ${res.route.trust}`,
+        });
+      } catch (error) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setDetailSplitState({
+          phase: "error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        if (splitAbortRef.current === controller) {
+          splitAbortRef.current = null;
+        }
+      }
+    },
+    [aiRunners, config, db],
+  );
+
+  const triggerDailyTriage = useCallback(
+    async (refresh: boolean) => {
+      triageAbortRef.current?.abort();
+      const controller = new AbortController();
+      triageAbortRef.current = controller;
+      setTriagePhase("loading");
+      setTriageError(null);
+      setOverlay("triage");
+      try {
+        const res = await aiRunners.dailyTriage(db, config, {
+          refresh,
+          abortSignal: controller.signal,
+        });
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setTriageData(res.triage);
+        setTriageCached(res.cached);
+        setTriageRouteLabel(res.route ? `${res.route.profileName} · ${res.route.trust}` : "cached");
+        setTriageSelectedIndex(0);
+        setTriagePhase("ready");
+      } catch (error) {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setTriageError(error instanceof Error ? error.message : String(error));
+        setTriagePhase("error");
+      } finally {
+        if (triageAbortRef.current === controller) {
+          triageAbortRef.current = null;
+        }
+      }
+    },
+    [aiRunners, config, db],
+  );
+
+  const jumpFromTriageToTask = useCallback(
+    (seqId: number) => {
+      const target = getNodeBySeqId(db, seqId);
+      if (target?.node_type !== "task") {
+        showToast(`Task #${seqId} not found`, "error");
+        return;
+      }
+      const nextScope: ScopeState = { kind: "all" };
+      const nextShowDone = showDoneInArea || (groupMode === "area" && target.status === "done");
+      const isTargetDeferred = Boolean(
+        target.status !== "done" &&
+          target.defer_until &&
+          target.defer_until > new Date().toISOString(),
+      );
+      const nextShowDeferred = showDeferred || isTargetDeferred;
+
+      setScope(nextScope);
+      setActiveView("board");
+      if (nextShowDone !== showDoneInArea) setShowDoneInArea(nextShowDone);
+      if (nextShowDeferred !== showDeferred) setShowDeferred(nextShowDeferred);
+
+      const pos = locateTaskOnBoard(target.id, {
+        groupMode,
+        scope: nextScope,
+        showDone: nextShowDone,
+        showDeferred: nextShowDeferred,
+      });
+      if (pos) {
+        setFocusedCol(pos.col);
+        setFocusedRow(pos.row);
+      }
+      setOverlay(null);
+      showToast(`Jumped to #${target.seq_id} ${target.title}`);
+    },
+    [db, groupMode, locateTaskOnBoard, showDeferred, showDoneInArea, showToast],
+  );
+
   useKeyboard((key) => {
     if (key.ctrl && key.name === "c") {
       onQuit();
@@ -936,6 +1287,78 @@ export function App({
     const ch = getPlainChar(key);
 
     // 1. Overlays own keyboard input.
+    if (overlay === "ai_decompose") {
+      if (key.name === "escape") {
+        if (decomposePhase === "loading") {
+          decomposeAbortRef.current?.abort();
+          decomposeAbortRef.current = null;
+          setDecomposePhase("input");
+          showToast("Cancelled AI decompose");
+          return;
+        }
+        if (decomposePhase === "preview" || decomposePhase === "error") {
+          setDecomposePhase("input");
+          return;
+        }
+        setOverlay(null);
+        return;
+      }
+      if (key.name === "tab" && (decomposePhase === "input" || decomposePhase === "error")) {
+        setDecomposeRouteMode((prev) => {
+          const next = prev === "local" ? "cloud" : "local";
+          showToast(`AI route → ${next.toUpperCase()}`);
+          return next;
+        });
+        return;
+      }
+      if (decomposePhase === "error" && (key.name === "return" || key.name === "enter")) {
+        void triggerAiDecompose(decomposeText);
+        return;
+      }
+      if (decomposePhase === "preview") {
+        if (key.name === "return" || key.name === "enter" || ch === "y") {
+          applyDecomposeToBoard();
+          return;
+        }
+        if ((key.ctrl && key.name === "i") || ch === "s") {
+          saveDecomposeToInbox();
+        }
+      }
+      return;
+    }
+
+    if (overlay === "triage") {
+      if (key.name === "escape") {
+        triageAbortRef.current?.abort();
+        triageAbortRef.current = null;
+        setOverlay(null);
+        return;
+      }
+      if (ch === "r") {
+        void triggerDailyTriage(true);
+        return;
+      }
+      if (triagePhase === "ready" && triageData) {
+        const len = triageData.top_focus.length;
+        const safeIdx = clampSelection(triageSelectedIndex, len);
+        if (ch === "j" || key.name === "down") {
+          setTriageSelectedIndex(clampSelection(safeIdx + 1, len));
+          return;
+        }
+        if (ch === "k" || key.name === "up") {
+          setTriageSelectedIndex(clampSelection(safeIdx - 1, len));
+          return;
+        }
+        if (key.name === "return" || key.name === "enter") {
+          const item = triageData.top_focus[safeIdx];
+          if (item) {
+            jumpFromTriageToTask(item.seq_id);
+          }
+        }
+      }
+      return;
+    }
+
     if (overlay === "help") {
       if (key.name === "escape" || ch === "?") {
         setOverlay(null);
@@ -1078,6 +1501,40 @@ export function App({
     }
 
     if (overlay === "detail") {
+      if (detailSplitState.phase === "loading") {
+        if (key.name === "escape") {
+          splitAbortRef.current?.abort();
+          splitAbortRef.current = null;
+          setDetailSplitState({ phase: "idle" });
+          showToast("Cancelled AI checklist split");
+        }
+        return;
+      }
+      if (detailSplitState.phase === "error") {
+        if (key.name === "escape") {
+          setDetailSplitState({ phase: "idle" });
+        }
+        return;
+      }
+      if (detailSplitState.phase === "preview") {
+        if (key.name === "escape" || ch === "n") {
+          setDetailSplitState({ phase: "idle" });
+          return;
+        }
+        if ((key.name === "return" || key.name === "enter" || ch === "y") && detailData) {
+          db.transaction(() => {
+            for (const itemTitle of detailSplitState.items) {
+              const trimmed = itemTitle.trim();
+              if (trimmed) addChecklistItem(db, detailData.node.id, trimmed);
+            }
+          })();
+          const count = detailSplitState.items.length;
+          setDetailSplitState({ phase: "idle" });
+          bump();
+          showToast(`Appended ${count} checklist item(s)`);
+        }
+        return;
+      }
       if (detailEditField !== null) {
         if (key.name === "escape") {
           setDetailEditField(null);
@@ -1087,11 +1544,17 @@ export function App({
       }
 
       if (key.name === "escape") {
+        setDetailSplitState({ phase: "idle" });
         setOverlay(null);
         setDetailNodeId(null);
         return;
       }
       if (!detailData) return;
+
+      if (isShiftedLetter(key, "c", "C")) {
+        void triggerDetailChecklistSplit(detailData.node.id);
+        return;
+      }
 
       const checklistCount = detailData.checklists.length;
       const safeCheckIdx = clampSelection(detailChecklistIdx, checklistCount);
@@ -1201,10 +1664,21 @@ export function App({
       }
       return;
     }
+    if (inboxEditAreaOpen) {
+      if (key.name === "escape") {
+        setInboxEditAreaOpen(false);
+        setInboxEditAreaText("");
+      }
+      return;
+    }
 
     // 3. Global hotkeys.
     if (ch === "q") {
       onQuit();
+      return;
+    }
+    if (ch === "i" || (key.ctrl && key.name === "k")) {
+      openAiDecompose();
       return;
     }
     if (ch === "1") {
@@ -1400,6 +1874,10 @@ export function App({
         void triggerSync();
         return;
       }
+      if (ch === "t") {
+        void triggerDailyTriage(false);
+        return;
+      }
       if (ch === "u") {
         const undone = undoLastActivity(db);
         bump();
@@ -1518,7 +1996,81 @@ export function App({
       return;
     }
 
-    // 6. Board hotkeys.
+    // 6. View-specific hotkeys: Inbox
+    if (activeView === "inbox") {
+      if (key.name === "escape" && inboxParsingId) {
+        inboxParseAbortRef.current?.abort();
+        inboxParseAbortRef.current = null;
+        setInboxParsingId(null);
+        showToast("Cancelled draft parsing");
+        return;
+      }
+      if (ch === "j" || key.name === "down") {
+        setInboxSelectedIndex(clampSelection(safeInboxIndex + 1, inboxDrafts.length));
+        return;
+      }
+      if (ch === "k" || key.name === "up") {
+        setInboxSelectedIndex(clampSelection(safeInboxIndex - 1, inboxDrafts.length));
+        return;
+      }
+      if (key.name === "tab") {
+        setInboxNarrowPane((p) => (p === "list" ? "preview" : "list"));
+        return;
+      }
+      if (ch === "r") {
+        if (width < 110 && inboxNarrowPane === "list") {
+          setInboxNarrowPane("preview");
+          setInboxShowRaw(true);
+        } else {
+          setInboxShowRaw((prev) => !prev);
+        }
+        return;
+      }
+      if (ch === "u") {
+        const undone = undoLastActivity(db);
+        bump();
+        showToast(undone ? undone.message : "Nothing to undo");
+        return;
+      }
+      if (!selectedInboxDraft) return;
+      if (ch === "y" || key.name === "return" || key.name === "enter") {
+        if (selectedInboxDraft.parse_state !== "parsed") {
+          showToast("Draft not parsed yet — press p to parse with AI first", "error");
+          return;
+        }
+        try {
+          const applied = acceptInboxDraft(db, selectedInboxDraft.id, config);
+          bump();
+          showToast(
+            `Accepted: ${applied.tasks.length} task(s), ${applied.milestones.length} milestone(s), ${applied.checklistCount} step(s)`,
+          );
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : String(error), "error");
+        }
+        return;
+      }
+      if (ch === "d") {
+        try {
+          discardInboxDraft(db, selectedInboxDraft.id);
+          bump();
+          showToast("Discarded draft");
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : String(error), "error");
+        }
+        return;
+      }
+      if (ch === "e") {
+        setInboxEditAreaText("");
+        setInboxEditAreaOpen(true);
+        return;
+      }
+      if (ch === "p") {
+        void triggerInboxParse(selectedInboxDraft.id);
+      }
+      return;
+    }
+
+    // 7. Board hotkeys.
     if (activeView !== "board") {
       return;
     }
@@ -1676,29 +2228,43 @@ export function App({
   });
 
   const bottomHints =
-    overlay === "detail"
-      ? "Detail: j/k/Space checklist · c/l/n/b/d/f/r edit · s status · p prio · o open · Esc close"
-      : overlay === "scope"
-        ? "Scope: j/k move · Enter apply · Esc close"
-        : overlay === "fuzzy"
-          ? "Jump: type to filter · Up/Down move · Enter jump · Esc close"
-          : overlay === "conf_browser"
-            ? confSearchFocused
-              ? "Browser search: type query · Up/Down move · Enter done · Esc cancel"
-              : "Browser: / search · j/k move · Tab sub · Ctrl+R rank · w watch · b bind · o open · Esc close"
-            : overlay === "project_bind"
-              ? "Select: j/k move · Enter confirm · Esc close"
-              : captureOpen
-                ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due: defer: +weekly"
-                : treeCreateOpen
-                  ? "New node: Enter create · Esc cancel"
-                  : activeView === "board"
-                    ? "h/j/k/l:nav  g:group  Space:step  H/L:move  a:add  Enter:detail  f:scope  D:done  V:defer  u:undo  /:jump  ?:help  q:quit"
-                    : activeView === "tree"
-                      ? "j/k:nav  h/l:fold  Enter:scope/detail  Space:step  n:child  a:add  o:open  u:undo  /:jump  ?:help  q:quit"
-                      : activeView === "radar"
-                        ? "Tab:pane  j/k:nav  Enter:open  c:browse  w:unwatch  b:bind  R:retarget  L:lock  x:ack  s:sync  o:url  ?:help"
-                        : "1-4:views  /:jump  ?:help  q:quit";
+    overlay === "ai_decompose"
+      ? decomposePhase === "input"
+        ? "AI Decompose: Enter submit · Tab local/cloud · Esc close"
+        : decomposePhase === "loading"
+          ? "AI Decompose: running... Esc cancel"
+          : decomposePhase === "error"
+            ? "AI Decompose: Enter retry · Tab switch route · Esc back"
+            : "AI Decompose: Enter/y apply · Ctrl+I/s save to Inbox · Esc edit"
+      : overlay === "triage"
+        ? "Triage: j/k select · Enter jump to Board · r refresh · Esc close"
+        : overlay === "detail"
+          ? detailSplitState.phase === "preview"
+            ? "AI Split: Enter/y append · Esc/n cancel"
+            : "Detail: j/k/Space checklist · c add · C AI-split · s status · p prio · o open · Esc close"
+          : overlay === "scope"
+            ? "Scope: j/k move · Enter apply · Esc close"
+            : overlay === "fuzzy"
+              ? "Jump: type to filter · Up/Down move · Enter jump · Esc close"
+              : overlay === "conf_browser"
+                ? confSearchFocused
+                  ? "Browser search: type query · Up/Down move · Enter done · Esc cancel"
+                  : "Browser: / search · j/k move · Tab sub · Ctrl+R rank · w watch · b bind · o open · Esc close"
+                : overlay === "project_bind"
+                  ? "Select: j/k move · Enter confirm · Esc close"
+                  : captureOpen
+                    ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due: defer: +weekly"
+                    : treeCreateOpen
+                      ? "New node: Enter create · Esc cancel"
+                      : inboxEditAreaOpen
+                        ? "Draft Area: Enter save · empty clears · Esc cancel"
+                        : activeView === "board"
+                          ? "h/j/k/l:nav g:group Space:step H/L:move a:add i:AI Enter:detail f:scope D:done V:defer u:undo /:jump ?:help q:quit"
+                          : activeView === "tree"
+                            ? "j/k:nav h/l:fold Enter:scope/detail Space:step n:child a:add i:AI o:open u:undo /:jump ?:help q:quit"
+                            : activeView === "radar"
+                              ? "Tab:pane j/k:nav Enter:open c:browse w:unwatch b:bind R:retarget L:lock x:ack s:sync t:triage i:AI o:url ?:help"
+                              : "j/k:nav y/Enter:accept p:parse e:area r:raw Tab:pane d:discard i:AI u:undo ?:help q:quit";
 
   const bindTitle =
     projectBindState?.kind === "bind"
@@ -1768,30 +2334,20 @@ export function App({
           syncing={syncing}
         />
       ) : (
-        <box
-          flexGrow={1}
-          flexDirection="column"
-          justifyContent="center"
-          alignItems="center"
-          padding={2}
-          backgroundColor={surfaces.panelBg}
-        >
-          <box
-            border
-            borderStyle="rounded"
-            borderColor={PALETTE.surface2}
-            backgroundColor={surfaces.overlayBg}
-            padding={1}
-            flexDirection="column"
-            gap={1}
-            title=" INBOX — Coming Next "
-          >
-            <text fg={PALETTE.text}>
-              {`AI Inbox lands in Phase 4. Pending drafts: ${inboxPendingCount}.`}
-            </text>
-            <text fg={PALETTE.subtext0}>Press 1 to return to [1] Board.</text>
-          </box>
-        </box>
+        <InboxView
+          drafts={inboxDrafts}
+          selectedIndex={safeInboxIndex}
+          width={width}
+          config={config}
+          surfaces={surfaces}
+          showRaw={inboxShowRaw}
+          narrowPane={inboxNarrowPane}
+          parsingDraftId={inboxParsingId}
+          editAreaOpen={inboxEditAreaOpen}
+          editAreaText={inboxEditAreaText}
+          onEditAreaInput={setInboxEditAreaText}
+          onEditAreaSubmit={applyInboxAreaEditSubmit}
+        />
       )}
 
       {/* Allow Quick Capture opened from Tree to render cleanly while activeView === "tree" */}
@@ -1842,8 +2398,43 @@ export function App({
           linkIndex={clampSelection(detailLinkIdx, detailData.node.links.length)}
           editField={detailEditField}
           editValue={detailEditValue}
+          splitState={detailSplitState}
           onEditInput={setDetailEditValue}
           onEditSubmit={applyDetailEditSubmit}
+        />
+      ) : null}
+
+      {overlay === "ai_decompose" ? (
+        <AiDecomposeOverlay
+          phase={decomposePhase}
+          routeMode={decomposeRouteMode}
+          inputText={decomposeText}
+          draft={decomposeDraft}
+          routeLabel={decomposeRouteLabel}
+          errorMessage={decomposeError}
+          isPrivacyError={decomposeIsPrivacyError}
+          config={config}
+          width={width}
+          height={height}
+          surfaces={surfaces}
+          onInputChange={setDecomposeText}
+          onInputSubmit={(val) => {
+            void triggerAiDecompose(val);
+          }}
+        />
+      ) : null}
+
+      {overlay === "triage" ? (
+        <TriageOverlay
+          phase={triagePhase}
+          triage={triageData}
+          cached={triageCached}
+          routeLabel={triageRouteLabel}
+          errorMessage={triageError}
+          selectedIndex={clampSelection(triageSelectedIndex, triageData?.top_focus.length ?? 0)}
+          width={width}
+          height={height}
+          surfaces={surfaces}
         />
       ) : null}
 
