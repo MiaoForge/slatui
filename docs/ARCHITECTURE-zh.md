@@ -55,7 +55,7 @@ slatui/
 │   │   └── commands/           # add / ls / show / mv / done / undo / sync / conf / notify / waybar / report / export / ingest / triage / init-desktop
 │   ├── config/
 │   │   ├── paths.ts            # XDG 路径解析 + SLATUI_* 环境变量覆盖
-│   │   ├── schema.ts           # config.toml（含 areas / kinds / ui / sync / ai）与 conferences.toml 的 Zod Schema
+│   │   ├── schema.ts           # config.toml（含 areas / kinds / ui / keybindings / sync / ai）与 conferences.toml 的 Zod Schema
 │   │   └── loader.ts           # 配置读取与默认值合并
 │   ├── core/
 │   │   ├── db.ts               # bun:sqlite 连接工厂（WAL / busy_timeout / foreign_keys / data_version）
@@ -95,7 +95,7 @@ slatui/
 │       ├── state/              # 双视角 Board 模型、CJK 宽度截断、WAL data_version 热刷新 Hook
 │       ├── components/         # TopBar, BottomBar, TaskCard, ProgressBar
 │       ├── views/              # BoardView (Area/Status + 3档断点), TreeView (65/35), RadarView (3区), InboxView (36/64)
-│       └── overlays/           # DetailOverlay, AiDecomposeOverlay, FuzzyJumpOverlay, ScopeOverlay, ConfBrowserOverlay, HelpOverlay
+│       └── overlays/           # CommandPaletteOverlay, ConfigOverlay, DetailOverlay, AiDecomposeOverlay, FuzzyJumpOverlay, ScopeOverlay, ConfBrowserOverlay, HelpOverlay
 └── tests/
     ├── core/                   # 内存/临时 SQLite 仓库、防环、延后、4档周期、改投、Undo 测试
     ├── sync/                   # ccf-ddl YAML fixture、AoE 时区、Diff 变更检测测试
@@ -490,8 +490,8 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 
 ### 9.3 分层按键调度
 1. **文本输入激活态**（底部快录框、浮窗输入框）→ 输入框独占按键（`Esc` 取消，`Enter` 提交）；
-2. **浮窗栈顶**（Detail / AI / FuzzyJump / Scope / ConfBrowser / Help）→ 浮窗独占；
-3. **全局热键**（`1–4` 切页、`i`/`Ctrl+K` AI 拆解、`/`/`Ctrl+P` 模糊跳、`?` 帮助、`q` 退出）；
+2. **浮窗栈顶**（CommandPalette / Config / Detail / AI / FuzzyJump / Scope / ConfBrowser / Help）→ 浮窗独占；
+3. **全局热键**（`?`/`:` 命令面板、`F1` 帮助、`1–4` 切页、`Ctrl+K` AI 拆解、`/`/`Ctrl+P` 模糊跳、`u` 撤销、`q` 退出；默认 `ijkl` 预设，支持 `[keybindings]` 切 `vim`）；
 4. **当前页面热键**（Board / Tree / Radar / Inbox 各自专属操作）。
 
 ---

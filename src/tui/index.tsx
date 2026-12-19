@@ -30,6 +30,7 @@ export async function launchTui(): Promise<void> {
         db={db}
         dbPath={paths.dbFile}
         config={config}
+        configFile={paths.configFile}
         customConferencesFile={paths.customConferencesFile}
         syncRunner={(targetDb, cfg, customConfsFile) =>
           syncConferences(targetDb, {

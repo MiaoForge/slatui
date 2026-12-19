@@ -27,9 +27,11 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
   - **`[4] Inbox`**: 36/64 split AI draft review queue (`[PIPE]`/`[CLIP]`/`[MANUAL]`,
     `[LOCAL]`/`[CLOUD]`, `[PARSED]`/`[UNPARSED]`/`[FAILED]`), raw/structured toggle (`r`), area
     override (`e`), AI parse/re-parse (`p`), transactional accept (`y`/`Enter`), and discard (`d`).
-  - **Global overlays**: Card Detail (`Enter` — interactive checklists, dependencies, system
-    links, inline edits, `C` AI checklist split), AI Decompose (`i` / `Ctrl+K`), Fuzzy Jump (`/` /
-    `Ctrl+P`), Scope filter (`f`), and Help (`?`).
+  - **Global overlays**: Floating Command Palette (`?` / `:`), Visual Config & Keybindings (`config`
+    command — live `ijkl`/`vim` preset switching, conflict guard, atomic save), Card Detail
+    (`Enter` — interactive checklists, dependencies, `xdg-open` links, inline edits, `C` AI
+    checklist split), AI Decompose (`Ctrl+K`), Fuzzy Jump (`/` / `Ctrl+P`), Scope filter (`f`), and
+    dynamic Help (`F1` / `help` command).
 - **Automated conference monitoring (`ccf-ddl` + custom TOML)**:
   - Incremental `allconf.yml` sync with `ETag` (`304 Not Modified`) plus local
     `~/.config/slatui/conferences.toml` support (flat and nested formats).
@@ -138,22 +140,27 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 
 ## Keybindings Overview
 
-| Scope | Keys | Action |
+Default preset is **`ijkl`** (`i`/`j`/`k`/`l` + Arrows; switch live to **`vim`** via `:config preset vim` or the `config` overlay under `[keybindings]`):
+
+| Scope | Keys (`ijkl` default / `vim`) | Action |
 | --- | --- | --- |
+| Global | `?` / `:` | Floating Command Palette (`config`, `help`, `add`, `scope`, ...) |
+| Global | `F1` | Dynamic Keybindings Help overlay |
 | Global | `1` / `2` / `3` / `4` | Switch Board / Tree / Radar / Inbox |
-| Global | `i` / `Ctrl+K` | AI Decompose overlay (`Tab` switches local/cloud in input/error) |
+| Global | `Ctrl+K` | AI Decompose overlay (`Tab` switches local/cloud in input/error) |
 | Global | `/` / `Ctrl+P` | Fuzzy Jump across nodes & conferences |
-| Global | `u` / `?` / `q` | Undo / Help / Quit |
-| Board | `h` `j` `k` `l` | Navigate columns and cards |
-| Board | `g` | Toggle Area / Status grouping |
-| Board | `Space` / `H` `L` | Cycle status / move card across columns |
-| Board | `a` / `Enter` / `f` | Quick Capture / Detail / Scope filter |
+| Global | `u` / `q` | Undo / Quit |
+| Board | `i` `j` `k` `l` (`h` `j` `k` `l`) / Arrows | Navigate columns and cards |
+| Board | `J` `L` (`H` `L`) | Move card across columns |
+| Board | `g` / `Space` / `Enter` / `f` | Toggle Area/Status / cycle status / Detail / Scope |
+| Board | `a` / `e` / `d` | Quick Capture / rename title / soft-archive (`u` undo) |
 | Board | `D` / `V` / `A` | Toggle Done / toggle deferred / archive Done |
-| Detail | `j` `k` `Space` / `c` `C` `x` | Checklist nav & toggle / add, AI split, delete |
-| Detail | `s` / `p` / `b` `d` `f` `r` / `l` `o` | Status / priority / inline edits / add & open link |
-| Tree | `h` `l` / `Enter` / `n` / `a` | Fold & expand / Scope or Detail / new child / Quick Capture |
+| Detail | `i` `k` (`k` `j`) `Space` / `c` `C` `x` | Checklist nav & toggle / add, AI split, delete |
+| Detail | `e` `n` `t` `T` `f` `b` `r` | Edit title / notes / due / scheduled / defer / blocker / ref |
+| Detail | `s` / `p` / `L` `o` `Tab` / `d` | Status / priority / add, open, cycle link / soft-archive |
+| Tree | `j` `l` (`h` `l`) / `Enter` / `n` `a` `e` `d` | Fold & expand / Scope or Detail / new child, capture, rename, archive subtree |
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | Switch pane / browse, unwatch, bind, retarget, lock, ack, sync, triage |
-| Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | Navigate / accept / AI parse / area override / raw toggle / discard |
+| Inbox | `i` `k` (`k` `j`) / `y` `Enter` / `p` `e` `r` `d` | Navigate / accept / AI parse / area override / raw toggle / discard |
 
 ### Review and AI shortcuts
 

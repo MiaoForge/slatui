@@ -633,7 +633,27 @@ export function archiveNode(db: Database, id: string): NodeRecord {
     const before = mapNodeRow(existingRow);
     const now = new Date().toISOString();
 
-    db.prepare("UPDATE nodes SET archived_at = ?1, updated_at = ?1 WHERE id = ?2").run(now, id);
+    const descendantIds = getDescendantIds(db, id);
+    const archivedDescendantIds: string[] = [];
+    if (descendantIds.length > 0) {
+      const placeholders = descendantIds.map(() => "?").join(", ");
+      const activeDescRows = db
+        .query<{ id: string }, string[]>(
+          `SELECT id FROM nodes WHERE id IN (${placeholders}) AND archived_at IS NULL`,
+        )
+        .all(...descendantIds);
+      for (const row of activeDescRows) {
+        archivedDescendantIds.push(row.id);
+      }
+    }
+
+    const updateStmt = db.prepare(
+      "UPDATE nodes SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
+    );
+    updateStmt.run(now, id);
+    for (const descId of archivedDescendantIds) {
+      updateStmt.run(now, descId);
+    }
 
     const updated = getNodeById(db, id);
     if (!updated) {
@@ -648,6 +668,7 @@ export function archiveNode(db: Database, id: string): NodeRecord {
         seq_id: updated.seq_id,
         title: updated.title,
         before_archived_at: before.archived_at,
+        archived_descendant_ids: archivedDescendantIds,
       },
       created_at: now,
     });
@@ -911,8 +932,25 @@ export function undoLastActivity(db: Database): UndoResult | null {
             target.node_id,
           );
         }
+        const archivedDescendantIds =
+          target.action === "archive" && Array.isArray(target.payload.archived_descendant_ids)
+            ? target.payload.archived_descendant_ids.filter(
+                (item): item is string => typeof item === "string",
+              )
+            : [];
+        if (archivedDescendantIds.length > 0) {
+          const restoreChildStmt = db.prepare(
+            "UPDATE nodes SET archived_at = NULL, updated_at = ?1 WHERE id = ?2",
+          );
+          for (const descId of archivedDescendantIds) {
+            restoreChildStmt.run(now, descId);
+          }
+        }
         const seq = typeof target.payload.seq_id === "number" ? `#${target.payload.seq_id}` : "";
-        message = `Undid ${target.action} ${seq}`.trim();
+        message =
+          archivedDescendantIds.length > 0
+            ? `Undid ${target.action} ${seq} (+${archivedDescendantIds.length} child nodes)`.trim()
+            : `Undid ${target.action} ${seq}`.trim();
         break;
       }
 

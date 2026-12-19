@@ -43,6 +43,32 @@ default_board_group = "area"
 board_wide_cols = 130
 board_medium_cols = 90
 
+[keybindings]
+preset = "ijkl" # ijkl | vim
+command_palette = "?"
+command_palette_alt = ":" # set "" to disable
+search = "/"
+ai_decompose = "ctrl+k"
+add = "a"
+edit = "e"
+delete = "d"
+step_status = "space"
+group_toggle = "g"
+scope = "f"
+undo = "u"
+quit = "q"
+view_board = "1"
+view_tree = "2"
+view_radar = "3"
+view_inbox = "4"
+# Optional overrides (unset follows preset):
+# nav_up = "i"
+# nav_down = "k"
+# nav_left = "j"
+# nav_right = "l"
+# move_left = "J"
+# move_right = "L"
+
 [waybar]
 areas = ["all"]
 
@@ -110,6 +136,15 @@ const STRING_ARRAY_KEYS = new Set([
   "waybar.areas",
   "notifications.ddl_windows",
   "notifications.meeting_windows",
+]);
+
+const OPTIONAL_KEYBINDING_KEYS = new Set([
+  "keybindings.nav_up",
+  "keybindings.nav_down",
+  "keybindings.nav_left",
+  "keybindings.nav_right",
+  "keybindings.move_left",
+  "keybindings.move_right",
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -423,15 +458,18 @@ export function setConfigValueByPath(
   }
 
   const isOptionalClear =
-    rawValue === "" &&
+    (rawValue === "" || rawValue === "null") &&
     (normalizedPath.startsWith("ai.routes.") ||
       normalizedPath.endsWith(".api_key_env") ||
       normalizedPath.endsWith(".api_key_cmd") ||
       normalizedPath.endsWith(".base_url") ||
-      normalizedPath.endsWith(".temperature"));
+      normalizedPath.endsWith(".temperature") ||
+      OPTIONAL_KEYBINDING_KEYS.has(normalizedPath));
 
   if (isOptionalClear) {
     delete cursor[leaf];
+  } else if (normalizedPath === "keybindings.command_palette_alt" && rawValue === "null") {
+    cursor[leaf] = "";
   } else {
     cursor[leaf] = coerceValueForPath(normalizedPath, rawValue);
   }

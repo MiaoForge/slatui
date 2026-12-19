@@ -83,6 +83,8 @@ function runConfigShow(argv: string[]): void {
   console.log(`general.timezone: ${config.general.timezone}`);
   console.log(`ui.transparent: ${config.ui.transparent}`);
   console.log(`ui.default_board_group: ${config.ui.default_board_group}`);
+  console.log(`keybindings.preset: ${config.keybindings.preset}`);
+  console.log(`keybindings.command_palette: ${config.keybindings.command_palette}`);
   console.log(`waybar.areas: ${config.waybar.areas.join(", ")}`);
   console.log(`ai.default_privacy: ${config.ai.default_privacy}`);
   console.log(`ai.default_private_profile: ${config.ai.default_private_profile}`);

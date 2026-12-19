@@ -94,6 +94,55 @@ export const AiRoutesSchema = z.object({
   report: z.string().optional(),
 });
 
+export const KeybindingsPresetSchema = z.enum(["ijkl", "vim"]);
+export type KeybindingsPreset = z.infer<typeof KeybindingsPresetSchema>;
+
+export const DEFAULT_KEYBINDINGS = {
+  preset: "ijkl" as const,
+  command_palette: "?",
+  command_palette_alt: ":",
+  search: "/",
+  ai_decompose: "ctrl+k",
+  add: "a",
+  edit: "e",
+  delete: "d",
+  step_status: "space",
+  group_toggle: "g",
+  scope: "f",
+  undo: "u",
+  quit: "q",
+  view_board: "1",
+  view_tree: "2",
+  view_radar: "3",
+  view_inbox: "4",
+};
+
+export const KeybindingsConfigSchema = z.object({
+  preset: KeybindingsPresetSchema.default("ijkl"),
+  command_palette: z.string().min(1).default("?"),
+  command_palette_alt: z.string().default(":"),
+  search: z.string().min(1).default("/"),
+  ai_decompose: z.string().min(1).default("ctrl+k"),
+  add: z.string().min(1).default("a"),
+  edit: z.string().min(1).default("e"),
+  delete: z.string().min(1).default("d"),
+  step_status: z.string().min(1).default("space"),
+  group_toggle: z.string().min(1).default("g"),
+  scope: z.string().min(1).default("f"),
+  undo: z.string().min(1).default("u"),
+  quit: z.string().min(1).default("q"),
+  view_board: z.string().min(1).default("1"),
+  view_tree: z.string().min(1).default("2"),
+  view_radar: z.string().min(1).default("3"),
+  view_inbox: z.string().min(1).default("4"),
+  nav_up: z.string().optional(),
+  nav_down: z.string().optional(),
+  nav_left: z.string().optional(),
+  nav_right: z.string().optional(),
+  move_left: z.string().optional(),
+  move_right: z.string().optional(),
+});
+
 export const ConfigSchema = z.object({
   general: z
     .object({
@@ -121,6 +170,7 @@ export const ConfigSchema = z.object({
       board_wide_cols: 130,
       board_medium_cols: 90,
     }),
+  keybindings: KeybindingsConfigSchema.default(DEFAULT_KEYBINDINGS),
   areas: z.array(AreaConfigSchema).min(1).default(DEFAULT_AREAS),
   kinds: z
     .record(z.string(), KindConfigSchema)
@@ -182,6 +232,7 @@ export type AreaConfig = z.infer<typeof AreaConfigSchema>;
 export type KindConfig = z.infer<typeof KindConfigSchema>;
 export type AiProfileConfig = z.infer<typeof AiProfileSchema>;
 export type AiRoutesConfig = z.infer<typeof AiRoutesSchema>;
+export type KeybindingsConfig = z.infer<typeof KeybindingsConfigSchema>;
 export type SlatuiConfig = z.infer<typeof ConfigSchema>;
 
 export function getAreaConfig(config: SlatuiConfig, areaKey: string): AreaConfig | undefined {

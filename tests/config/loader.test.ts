@@ -35,6 +35,13 @@ describe("config/loader", () => {
       expect(loaded.config.ui.default_board_group).toBe("area");
       expect(loaded.config.ui.board_wide_cols).toBe(130);
       expect(loaded.config.ui.board_medium_cols).toBe(90);
+      expect(loaded.config.keybindings.preset).toBe("ijkl");
+      expect(loaded.config.keybindings.command_palette).toBe("?");
+      expect(loaded.config.keybindings.command_palette_alt).toBe(":");
+      expect(loaded.config.keybindings.ai_decompose).toBe("ctrl+k");
+      expect(loaded.config.keybindings.edit).toBe("e");
+      expect(loaded.config.keybindings.delete).toBe("d");
+      expect(loaded.config.keybindings.nav_up).toBeUndefined();
       expect(loaded.config.areas.map((a) => a.key)).toEqual(["research", "oss", "life"]);
       expect(loaded.config.kinds.paper?.color).toBe("#cba6f7");
       expect(loaded.config.kinds.pr?.color).toBe("#89b4fa");

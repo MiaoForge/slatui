@@ -316,4 +316,50 @@ describe("core/repos/nodes", () => {
       db.close();
     }
   });
+
+  test("archiveNode soft-archives project subtree and undo restores only newly archived descendants", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const proj = createNode(db, {
+        area_key: "research",
+        node_type: "project",
+        slug: "sub-proj",
+        title: "Subtree Project",
+      });
+      const stage = createNode(db, {
+        node_type: "stage",
+        parent_id: proj.id,
+        title: "Experiments",
+      });
+      const activeTask = createNode(db, {
+        node_type: "task",
+        parent_id: stage.id,
+        title: "Active child",
+      });
+      const alreadyArchived = createNode(db, {
+        node_type: "task",
+        parent_id: stage.id,
+        title: "Previously archived child",
+      });
+      archiveNode(db, alreadyArchived.id);
+      const prevArchivedAt = getNodeById(db, alreadyArchived.id)?.archived_at;
+      expect(prevArchivedAt).not.toBeNull();
+
+      archiveNode(db, proj.id);
+      expect(getNodeById(db, proj.id)?.archived_at).not.toBeNull();
+      expect(getNodeById(db, stage.id)?.archived_at).not.toBeNull();
+      expect(getNodeById(db, activeTask.id)?.archived_at).not.toBeNull();
+      expect(listBoardTasks(db)).toHaveLength(0);
+
+      const undone = undoLastActivity(db);
+      expect(undone?.action).toBe("archive");
+      expect(getNodeById(db, proj.id)?.archived_at).toBeNull();
+      expect(getNodeById(db, stage.id)?.archived_at).toBeNull();
+      expect(getNodeById(db, activeTask.id)?.archived_at).toBeNull();
+      // Pre-archived child stays archived
+      expect(getNodeById(db, alreadyArchived.id)?.archived_at).toBe(prevArchivedAt);
+    } finally {
+      db.close();
+    }
+  });
 });

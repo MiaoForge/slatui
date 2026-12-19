@@ -147,7 +147,7 @@ describe("tui/Tree & Radar headless interactions", () => {
     db.close();
   });
 
-  test("Tree supports h/l fold/expand, n child creation, project Enter->Board scope, and task DetailOverlay", async () => {
+  test("Tree supports j/l fold/expand, n child creation, project Enter->Board scope, and task DetailOverlay", async () => {
     const config = ConfigSchema.parse({});
     const { db, proj } = seedDb();
     const setup = await testRender(
@@ -167,14 +167,14 @@ describe("tui/Tree & Radar headless interactions", () => {
       await step(() => setup.mockInput.pressKey("2"));
       expect(setup.captureCharFrame()).toContain("Draft method");
 
-      // Collapse Research area (index 0) with h, verify child disappears, expand with l
-      await step(() => setup.mockInput.pressKey("h"));
+      // Collapse Research area (index 0) with j (ijkl left), verify child disappears, expand with l
+      await step(() => setup.mockInput.pressKey("j"));
       expect(setup.captureCharFrame()).not.toContain("Paper One");
       await step(() => setup.mockInput.pressKey("l"));
       expect(setup.captureCharFrame()).toContain("Paper One");
 
-      // Move to Paper One (index 1) and create Stage with n
-      await step(() => setup.mockInput.pressKey("j"));
+      // Move to Paper One (index 1) with k (ijkl down) and create Stage with n
+      await step(() => setup.mockInput.pressKey("k"));
       await step(() => setup.mockInput.pressKey("n"));
       await step(() => setup.mockInput.typeText("Ablations"));
       await step(() => setup.mockInput.pressEnter());
@@ -190,8 +190,8 @@ describe("tui/Tree & Radar headless interactions", () => {
 
       // Go back to Tree: rows are [Research, @paper1, Ablations(stage), Draft method(task)]
       await step(() => setup.mockInput.pressKey("2"));
-      await step(() => setup.mockInput.pressKey("j")); // Ablations stage
-      await step(() => setup.mockInput.pressKey("j")); // Draft method task
+      await step(() => setup.mockInput.pressKey("k")); // Ablations stage
+      await step(() => setup.mockInput.pressKey("k")); // Draft method task
       await step(() => setup.mockInput.pressEnter());
       expect(setup.captureCharFrame()).toContain("Checklist (0/0)");
       await step(() => setup.mockInput.pressEscape());
@@ -228,8 +228,8 @@ describe("tui/Tree & Radar headless interactions", () => {
       await setup.renderOnce();
       await step(() => setup.mockInput.pressKey("2"));
       // rows: [Research, OSS, @secret-oss, Life]
-      await step(() => setup.mockInput.pressKey("j")); // OSS
-      await step(() => setup.mockInput.pressKey("j")); // @secret-oss
+      await step(() => setup.mockInput.pressKey("k")); // OSS
+      await step(() => setup.mockInput.pressKey("k")); // @secret-oss
       await step(() => setup.mockInput.pressKey("n"));
       await step(() => setup.mockInput.typeText("Internal stage"));
       await step(() => setup.mockInput.pressEnter());
@@ -237,8 +237,8 @@ describe("tui/Tree & Radar headless interactions", () => {
       const stage = listNodes(db, { parentId: secretOss.id, nodeType: "stage" })[0];
       expect(stage?.privacy).toBe("private");
 
-      // Collapse @secret-oss, then quick-capture a task inside it -> inherits private & auto-expands
-      await step(() => setup.mockInput.pressKey("h"));
+      // Collapse @secret-oss with j (ijkl left), then quick-capture a task inside it -> inherits private & auto-expands
+      await step(() => setup.mockInput.pressKey("j"));
       const collapsedFrame = setup.captureCharFrame();
       expect(collapsedFrame).toContain("▸ @secret-oss");
       expect(collapsedFrame).not.toContain("· Internal stage");
@@ -358,17 +358,17 @@ describe("tui/Tree & Radar headless interactions", () => {
       await step(() => setup.mockInput.pressKey("R", { shift: true }));
       expect(setup.captureCharFrame()).toContain("/14)");
       for (let i = 0; i < 12; i++) {
-        await step(() => setup.mockInput.pressKey("j"));
+        await step(() => setup.mockInput.pressKey("k"));
       }
       expect(setup.captureCharFrame()).toContain("CONF13");
       await step(() => setup.mockInput.pressEscape());
 
-      // Watched pane: sorted [CONF01, CONF02, CVPR]. Unwatch CVPR (index 2), then press k -> must move to CONF01
+      // Watched pane: sorted [CONF01, CONF02, CVPR]. Unwatch CVPR (index 2), then press i (up) -> must move to CONF01
       await step(() => setup.mockInput.pressTab());
-      await step(() => setup.mockInput.pressKey("j")); // CONF02
-      await step(() => setup.mockInput.pressKey("j")); // CVPR
+      await step(() => setup.mockInput.pressKey("k")); // CONF02
+      await step(() => setup.mockInput.pressKey("k")); // CVPR
       await step(() => setup.mockInput.pressKey("w")); // unwatch CVPR -> list is [CONF01, CONF02], clamped at index 1
-      await step(() => setup.mockInput.pressKey("k")); // must move up to index 0 (CONF01)
+      await step(() => setup.mockInput.pressKey("i")); // must move up to index 0 (CONF01)
       await step(() => setup.mockInput.pressKey("w")); // unwatches CONF01
       expect(isConferenceWatched(db, "CONF01")).toBe(false);
       expect(isConferenceWatched(db, "CONF02")).toBe(true);
@@ -377,7 +377,7 @@ describe("tui/Tree & Radar headless interactions", () => {
       await step(() => setup.mockInput.pressKey("c"));
       await step(() => setup.mockInput.pressKey("w"));
       await step(() => setup.mockInput.pressEscape());
-      await step(() => setup.mockInput.pressKey("j")); // move to CVPR
+      await step(() => setup.mockInput.pressKey("k")); // move to CVPR
       await step(() => setup.mockInput.pressKey("R", { shift: true }));
       expect(setup.captureCharFrame()).toContain("(no matching options)");
       await step(() => setup.mockInput.pressEscape());
@@ -467,7 +467,7 @@ describe("tui/Tree & Radar headless interactions", () => {
       // Open ConfBrowser with c, toggle watch on ICCV (sorted by deadline: CVPR, ICCV, ECCV)
       await step(() => setup.mockInput.pressKey("c"));
       expect(setup.captureCharFrame()).toContain("Conference Browser");
-      await step(() => setup.mockInput.pressKey("j")); // ICCV
+      await step(() => setup.mockInput.pressKey("k")); // ICCV
       await step(() => setup.mockInput.pressKey("w"));
       expect(isConferenceWatched(db, "ICCV")).toBe(true);
       await step(() => setup.mockInput.pressKey("w"));

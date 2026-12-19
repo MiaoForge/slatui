@@ -229,4 +229,28 @@ describe("config/writer", () => {
       { method: "GET", url: "http://127.0.0.1:8184/v1/models", ver: "2023-06-01" },
     ]);
   });
+
+  test("setConfigValueByPath sets and clears keybindings optional overrides and command_palette_alt", () => {
+    const tmp = makeTempConfigFile();
+    try {
+      let raw = setConfigValueByPath({}, "keybindings.preset", "vim");
+      raw = setConfigValueByPath(raw, "keybindings.nav_up", "w");
+      raw = setConfigValueByPath(raw, "keybindings.command_palette_alt", "");
+      let cfg = writeConfigObjectAtomic(tmp.configFile, raw);
+      expect(cfg.keybindings.preset).toBe("vim");
+      expect(cfg.keybindings.nav_up).toBe("w");
+      expect(cfg.keybindings.command_palette_alt).toBe("");
+
+      // Clearing optional nav_up with "" or "null" removes override
+      raw = setConfigValueByPath(readRawConfigObject(tmp.configFile), "keybindings.nav_up", "");
+      raw = setConfigValueByPath(raw, "keybindings.move_left", "H");
+      raw = setConfigValueByPath(raw, "keybindings.move_left", "null");
+      cfg = writeConfigObjectAtomic(tmp.configFile, raw);
+      expect(cfg.keybindings.nav_up).toBeUndefined();
+      expect(cfg.keybindings.move_left).toBeUndefined();
+      expect(cfg.keybindings.command_palette_alt).toBe("");
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
 });

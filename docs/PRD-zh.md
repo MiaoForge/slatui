@@ -43,7 +43,7 @@
 
 | 快捷键 | 页面 | 定位 | 核心内容与交互 |
 | :--- | :--- | :--- | :--- |
-| **`1`** | **Board** *(默认)* | **核心主场（双视角卡片面板）** | 支持按 `g` 切换两种分列模式：<br>1) **Area 分列（默认总览）**：并排展示 `Research` / `OSS` / `Life` 等可配置领域列；列顶 1 行领域摘要（临近 DDL / WIP / WAIT / 紧急项），列内按 `● WIP → ⏸ WAIT → ○ TODO` 排序展示实体卡片，底部折叠 `✓ Done (n) [D]` 与延后计数；在某列按 `a` 新卡自动归属该领域。<br>2) **Status 分列（执行流水线）**：`Backlog` / `In Progress` / `Waiting` / `Done` 四列，卡片带彩色领域角标（`[RES]`/`[OSS]`/`[LIFE]`）；当通过 `f` 或 `Tree` 聚焦到单个 Area/Project 时自动切入此视角。<br>核心按键：`h/j/k/l` 移动，`g` 切 Area/Status，`Space` 推状态，`H/L` 跨列移动，`a` 底部行内快录，`f` 切 Scope，`D` 展开/折叠 Done，`V` 切换显示延后项，`A` 归档 Done，`u` 撤销 |
+| **`1`** | **Board** *(默认)* | **核心主场（双视角卡片面板）** | 支持按 `g` 切换两种分列模式：<br>1) **Area 分列（默认总览）**：并排展示 `Research` / `OSS` / `Life` 等可配置领域列；列顶 1 行领域摘要（临近 DDL / WIP / WAIT / 紧急项），列内按 `● WIP → ⏸ WAIT → ○ TODO` 排序展示实体卡片，底部折叠 `✓ Done (n) [D]` 与延后计数；在某列按 `a` 新卡自动归属该领域。<br>2) **Status 分列（执行流水线）**：`Backlog` / `In Progress` / `Waiting` / `Done` 四列，卡片带彩色领域角标（`[RES]`/`[OSS]`/`[LIFE]`）；当通过 `f` 或 `Tree` 聚焦到单个 Area/Project 时自动切入此视角。<br>核心按键（默认 `ijkl` 预设，支持 `[keybindings]` 切 `vim`）：`i/j/k/l`（或方向键）移动，`J/L` 跨列移动，`g` 切 Area/Status，`Space` 推状态，`a` 行内快录，`e` 重命名，`d` 软归档，`f` 切 Scope，`D` 展开/折叠 Done，`V` 切换显示延后项，`A` 归档 Done，`u` 撤销，`?` / `:` 呼出命令面板 |
 | **`2`** | **Tree** | 多领域结构拆解与进度总览 | 宽屏采用 **65% 左树 + 35% 右摘要** 分栏（窄屏折叠为纯树）：<br>- 左侧展示 `Area → Project → Stage → Task` 递归树、隐私标记、绑定会议倒计时与自动进度条；<br>- 右侧展示当前焦点节点的绑定目标、多阶段管线、任务统计与快捷外链；<br>- `h/l` 折叠展开，`n` 新建子节点，`Enter` 带着该 Scope 直接跳回 `[1] Board` |
 | **`3`** | **Radar** | 跨领域硬 DDL、顶会监测与日程 | 三分区视图：<br>1) **Active Hard Deadlines & Milestones（上区全宽）**：统一聚合科研论文多阶段轴、开源发版/分支切出节点、生活紧急硬截止，联动显示剩余任务/清单数（`<7d` 黄 / `<24h` 或 `urgent` 红）；<br>2) **Watched Conferences（左下，`ccf-ddl + conferences.toml`）**：关注会议倒计时、`[BOUND]` / `[UPDATED +3d]` / `[TBD]` 提示，`c` 浏览全量会议库按方向/CCF/CORE 筛选，`w` 关注，`b` 绑定项目，`R` 一键改投，`s` 立即同步；<br>3) **Today & Next 7d Agenda（右下）**：今日日程、未来 7 天到期项、延后浮现项、周期重复事项，以及按 `t` 触发的 Daily Triage Top 3 |
 | **`4`** | **Inbox** | AI 异步收件箱审查流 | 宽屏采用 **36% 待审列表 + 64% 结构化预览** 分栏：<br>- 左侧按来源（`pipe` / `clipboard` / `manual`）与模型路由（`[LOCAL]` / `[CLOUD]`）列出待审草稿；<br>- 右侧展示匹配到的目标 Area/Project、隐私保护状态、拟建卡片与子清单及原文摘录；<br>- `y` 一键入库上板，`e` 微调归属/字段，`r` 查看全文，`d` 丢弃 |
@@ -59,7 +59,7 @@
 ### 3.3 全局浮窗（Overlay）
 
 1. **卡片详情浮窗（`Enter`）**：居中叠加在微暗的看板上方，完整展示并支持快捷编辑：归属路径、状态/类型/优先级/隐私、截止时间与延后时间（`defer_until`）、外部引用（`external_ref`）、交互式子清单（`j/k` + `Space` 勾选 + `c` 新增 + `x` 删除）、内部依赖（`Blocked by` / `Blocking`）与外部阻塞原因（`blocker_note` + 等待天数）、结构化外链（`Tab` 切换、`o` 调用 `xdg-open` 直达）及 Markdown 备注。
-2. **AI 全局拆解浮窗（`i` 或 `Ctrl+K`）**：任意页面呼出，顶部明示当前路由与隐私档位（`[LOCAL: qwen3-14b · PRIVATE]` / `[CLOUD: ...]`，`Tab` 可临时切换）及注入的上下文摘要；输入想法或粘贴 CFP / 邮件 / GitHub Issue 讨论后展示 Zod 校验通过的结构化草稿预览，`Enter` 直推看板或 `Ctrl+I` 转存 Inbox。
+2. **AI 全局拆解浮窗（`Ctrl+K`）**：任意页面呼出，顶部明示当前路由与隐私档位（`[LOCAL: qwen3-14b · PRIVATE]` / `[CLOUD: ...]`，`Tab` 可临时切换）及注入的上下文摘要；输入想法或粘贴 CFP / 邮件 / GitHub Issue 讨论后展示 Zod 校验通过的结构化草稿预览，`Enter` 直推看板或 `Ctrl+I` 转存 Inbox。
 3. **全局模糊跳转（`/` 或 `Ctrl+P`）**：跨 Area 模糊检索任意卡片（`#seq_id` / 标题 / `#tag` / `external_ref`）、项目、阶段或关注会议，回车直达并高亮。
 4. **Scope 过滤浮窗（`f`）**：按 `All` / 单个 `Area` / 单个 `Project` 两级快速聚焦；另有 `?` 快捷键速查浮窗。
 
@@ -107,7 +107,7 @@ Review Clang Lexer PR #pr @llvm !high ref:llvm/llvm-project#91240
 详细设计见独立规范 [AI-DESIGN-zh.md](./AI-DESIGN-zh.md)。基于 **Vercel AI SDK**（`openai-compatible` / `anthropic` / `openai` / `google` 四大标准协议，零手写适配，开箱支持本机 Qwen4 35B、实验室 vLLM、Kimi、Claude、Gemini 等）+ **Zod**：
 
 1. **CLI 自然语言直通（`slt <一句话>` / `slt ask` / `slt do`）**：无需进入 TUI，终端直接说一句话即可自动归类建卡、更新已有卡片状态，或调用只读工具直接回答 DDL / 进展 / 建议；保留子命令毫秒直达并带拼写防误触护栏；AI 写入通过 `propose_changes` 统一暂存并默认按 `cli_write_mode = "confirm"` 展示 `[Y] Confirm / [r] Revise / [i] Inbox / [n] Cancel` 交互审查后原子落盘（支持 `slt undo` 秒撤）。
-2. **TUI 全局拆解浮窗（`i` / `Ctrl+K`）**：注入精简 `Areas + Projects + Stages + Watched Confs` 骨架，自动归类并复用已有项目，预览 Zod 草稿后直推看板或进 Inbox。
+2. **TUI 全局拆解浮窗（`Ctrl+K`）**：注入精简 `Areas + Projects + Stages + Watched Confs` 骨架，自动归类并复用已有项目，预览 Zod 草稿后直推看板或进 Inbox。
 3. **无感后台摄入（`slt ingest`）**：`wl-paste | slt ingest --notify` 将审稿意见、CFP、GitHub Issue/PR 讨论或生活备忘异步解析写入 `Inbox`；私有模型离线时原文先落盘 `unparsed` 绝不丢数据。
 4. **每日聚焦（Daily Triage）**：综合全领域临近硬 DDL、今日日程、`In Progress` 积压与 `Waiting` 阻塞天数，输出当日 Top 3 推进建议与冲突预警（按日缓存）。
 5. **单卡拆子清单 & 周报润色**：详情浮窗内一键为大卡生成 3–6 条可勾选子清单；`slt report --ai` 将流水润色为可直接粘贴的组会/周报 Markdown。
@@ -165,7 +165,7 @@ Review Clang Lexer PR #pr @llvm !high ref:llvm/llvm-project#91240
 ### Phase 4: AI 嵌入式工作流与异步收件箱
 - [x] 接入 Vercel AI SDK 四协议适配（`openai-compatible` / `anthropic` / `openai` / `google`）、按 Area 继承的 `trust` 隐私路由、三层本地模型容错（含 `<think>` 剥离）与 `slt doctor --ai`
 - [x] 实现 `slt <自然语言>` / `slt ask` / `slt do` 意图路由、Typo 防误触、受控 Tool Calling 与 `cli_write_mode` 拦截
-- [x] 实现全局 AI 拆解浮窗（`i` / `Ctrl+K`）与 Card Detail 单卡一键拆子清单（`C`）
+- [x] 实现全局 AI 拆解浮窗（`Ctrl+K`）与 Card Detail 单卡一键拆子清单（`C`）
 - [x] 实现 `slt ingest` 管道摄入（含离线 `unparsed` 兜底）与 `[4] Inbox`（36/64 分栏审查流）
 - [x] 实现 Daily Triage（`slt triage` 与 Radar 触发面板）与 `slt report --ai` 润色
 

@@ -2,7 +2,18 @@ import type { Database } from "bun:sqlite";
 import { useKeyboard, useTerminalDimensions } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseLinkSpec, parseQuickCapture } from "../cli/parser.ts";
-import { getAreaConfig, resolveAreaPrivacy, type SlatuiConfig } from "../config/schema.ts";
+import {
+  ConfigSchema,
+  DEFAULT_KEYBINDINGS,
+  getAreaConfig,
+  resolveAreaPrivacy,
+  type SlatuiConfig,
+} from "../config/schema.ts";
+import {
+  readRawConfigObject,
+  setConfigValueByPath,
+  writeConfigObjectAtomic,
+} from "../config/writer.ts";
 import {
   addChecklistItem,
   deleteChecklistItem,
@@ -33,6 +44,7 @@ import {
 } from "../core/repos/milestones.ts";
 import {
   archiveDoneTasks,
+  archiveNode,
   countDeferredTasks,
   createNode,
   getNextUpcomingDeadlineSummary,
@@ -42,6 +54,7 @@ import {
   listBoardTasks,
   listProjects,
   moveNodeStatus,
+  resolveNodeRef,
   resolveProjectRef,
   searchNodes,
   undoLastActivity,
@@ -59,7 +72,14 @@ import type { SyncReport } from "../sync/types.ts";
 import { BottomBar } from "./components/BottomBar.tsx";
 import { type AppView, TopBar } from "./components/TopBar.tsx";
 import { AiDecomposeOverlay, type AiDecomposePhase } from "./overlays/AiDecomposeOverlay.tsx";
+import { CommandPaletteOverlay } from "./overlays/CommandPaletteOverlay.tsx";
 import { ConfBrowserOverlay } from "./overlays/ConfBrowserOverlay.tsx";
+import {
+  buildConfigRows,
+  CONFIG_TABS,
+  ConfigOverlay,
+  type ConfigTab,
+} from "./overlays/ConfigOverlay.tsx";
 import {
   type DetailEditField,
   DetailOverlay,
@@ -80,6 +100,17 @@ import {
   getBoardLayoutMode,
   getNextCycleStatus,
 } from "./state/board-model.ts";
+import { filterCommands, getBuiltinCommands } from "./state/commands.ts";
+import {
+  formatKeyLabel,
+  isNavDown,
+  isNavLeft,
+  isNavRight,
+  isNavUp,
+  matchesKeySpec,
+  resolveKeymap,
+  validateKeymapConflicts,
+} from "./state/keymap.ts";
 import {
   getPlainChar,
   isShiftedLetter,
@@ -112,6 +143,8 @@ export interface AppProps {
   db: Database;
   dbPath: string;
   config: SlatuiConfig;
+  configFile?: string;
+  onConfigChange?: (next: SlatuiConfig) => void;
   customConferencesFile?: string;
   syncRunner?: SyncRunner;
   aiRunners?: AiTuiRunners;
@@ -127,7 +160,9 @@ type ActiveOverlay =
   | "conf_browser"
   | "project_bind"
   | "ai_decompose"
-  | "triage";
+  | "triage"
+  | "command_palette"
+  | "config";
 
 function isPrivacyErrorObject(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -152,13 +187,17 @@ type ProjectBindState =
 export function App({
   db,
   dbPath,
-  config,
+  config: initialConfig,
+  configFile,
+  onConfigChange,
   customConferencesFile = "",
   syncRunner,
   aiRunners = defaultAiTuiRunners,
   onQuit,
 }: AppProps) {
   const { width, height } = useTerminalDimensions();
+  const [config, setLiveConfig] = useState<SlatuiConfig>(initialConfig);
+  const keymap = useMemo(() => resolveKeymap(config.keybindings), [config.keybindings]);
   const surfaces = useMemo(() => getThemeSurfaces(config.ui.transparent), [config.ui.transparent]);
   const layoutMode = getBoardLayoutMode(
     width,
@@ -246,6 +285,18 @@ export function App({
   const [scopeIndex, setScopeIndex] = useState(0);
   const [fuzzyQuery, setFuzzyQuery] = useState("");
   const [fuzzyIndex, setFuzzyIndex] = useState(0);
+
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIndex, setPaletteIndex] = useState(0);
+
+  const [configTab, setConfigTab] = useState<ConfigTab>("general");
+  const [configIndex, setConfigIndex] = useState(0);
+  const [configEditing, setConfigEditing] = useState(false);
+  const [configEditValue, setConfigEditValue] = useState("");
+
+  const [editTitleNodeId, setEditTitleNodeId] = useState<string | null>(null);
+  const [editTitleValue, setEditTitleValue] = useState("");
+  const [editTitleSeqLabel, setEditTitleSeqLabel] = useState("");
 
   const [confQuery, setConfQuery] = useState("");
   const [confSearchFocused, setConfSearchFocused] = useState(false);
@@ -520,6 +571,115 @@ export function App({
     return getNodeDetail(db, detailNodeId);
   }, [db, revision, overlay, detailNodeId]);
 
+  const builtinCommands = useMemo(() => getBuiltinCommands(keymap), [keymap]);
+  const filteredCommands = useMemo(
+    () => filterCommands(builtinCommands, paletteQuery),
+    [builtinCommands, paletteQuery],
+  );
+  const safePaletteIndex = clampSelection(paletteIndex, filteredCommands.length);
+
+  const configRows = useMemo(
+    () => buildConfigRows(configTab, config, keymap),
+    [configTab, config, keymap],
+  );
+  const safeConfigIndex = clampSelection(configIndex, configRows.length);
+
+  const editTitleOpen = editTitleNodeId !== null;
+
+  const applyConfigMutation = useCallback(
+    (path: string, rawValue: string): boolean => {
+      try {
+        const baseRaw = configFile
+          ? readRawConfigObject(configFile)
+          : (structuredClone(config) as Record<string, unknown>);
+        const nextRaw = setConfigValueByPath(baseRaw, path, rawValue);
+        const validated = ConfigSchema.parse(nextRaw);
+        const conflict = validateKeymapConflicts(validated.keybindings);
+        if (conflict) {
+          showToast(conflict, "error");
+          return false;
+        }
+        const persisted = configFile ? writeConfigObjectAtomic(configFile, nextRaw) : validated;
+        setLiveConfig(persisted);
+        onConfigChange?.(persisted);
+        if (path === "ui.default_board_group" && scope.kind === "all") {
+          setPreferredGlobalGroup(persisted.ui.default_board_group);
+          setGroupMode(persisted.ui.default_board_group);
+          setFocusedCol(0);
+          setFocusedRow(0);
+        }
+        const displayVal =
+          rawValue === "" && path.startsWith("keybindings.") ? "(preset/off)" : rawValue;
+        showToast(`${path} → ${displayVal}`);
+        return true;
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error), "error");
+        return false;
+      }
+    },
+    [config, configFile, onConfigChange, scope.kind, showToast],
+  );
+
+  const resetKeybindingsConfig = useCallback(() => {
+    try {
+      const baseRaw = configFile
+        ? readRawConfigObject(configFile)
+        : (structuredClone(config) as Record<string, unknown>);
+      const nextRaw: Record<string, unknown> = {
+        ...baseRaw,
+        keybindings: { ...DEFAULT_KEYBINDINGS },
+      };
+      const validated = ConfigSchema.parse(nextRaw);
+      const persisted = configFile ? writeConfigObjectAtomic(configFile, nextRaw) : validated;
+      setLiveConfig(persisted);
+      onConfigChange?.(persisted);
+      showToast("Reset keybindings to defaults (ijkl)");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [config, configFile, onConfigChange, showToast]);
+
+  const applyEditTitleSubmit = useCallback(
+    (raw: string) => {
+      if (!editTitleNodeId) return;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        showToast("Title cannot be empty", "error");
+        return;
+      }
+      try {
+        const updated = updateNode(db, editTitleNodeId, { title: trimmed });
+        setEditTitleNodeId(null);
+        setEditTitleValue("");
+        setEditTitleSeqLabel("");
+        bump();
+        showToast(`Renamed #${updated.seq_id} ${updated.title}`);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+    [bump, db, editTitleNodeId, showToast],
+  );
+
+  const openInlineEditForNode = useCallback((node: NodeRecord) => {
+    setEditTitleNodeId(node.id);
+    setEditTitleValue(node.title);
+    setEditTitleSeqLabel(`#${node.seq_id}`);
+  }, []);
+
+  const archiveNodeWithToast = useCallback(
+    (node: NodeRecord) => {
+      try {
+        archiveNode(db, node.id);
+        bump();
+        showToast(`Archived #${node.seq_id} ${node.title} (u to undo)`);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+    [bump, db, showToast],
+  );
+
   const scopeLabel =
     scope.kind === "all" ? "All" : scope.kind === "area" ? scope.label : scope.label;
 
@@ -775,6 +935,15 @@ export function App({
 
       try {
         switch (detailEditField) {
+          case "title": {
+            if (!trimmed) {
+              showToast("Title cannot be empty", "error");
+              return;
+            }
+            const updated = updateNode(db, node.id, { title: trimmed });
+            showToast(`Renamed #${updated.seq_id} ${updated.title}`);
+            break;
+          }
           case "checklist": {
             if (!trimmed) {
               setDetailEditField(null);
@@ -805,6 +974,10 @@ export function App({
           case "due":
             updateNode(db, node.id, { due_at: trimmed ? parseTimeInput(trimmed) : null });
             showToast(trimmed ? "Updated due date" : "Cleared due date");
+            break;
+          case "scheduled":
+            updateNode(db, node.id, { scheduled_at: trimmed ? parseTimeInput(trimmed) : null });
+            showToast(trimmed ? "Updated scheduled time" : "Cleared scheduled time");
             break;
           case "defer":
             updateNode(db, node.id, { defer_until: trimmed ? parseTimeInput(trimmed) : null });
@@ -1305,6 +1478,338 @@ export function App({
     [db, groupMode, locateTaskOnBoard, showDeferred, showDoneInArea, showToast],
   );
 
+  const openCommandPalette = useCallback(() => {
+    setPaletteQuery("");
+    setPaletteIndex(0);
+    setOverlay("command_palette");
+  }, []);
+
+  const openConfigOverlay = useCallback((tab: ConfigTab = "general") => {
+    setConfigTab(tab);
+    setConfigIndex(0);
+    setConfigEditing(false);
+    setConfigEditValue("");
+    setOverlay("config");
+  }, []);
+
+  const executePaletteCommand = useCallback(
+    (rawInput: string) => {
+      const trimmed = rawInput.trim();
+      const spaceIdx = trimmed.indexOf(" ");
+      const head = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
+      const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : "";
+
+      const exact = head
+        ? builtinCommands.find(
+            (cmd) =>
+              cmd.name.toLowerCase() === head || cmd.aliases.some((a) => a.toLowerCase() === head),
+          )
+        : undefined;
+      const selected = exact ?? filteredCommands[safePaletteIndex];
+
+      if (!selected) {
+        if (!trimmed) {
+          setOverlay(null);
+          return;
+        }
+        showToast(`Unknown command: ${head}`, "error");
+        return;
+      }
+
+      setPaletteQuery("");
+      setPaletteIndex(0);
+
+      switch (selected.id) {
+        case "config": {
+          if (!rest) {
+            openConfigOverlay("general");
+            return;
+          }
+          const presetMatch = /^preset\s+(ijkl|vim)$/i.exec(rest);
+          if (presetMatch?.[1]) {
+            const ok = applyConfigMutation("keybindings.preset", presetMatch[1].toLowerCase());
+            if (ok) setOverlay(null);
+            return;
+          }
+          const setMatch = /^set\s+(\S+)\s*(.*)$/i.exec(rest);
+          if (setMatch?.[1]) {
+            const rawVal = setMatch[2] ?? "";
+            const val = rawVal === '""' || rawVal === "''" ? "" : rawVal;
+            const ok = applyConfigMutation(setMatch[1], val);
+            if (ok) setOverlay(null);
+            return;
+          }
+          showToast("Usage: config | config preset ijkl|vim | config set <key> <value>", "error");
+          return;
+        }
+        case "help":
+          setOverlay("help");
+          return;
+        case "board":
+          setActiveView("board");
+          setOverlay(null);
+          return;
+        case "tree":
+          setActiveView("tree");
+          setOverlay(null);
+          return;
+        case "radar":
+          setActiveView("radar");
+          setOverlay(null);
+          return;
+        case "inbox":
+          setActiveView("inbox");
+          setOverlay(null);
+          return;
+        case "add":
+          setOverlay(null);
+          if (rest) {
+            applyCaptureSubmit(rest);
+          } else {
+            setCaptureOverrideArea(null);
+            setCaptureOverrideParentId(null);
+            setCaptureText("");
+            setCaptureOpen(true);
+          }
+          return;
+        case "new-project": {
+          setOverlay(null);
+          if (rest) {
+            try {
+              const { slug, title } = parseProjectInput(rest);
+              if (!title) {
+                showToast("Project title cannot be empty", "error");
+                return;
+              }
+              const areaKey =
+                scope.kind === "area" || scope.kind === "node"
+                  ? scope.areaKey
+                  : config.general.default_area;
+              const created = createNode(db, {
+                area_key: areaKey,
+                parent_id: null,
+                node_type: "project",
+                slug,
+                title,
+                privacy: resolveAreaPrivacy(config, areaKey),
+              });
+              setActiveView("tree");
+              bump();
+              showToast(`Created project #${created.seq_id} ${created.title}`);
+            } catch (error) {
+              showToast(error instanceof Error ? error.message : String(error), "error");
+            }
+          } else {
+            setActiveView("tree");
+            setTreeCreateText("");
+            if (treeCreateMeta) {
+              setTreeCreateOpen(true);
+            }
+          }
+          return;
+        }
+        case "edit":
+          setOverlay(null);
+          if (activeView === "board") {
+            if (focusedCard) openInlineEditForNode(focusedCard);
+            else showToast("No card selected", "error");
+          } else if (activeView === "tree") {
+            if (selectedTreeRow?.item.node) openInlineEditForNode(selectedTreeRow.item.node);
+            else showToast("Areas are edited in config", "error");
+          } else if (activeView === "inbox") {
+            if (selectedInboxDraft) {
+              setInboxEditAreaText(selectedInboxDraft.area_key ?? "");
+              setInboxEditAreaOpen(true);
+            } else {
+              showToast("No draft selected", "error");
+            }
+          } else {
+            showToast("Edit is available on Board, Tree, and Inbox", "error");
+          }
+          return;
+        case "delete":
+          setOverlay(null);
+          if (activeView === "board") {
+            if (focusedCard) archiveNodeWithToast(focusedCard);
+            else showToast("No card selected", "error");
+          } else if (activeView === "tree") {
+            if (selectedTreeRow?.item.node) archiveNodeWithToast(selectedTreeRow.item.node);
+            else showToast("Areas cannot be archived", "error");
+          } else if (activeView === "inbox") {
+            if (selectedInboxDraft) {
+              discardInboxDraft(db, selectedInboxDraft.id);
+              bump();
+              showToast("Discarded draft");
+            } else {
+              showToast("No draft selected", "error");
+            }
+          } else {
+            showToast("Delete is available on Board, Tree, and Inbox", "error");
+          }
+          return;
+        case "detail": {
+          const target =
+            activeView === "board"
+              ? focusedCard
+              : activeView === "tree" && selectedTreeRow?.item.kind === "task"
+                ? (selectedTreeRow.item.node ?? null)
+                : null;
+          if (!target) {
+            setOverlay(null);
+            showToast("No task focused", "error");
+            return;
+          }
+          setDetailNodeId(target.id);
+          setDetailChecklistIdx(0);
+          setDetailLinkIdx(0);
+          setDetailEditField(null);
+          setDetailEditValue("");
+          setOverlay("detail");
+          return;
+        }
+        case "ai":
+          openAiDecompose();
+          return;
+        case "triage":
+          void triggerDailyTriage(false);
+          return;
+        case "conf":
+          setConfQuery("");
+          setConfSubFilter("");
+          setConfRankFilter("");
+          setConfIndex(0);
+          setConfSearchFocused(false);
+          setOverlay("conf_browser");
+          return;
+        case "sync":
+          setOverlay(null);
+          void triggerSync();
+          return;
+        case "scope": {
+          if (!rest) {
+            setScopeIndex(0);
+            setOverlay("scope");
+            return;
+          }
+          const lower = rest.toLowerCase();
+          if (lower === "all") {
+            setScope({ kind: "all" });
+            setGroupMode(preferredGlobalGroup);
+            setFocusedCol(0);
+            setFocusedRow(0);
+            setOverlay(null);
+            showToast("Scope: All");
+            return;
+          }
+          const areaMatch = getAreaConfig(config, rest);
+          if (areaMatch) {
+            setScope({ kind: "area", areaKey: areaMatch.key, label: areaMatch.label });
+            setGroupMode("status");
+            setActiveView("board");
+            setFocusedCol(0);
+            setFocusedRow(0);
+            setOverlay(null);
+            showToast(`Scope: ${areaMatch.label}`);
+            return;
+          }
+          const proj = resolveProjectRef(db, rest) ?? resolveNodeRef(db, rest);
+          if (proj) {
+            const label = proj.slug ? `@${proj.slug}` : proj.title;
+            setScope({ kind: "node", nodeId: proj.id, label, areaKey: proj.area_key });
+            setGroupMode("status");
+            setActiveView("board");
+            setFocusedCol(0);
+            setFocusedRow(0);
+            setOverlay(null);
+            showToast(`Scope: ${label}`);
+            return;
+          }
+          showToast(`Unknown scope: ${rest}`, "error");
+          return;
+        }
+        case "jump":
+          setFuzzyQuery("");
+          setFuzzyIndex(0);
+          setOverlay("fuzzy");
+          return;
+        case "group": {
+          const nextMode: BoardGroupMode = groupMode === "area" ? "status" : "area";
+          setGroupMode(nextMode);
+          if (scope.kind === "all") setPreferredGlobalGroup(nextMode);
+          setFocusedCol(0);
+          setFocusedRow(0);
+          setOverlay(null);
+          showToast(`Grouped by ${nextMode === "area" ? "Area" : "Status"}`);
+          return;
+        }
+        case "toggle-done":
+          setShowDoneInArea((prev) => {
+            showToast(!prev ? "Showing Done cards" : "Hiding Done cards");
+            return !prev;
+          });
+          setOverlay(null);
+          return;
+        case "toggle-deferred":
+          setShowDeferred((prev) => {
+            showToast(!prev ? "Showing deferred tasks" : "Hiding deferred tasks");
+            return !prev;
+          });
+          setOverlay(null);
+          return;
+        case "archive-done": {
+          const archived = archiveDoneTasks(db, {
+            areaKey: scope.kind === "area" ? scope.areaKey : undefined,
+            scopeNodeId: scope.kind === "node" ? scope.nodeId : undefined,
+          });
+          bump();
+          setOverlay(null);
+          showToast(
+            archived.archivedCount > 0
+              ? `Archived ${archived.archivedCount} Done task(s)`
+              : "No Done tasks to archive",
+          );
+          return;
+        }
+        case "undo": {
+          const undone = undoLastActivity(db);
+          bump();
+          setOverlay(null);
+          showToast(undone ? undone.message : "Nothing to undo");
+          return;
+        }
+        case "quit":
+          setOverlay(null);
+          onQuit();
+      }
+    },
+    [
+      activeView,
+      applyCaptureSubmit,
+      applyConfigMutation,
+      archiveNodeWithToast,
+      builtinCommands,
+      bump,
+      config,
+      db,
+      filteredCommands,
+      focusedCard,
+      groupMode,
+      onQuit,
+      openAiDecompose,
+      openConfigOverlay,
+      openInlineEditForNode,
+      preferredGlobalGroup,
+      safePaletteIndex,
+      scope,
+      selectedInboxDraft,
+      selectedTreeRow,
+      showToast,
+      treeCreateMeta,
+      triggerDailyTriage,
+      triggerSync,
+    ],
+  );
+
   useKeyboard((key) => {
     if (key.ctrl && key.name === "c") {
       onQuit();
@@ -1315,6 +1820,102 @@ export function App({
     const ch = getPlainChar(key);
 
     // 1. Overlays own keyboard input.
+    if (overlay === "command_palette") {
+      if (key.name === "escape") {
+        setOverlay(null);
+        setPaletteQuery("");
+        return;
+      }
+      if (key.name === "down" || (key.ctrl && key.name === "n")) {
+        setPaletteIndex(clampSelection(safePaletteIndex + 1, filteredCommands.length));
+        return;
+      }
+      if (key.name === "up" || (key.ctrl && key.name === "p")) {
+        setPaletteIndex(clampSelection(safePaletteIndex - 1, filteredCommands.length));
+        return;
+      }
+      if (key.name === "tab") {
+        const chosen = filteredCommands[safePaletteIndex];
+        if (chosen) {
+          setPaletteQuery(chosen.acceptsArgs ? `${chosen.name} ` : chosen.name);
+          setPaletteIndex(0);
+        }
+      }
+      return;
+    }
+
+    if (overlay === "config") {
+      if (configEditing) {
+        if (key.name === "escape") {
+          setConfigEditing(false);
+          setConfigEditValue("");
+        }
+        return;
+      }
+      if (key.name === "escape") {
+        setOverlay(null);
+        return;
+      }
+      if (key.name === "tab") {
+        const idx = CONFIG_TABS.indexOf(configTab);
+        const step = key.shift ? -1 : 1;
+        const nextTab = CONFIG_TABS[(idx + step + CONFIG_TABS.length) % CONFIG_TABS.length];
+        if (nextTab) {
+          setConfigTab(nextTab);
+          setConfigIndex(0);
+        }
+        return;
+      }
+      if (isNavLeft(key, keymap)) {
+        const idx = CONFIG_TABS.indexOf(configTab);
+        const nextTab = CONFIG_TABS[(idx - 1 + CONFIG_TABS.length) % CONFIG_TABS.length];
+        if (nextTab) {
+          setConfigTab(nextTab);
+          setConfigIndex(0);
+        }
+        return;
+      }
+      if (isNavRight(key, keymap)) {
+        const idx = CONFIG_TABS.indexOf(configTab);
+        const nextTab = CONFIG_TABS[(idx + 1) % CONFIG_TABS.length];
+        if (nextTab) {
+          setConfigTab(nextTab);
+          setConfigIndex(0);
+        }
+        return;
+      }
+      if (isNavDown(key, keymap)) {
+        setConfigIndex(clampSelection(safeConfigIndex + 1, configRows.length));
+        return;
+      }
+      if (isNavUp(key, keymap)) {
+        setConfigIndex(clampSelection(safeConfigIndex - 1, configRows.length));
+        return;
+      }
+      if (configTab === "keybindings" && isShiftedLetter(key, "r", "R")) {
+        resetKeybindingsConfig();
+        return;
+      }
+      if (key.name === "return" || key.name === "enter" || key.name === "space") {
+        const row = configRows[safeConfigIndex];
+        if (!row) return;
+        if (row.kind === "toggle") {
+          const nextVal = row.rawValue === "true" ? "false" : "true";
+          applyConfigMutation(row.path, nextVal);
+          return;
+        }
+        if (row.kind === "cycle" && row.options && row.options.length > 0) {
+          const cur = row.options.indexOf(row.rawValue);
+          const nextVal = row.options[(cur + 1) % row.options.length] ?? row.options[0] ?? "";
+          applyConfigMutation(row.path, nextVal);
+          return;
+        }
+        setConfigEditValue(row.rawValue);
+        setConfigEditing(true);
+      }
+      return;
+    }
+
     if (overlay === "ai_decompose") {
       if (decomposePhase === "input" && key.ctrl && key.name === "r") {
         setAsking((v) => !v);
@@ -1402,11 +2003,11 @@ export function App({
       if (triagePhase === "ready" && triageData) {
         const len = triageData.top_focus.length;
         const safeIdx = clampSelection(triageSelectedIndex, len);
-        if (ch === "j" || key.name === "down") {
+        if (isNavDown(key, keymap)) {
           setTriageSelectedIndex(clampSelection(safeIdx + 1, len));
           return;
         }
-        if (ch === "k" || key.name === "up") {
+        if (isNavUp(key, keymap)) {
           setTriageSelectedIndex(clampSelection(safeIdx - 1, len));
           return;
         }
@@ -1421,7 +2022,7 @@ export function App({
     }
 
     if (overlay === "help") {
-      if (key.name === "escape" || ch === "?") {
+      if (key.name === "escape" || key.name === "f1" || matchesKeySpec(key, keymap.quit)) {
         setOverlay(null);
       }
       return;
@@ -1433,11 +2034,11 @@ export function App({
         setProjectBindState(null);
         return;
       }
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         setProjectBindIndex(clampSelection(safeProjectBindIndex + 1, projectBindOptions.length));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         setProjectBindIndex(clampSelection(safeProjectBindIndex - 1, projectBindOptions.length));
         return;
       }
@@ -1485,11 +2086,11 @@ export function App({
         setConfSearchFocused(true);
         return;
       }
-      if (ch === "j") {
+      if (isNavDown(key, keymap)) {
         setConfIndex(clampSelection(safeConfIndex + 1, confBrowserResults.length));
         return;
       }
-      if (ch === "k") {
+      if (isNavUp(key, keymap)) {
         setConfIndex(clampSelection(safeConfIndex - 1, confBrowserResults.length));
         return;
       }
@@ -1531,11 +2132,11 @@ export function App({
         setOverlay(null);
         return;
       }
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         setScopeIndex((idx) => clampSelection(idx + 1, scopeOptions.length));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         setScopeIndex((idx) => clampSelection(idx - 1, scopeOptions.length));
         return;
       }
@@ -1623,11 +2224,11 @@ export function App({
       const safeCheckIdx = clampSelection(detailChecklistIdx, checklistCount);
       const selectedCheck = detailData.checklists[safeCheckIdx];
 
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         setDetailChecklistIdx(clampSelection(safeCheckIdx + 1, checklistCount));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         setDetailChecklistIdx(clampSelection(safeCheckIdx - 1, checklistCount));
         return;
       }
@@ -1648,9 +2249,14 @@ export function App({
         setDetailEditValue("");
         return;
       }
-      if (ch === "l") {
+      if (isShiftedLetter(key, "l", "L")) {
         setDetailEditField("link");
         setDetailEditValue("");
+        return;
+      }
+      if (matchesKeySpec(key, keymap.edit)) {
+        setDetailEditField("title");
+        setDetailEditValue(detailData.node.title);
         return;
       }
       if (ch === "n") {
@@ -1663,7 +2269,12 @@ export function App({
         setDetailEditValue(detailData.node.blocker_note ?? "");
         return;
       }
-      if (ch === "d") {
+      if (isShiftedLetter(key, "t", "T")) {
+        setDetailEditField("scheduled");
+        setDetailEditValue("");
+        return;
+      }
+      if (ch === "t") {
         setDetailEditField("due");
         setDetailEditValue("");
         return;
@@ -1676,6 +2287,14 @@ export function App({
       if (ch === "r") {
         setDetailEditField("ref");
         setDetailEditValue(detailData.node.external_ref ?? "");
+        return;
+      }
+      if (matchesKeySpec(key, keymap.delete)) {
+        const archived = detailData.node;
+        setDetailSplitState({ phase: "idle" });
+        setOverlay(null);
+        setDetailNodeId(null);
+        archiveNodeWithToast(archived);
         return;
       }
       if (key.name === "tab" && detailData.node.links.length > 0) {
@@ -1734,37 +2353,52 @@ export function App({
       }
       return;
     }
+    if (editTitleOpen) {
+      if (key.name === "escape") {
+        setEditTitleNodeId(null);
+        setEditTitleValue("");
+        setEditTitleSeqLabel("");
+      }
+      return;
+    }
 
     // 3. Global hotkeys.
-    if (ch === "q") {
-      onQuit();
+    if (
+      matchesKeySpec(key, keymap.command_palette) ||
+      matchesKeySpec(key, keymap.command_palette_alt)
+    ) {
+      openCommandPalette();
       return;
     }
-    if (ch === "i" || (key.ctrl && key.name === "k")) {
-      openAiDecompose();
-      return;
-    }
-    if (ch === "1") {
-      setActiveView("board");
-      return;
-    }
-    if (ch === "2") {
-      setActiveView("tree");
-      return;
-    }
-    if (ch === "3") {
-      setActiveView("radar");
-      return;
-    }
-    if (ch === "4") {
-      setActiveView("inbox");
-      return;
-    }
-    if (ch === "?") {
+    if (key.name === "f1") {
       setOverlay("help");
       return;
     }
-    if (ch === "/" || (key.ctrl && key.name === "p")) {
+    if (matchesKeySpec(key, keymap.quit)) {
+      onQuit();
+      return;
+    }
+    if (matchesKeySpec(key, keymap.ai_decompose)) {
+      openAiDecompose();
+      return;
+    }
+    if (matchesKeySpec(key, keymap.view_board)) {
+      setActiveView("board");
+      return;
+    }
+    if (matchesKeySpec(key, keymap.view_tree)) {
+      setActiveView("tree");
+      return;
+    }
+    if (matchesKeySpec(key, keymap.view_radar)) {
+      setActiveView("radar");
+      return;
+    }
+    if (matchesKeySpec(key, keymap.view_inbox)) {
+      setActiveView("inbox");
+      return;
+    }
+    if (matchesKeySpec(key, keymap.search) || (key.ctrl && key.name === "p")) {
       setFuzzyQuery("");
       setFuzzyIndex(0);
       setOverlay("fuzzy");
@@ -1773,15 +2407,15 @@ export function App({
 
     // 4. View-specific hotkeys: Tree
     if (activeView === "tree") {
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         setTreeSelectedIndex(clampSelection(safeTreeIndex + 1, treeRows.length));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         setTreeSelectedIndex(clampSelection(safeTreeIndex - 1, treeRows.length));
         return;
       }
-      if (ch === "h" || key.name === "left") {
+      if (isNavLeft(key, keymap)) {
         const action = getTreeLeftAction(treeRows, safeTreeIndex);
         if (!action) return;
         if (action.action === "collapse") {
@@ -1791,7 +2425,7 @@ export function App({
         }
         return;
       }
-      if (ch === "l" || key.name === "right") {
+      if (isNavRight(key, keymap)) {
         const action = getTreeRightAction(treeRows, safeTreeIndex);
         if (!action) return;
         if (action.action === "expand") {
@@ -1810,7 +2444,7 @@ export function App({
         setTreeCreateOpen(true);
         return;
       }
-      if (ch === "a" && selectedTreeRow) {
+      if (matchesKeySpec(key, keymap.add) && selectedTreeRow) {
         const item = selectedTreeRow.item;
         const parentId =
           item.kind === "project" || item.kind === "stage"
@@ -1824,8 +2458,24 @@ export function App({
         setCaptureOpen(true);
         return;
       }
+      if (matchesKeySpec(key, keymap.edit) && selectedTreeRow) {
+        if (selectedTreeRow.item.node) {
+          openInlineEditForNode(selectedTreeRow.item.node);
+        } else {
+          showToast("Areas are edited in config", "error");
+        }
+        return;
+      }
+      if (matchesKeySpec(key, keymap.delete) && selectedTreeRow) {
+        if (selectedTreeRow.item.node) {
+          archiveNodeWithToast(selectedTreeRow.item.node);
+        } else {
+          showToast("Areas cannot be archived", "error");
+        }
+        return;
+      }
       if (
-        key.name === "space" &&
+        matchesKeySpec(key, keymap.step_status) &&
         selectedTreeRow?.item.kind === "task" &&
         selectedTreeRow.item.node
       ) {
@@ -1880,7 +2530,7 @@ export function App({
         }
         return;
       }
-      if (ch === "u") {
+      if (matchesKeySpec(key, keymap.undo)) {
         const undone = undoLastActivity(db);
         bump();
         showToast(undone ? undone.message : "Nothing to undo");
@@ -1898,7 +2548,7 @@ export function App({
         setRadarSection(nextSection);
         return;
       }
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         const len =
           radarSection === "milestones"
             ? radarData.milestones.length
@@ -1911,7 +2561,7 @@ export function App({
         }));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         const len =
           radarSection === "milestones"
             ? radarData.milestones.length
@@ -1941,7 +2591,7 @@ export function App({
         void triggerDailyTriage(false);
         return;
       }
-      if (ch === "u") {
+      if (matchesKeySpec(key, keymap.undo)) {
         const undone = undoLastActivity(db);
         bump();
         showToast(undone ? undone.message : "Nothing to undo");
@@ -2068,11 +2718,11 @@ export function App({
         showToast("Cancelled draft parsing");
         return;
       }
-      if (ch === "j" || key.name === "down") {
+      if (isNavDown(key, keymap)) {
         setInboxSelectedIndex(clampSelection(safeInboxIndex + 1, inboxDrafts.length));
         return;
       }
-      if (ch === "k" || key.name === "up") {
+      if (isNavUp(key, keymap)) {
         setInboxSelectedIndex(clampSelection(safeInboxIndex - 1, inboxDrafts.length));
         return;
       }
@@ -2089,7 +2739,7 @@ export function App({
         }
         return;
       }
-      if (ch === "u") {
+      if (matchesKeySpec(key, keymap.undo)) {
         const undone = undoLastActivity(db);
         bump();
         showToast(undone ? undone.message : "Nothing to undo");
@@ -2133,7 +2783,7 @@ export function App({
         }
         return;
       }
-      if (ch === "d") {
+      if (matchesKeySpec(key, keymap.delete)) {
         try {
           discardInboxDraft(db, selectedInboxDraft.id);
           bump();
@@ -2143,7 +2793,7 @@ export function App({
         }
         return;
       }
-      if (ch === "e") {
+      if (matchesKeySpec(key, keymap.edit)) {
         setInboxEditAreaText("");
         setInboxEditAreaOpen(true);
         return;
@@ -2159,9 +2809,9 @@ export function App({
       return;
     }
 
-    if (isShiftedLetter(key, "h", "H") || isShiftedLetter(key, "l", "L")) {
+    if (matchesKeySpec(key, keymap.move_left) || matchesKeySpec(key, keymap.move_right)) {
       if (!focusedCard) return;
-      const dir: -1 | 1 = isShiftedLetter(key, "h", "H") ? -1 : 1;
+      const dir: -1 | 1 = matchesKeySpec(key, keymap.move_left) ? -1 : 1;
 
       if (groupMode === "status") {
         const nextStatus = getAdjacentStatus(focusedCard.status, dir);
@@ -2214,27 +2864,27 @@ export function App({
       return;
     }
 
-    if (ch === "h" || key.name === "left") {
+    if (isNavLeft(key, keymap)) {
       const nextCol = clampSelection(safeFocusedCol - 1, columns.length);
       setFocusedCol(nextCol);
       setFocusedRow(clampSelection(safeFocusedRow, columns[nextCol]?.cards.length ?? 0));
       return;
     }
-    if (ch === "l" || key.name === "right") {
+    if (isNavRight(key, keymap)) {
       const nextCol = clampSelection(safeFocusedCol + 1, columns.length);
       setFocusedCol(nextCol);
       setFocusedRow(clampSelection(safeFocusedRow, columns[nextCol]?.cards.length ?? 0));
       return;
     }
-    if (ch === "j" || key.name === "down") {
+    if (isNavDown(key, keymap)) {
       setFocusedRow(clampSelection(safeFocusedRow + 1, focusedColumn?.cards.length ?? 0));
       return;
     }
-    if (ch === "k" || key.name === "up") {
+    if (isNavUp(key, keymap)) {
       setFocusedRow(clampSelection(safeFocusedRow - 1, focusedColumn?.cards.length ?? 0));
       return;
     }
-    if (ch === "g") {
+    if (matchesKeySpec(key, keymap.group_toggle)) {
       const nextMode: BoardGroupMode = groupMode === "area" ? "status" : "area";
       setGroupMode(nextMode);
       if (scope.kind === "all") {
@@ -2245,7 +2895,7 @@ export function App({
       showToast(`Grouped by ${nextMode === "area" ? "Area" : "Status"}`);
       return;
     }
-    if (key.name === "space" && focusedCard) {
+    if (matchesKeySpec(key, keymap.step_status) && focusedCard) {
       const nextStatus = getNextCycleStatus(focusedCard.status);
       const result = moveNodeStatus(db, focusedCard.id, nextStatus);
       bump();
@@ -2256,11 +2906,19 @@ export function App({
       );
       return;
     }
-    if (ch === "a") {
+    if (matchesKeySpec(key, keymap.add)) {
       setCaptureOverrideArea(null);
       setCaptureOverrideParentId(null);
       setCaptureText("");
       setCaptureOpen(true);
+      return;
+    }
+    if (matchesKeySpec(key, keymap.edit) && focusedCard) {
+      openInlineEditForNode(focusedCard);
+      return;
+    }
+    if (matchesKeySpec(key, keymap.delete) && focusedCard) {
+      archiveNodeWithToast(focusedCard);
       return;
     }
     if ((key.name === "return" || key.name === "enter") && focusedCard) {
@@ -2272,7 +2930,7 @@ export function App({
       setOverlay("detail");
       return;
     }
-    if (ch === "f") {
+    if (matchesKeySpec(key, keymap.scope)) {
       setScopeIndex(0);
       setOverlay("scope");
       return;
@@ -2304,55 +2962,69 @@ export function App({
       );
       return;
     }
-    if (ch === "u") {
+    if (matchesKeySpec(key, keymap.undo)) {
       const undone = undoLastActivity(db);
       bump();
       showToast(undone ? undone.message : "Nothing to undo");
     }
   });
 
+  const navLabel = `${formatKeyLabel(keymap.nav_up)}/${formatKeyLabel(keymap.nav_left)}/${formatKeyLabel(keymap.nav_down)}/${formatKeyLabel(keymap.nav_right)}`;
+  const vertLabel = `${formatKeyLabel(keymap.nav_up)}/${formatKeyLabel(keymap.nav_down)}`;
+  const cmdLabel = formatKeyLabel(keymap.command_palette);
+  const addLabel = formatKeyLabel(keymap.add);
+  const editLabel = formatKeyLabel(keymap.edit);
+  const delLabel = formatKeyLabel(keymap.delete);
+  const undoLabel = formatKeyLabel(keymap.undo);
+  const groupLabel = formatKeyLabel(keymap.group_toggle);
+  const stepLabel = formatKeyLabel(keymap.step_status);
+
   const bottomHints =
-    overlay === "ai_decompose"
-      ? decomposePhase === "input"
-        ? "Ctrl+R:ask/draft · Enter:send · Tab:route · Ctrl+S:save raw"
-        : decomposePhase === "answer"
-          ? "Read only · Esc:back"
-          : decomposePhase === "loading"
-            ? "AI Decompose: running... Esc cancel"
-            : decomposePhase === "error"
-              ? "AI Decompose: Enter retry · Tab switch route · Esc back"
-              : "AI Decompose: Enter/y apply · Ctrl+I/s save to Inbox · Esc edit"
-      : overlay === "triage"
-        ? "Triage: j/k select · Enter jump to Board · r refresh · Esc close"
-        : overlay === "detail"
-          ? detailSplitState.phase === "preview"
-            ? "AI Split: Enter/y append · Esc/n cancel"
-            : "Detail: j/k/Space checklist · c add · C AI-split · s status · p prio · o open · Esc close"
-          : overlay === "scope"
-            ? "Scope: j/k move · Enter apply · Esc close"
-            : overlay === "fuzzy"
-              ? "Jump: type to filter · Up/Down move · Enter jump · Esc close"
-              : overlay === "conf_browser"
-                ? confSearchFocused
-                  ? "Browser search: type query · Up/Down move · Enter done · Esc cancel"
-                  : "Browser: / search · j/k move · Tab sub · Ctrl+R rank · w watch · b bind · o open · Esc close"
-                : overlay === "project_bind"
-                  ? "Select: j/k move · Enter confirm · Esc close"
-                  : captureOpen
-                    ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due: defer: +weekly"
-                    : treeCreateOpen
-                      ? "New node: Enter create · Esc cancel"
-                      : inboxEditAreaOpen
-                        ? "Draft Area: Enter save · empty clears · Esc cancel"
-                        : activeView === "board"
-                          ? "a:add Enter:detail Space:move f:scope i:AI u:undo ?:help q:quit"
-                          : activeView === "tree"
-                            ? "n:child Enter:open h/l:fold a:add i:AI ?:help q:quit"
-                            : activeView === "radar"
-                              ? "Tab:pane Enter:open c:browse s:sync t:triage ?:help q:quit"
-                              : width < 110 && inboxNarrowPane === "list"
-                                ? "Enter:review j/k:select p:parse r:raw ?:help q:quit"
-                                : "y:accept p:parse e:area r:raw Tab:pane d:discard u:undo ?:help";
+    overlay === "command_palette"
+      ? "Palette: Up/Down select · Tab complete · Enter run · Esc close"
+      : overlay === "config"
+        ? configEditing
+          ? "Config edit: Enter save · empty clears optional · Esc cancel"
+          : `Config: Tab switch · ${vertLabel} move · Enter toggle/edit · Esc close`
+        : overlay === "ai_decompose"
+          ? decomposePhase === "input"
+            ? "AI Decompose: Enter submit · Tab local/cloud · Esc close"
+            : decomposePhase === "loading"
+              ? "AI Decompose: running... Esc cancel"
+              : decomposePhase === "error"
+                ? "AI Decompose: Enter retry · Tab switch route · Esc back"
+                : "AI Decompose: Enter/y apply · Ctrl+I/s Inbox · Esc edit"
+          : overlay === "triage"
+            ? `Triage: ${vertLabel} select · Enter jump · r refresh · Esc close`
+            : overlay === "detail"
+              ? detailSplitState.phase === "preview"
+                ? "AI Split: Enter/y append · Esc/n cancel"
+                : `Detail: ${vertLabel}/Space check · ${editLabel} title · t due · T at · ${delLabel} archive · Esc close`
+              : overlay === "scope"
+                ? `Scope: ${vertLabel} move · Enter apply · Esc close`
+                : overlay === "fuzzy"
+                  ? "Jump: type filter · Up/Down move · Enter jump · Esc close"
+                  : overlay === "conf_browser"
+                    ? confSearchFocused
+                      ? "Browser search: type query · Enter done · Esc cancel"
+                      : `Browser: / search · ${vertLabel} move · Tab sub · w watch · b bind · Esc close`
+                    : overlay === "project_bind"
+                      ? `Select: ${vertLabel} move · Enter confirm · Esc close`
+                      : captureOpen
+                        ? "Capture: Enter save · Esc cancel · #kind @area/proj !prio due:"
+                        : editTitleOpen
+                          ? "Rename: Enter save · Esc cancel"
+                          : treeCreateOpen
+                            ? "New node: Enter create · Esc cancel"
+                            : inboxEditAreaOpen
+                              ? "Draft Area: Enter save · empty clears · Esc cancel"
+                              : activeView === "board"
+                                ? `${navLabel}:nav ${addLabel}:add ${editLabel}:edit ${delLabel}:del ${stepLabel}:step ${groupLabel}:group ${cmdLabel}:cmd`
+                                : activeView === "tree"
+                                  ? `${navLabel}:nav n:child ${addLabel}:add ${editLabel}:edit ${delLabel}:del Enter:open ${cmdLabel}:cmd`
+                                  : activeView === "radar"
+                                    ? `Tab:pane ${vertLabel}:nav c:conf s:sync t:triage ${cmdLabel}:cmd`
+                                    : `${vertLabel}:nav y:accept p:parse ${editLabel}:area ${delLabel}:del ${undoLabel}:undo ${cmdLabel}:cmd`;
 
   const bindTitle =
     projectBindState?.kind === "bind"
@@ -2474,14 +3146,37 @@ export function App({
         </box>
       ) : null}
 
+      {editTitleOpen ? (
+        <box
+          height={3}
+          width="100%"
+          border
+          borderStyle="rounded"
+          borderColor={PALETTE.yellow}
+          backgroundColor={surfaces.overlayBg}
+          title={` Rename ${editTitleSeqLabel} (Enter save · Esc cancel) `}
+          paddingLeft={1}
+          paddingRight={1}
+          justifyContent="center"
+        >
+          <input
+            focused
+            value={editTitleValue}
+            backgroundColor={surfaces.inputBg}
+            textColor={PALETTE.text}
+            onInput={setEditTitleValue}
+            onSubmit={applyEditTitleSubmit}
+          />
+        </box>
+      ) : null}
+
       <BottomBar
         hints={bottomHints}
         toast={toast?.text ?? null}
         toastTone={toast?.tone ?? "info"}
         defaultPrivacy={config.ai.default_privacy}
+        preset={keymap.preset}
         width={width}
-        height={height}
-        layoutMode={layoutMode}
         surfaces={surfaces}
       />
 
@@ -2489,6 +3184,7 @@ export function App({
         <DetailOverlay
           detail={detailData}
           config={config}
+          keymap={keymap}
           surfaces={surfaces}
           width={width}
           height={height}
@@ -2619,8 +3315,51 @@ export function App({
           }}
         />
       ) : null}
+            {overlay === "command_palette" ? (
+        <CommandPaletteOverlay
+          query={paletteQuery}
+          commands={filteredCommands}
+          selectedIndex={safePaletteIndex}
+          width={width}
+          surfaces={surfaces}
+          onQueryInput={(val) => {
+            setPaletteQuery(val);
+            setPaletteIndex(0);
+          }}
+          onQuerySubmit={executePaletteCommand}
+        />
+      ) : null}
+
+      {overlay === "config" ? (
+        <ConfigOverlay
+          tab={configTab}
+          selectedIndex={safeConfigIndex}
+          config={config}
+          keymap={keymap}
+          configFile={configFile}
+          editing={configEditing}
+          editValue={configEditValue}
+          width={width}
+          height={height}
+          surfaces={surfaces}
+          onEditInput={setConfigEditValue}
+          onEditSubmit={(val) => {
+            const row = configRows[safeConfigIndex];
+            if (!row) {
+              setConfigEditing(false);
+              return;
+            }
+            const ok = applyConfigMutation(row.path, val);
+            if (ok) {
+              setConfigEditing(false);
+              setConfigEditValue("");
+            }
+          }}
+        />
+      ) : null}
+
       {overlay === "help" ? (
-        <HelpOverlay view={activeView} width={width} height={height} surfaces={surfaces} />
+        <HelpOverlay width={width} height={height} surfaces={surfaces} keymap={keymap} />
       ) : null}
     </box>
   );

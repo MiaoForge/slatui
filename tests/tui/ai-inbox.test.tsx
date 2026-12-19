@@ -180,8 +180,8 @@ describe("tui/AI & Inbox headless interactions", () => {
         expect(inboxFrame).toContain("Preview");
 
         // Top pending item is d3 (newest); discard last item scenario: navigate to index 2 (d1)
-        await step(() => wide.mockInput.pressKey("j"));
-        await step(() => wide.mockInput.pressKey("j"));
+        await step(() => wide.mockInput.pressKey("k"));
+        await step(() => wide.mockInput.pressKey("k"));
         // Toggle raw view
         await step(() => wide.mockInput.pressKey("r"));
         expect(wide.captureCharFrame()).toContain("Raw Input");
@@ -205,8 +205,8 @@ describe("tui/AI & Inbox headless interactions", () => {
         expect(getInboxDraftById(db, d1.id)?.status).toBe("accepted");
         expect(listBoardTasks(db).some((t) => t.title === "Task from unparsed draft")).toBe(true);
 
-        // After accepting last item (index 2 -> length 2), k must move up cleanly to index 0 (d3)
-        await step(() => wide.mockInput.pressKey("k"));
+        // After accepting last item (index 2 -> length 2), i (up) must move up cleanly to index 0 (d3)
+        await step(() => wide.mockInput.pressKey("i"));
         await step(() => wide.mockInput.pressKey("d"));
         expect(getInboxDraftById(db, d3.id)?.status).toBe("discarded");
 
@@ -296,8 +296,8 @@ describe("tui/AI & Inbox headless interactions", () => {
         await setup.renderOnce();
       };
 
-      // Open with i, toggle route LOCAL -> CLOUD -> LOCAL
-      await step(() => setup.mockInput.pressKey("i"));
+      // Open with Ctrl+K, toggle route LOCAL -> CLOUD -> LOCAL
+      await step(() => setup.mockInput.pressKey("k", { ctrl: true }));
       expect(setup.captureCharFrame()).toContain("[LOCAL · PRIVATE]");
       await step(() => setup.mockInput.pressTab());
       expect(setup.captureCharFrame()).toContain("[CLOUD · PUBLIC]");
@@ -326,7 +326,7 @@ describe("tui/AI & Inbox headless interactions", () => {
 
       // PrivacyRouteError stays fail-closed on LOCAL
       mode = "privacy";
-      await step(() => setup.mockInput.pressKey("i"));
+      await step(() => setup.mockInput.pressKey("k", { ctrl: true }));
       await step(() => setup.mockInput.typeText("secret notes"));
       await step(() => setup.mockInput.pressEnter());
       await flushMicrotasks();
@@ -339,7 +339,7 @@ describe("tui/AI & Inbox headless interactions", () => {
 
       // Esc during loading aborts signal
       mode = "hang";
-      await step(() => setup.mockInput.pressKey("i"));
+      await step(() => setup.mockInput.pressKey("k", { ctrl: true }));
       await step(() => setup.mockInput.typeText("slow request"));
       await step(() => setup.mockInput.pressEnter());
       expect(capturedAbort?.aborted).toBe(false);

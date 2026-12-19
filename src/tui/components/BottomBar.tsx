@@ -1,4 +1,3 @@
-import type { BoardLayoutMode } from "../../core/types.ts";
 import { truncateDisplay } from "../state/board-model.ts";
 import { PALETTE, type ThemeSurfaces } from "../theme.ts";
 
@@ -7,9 +6,8 @@ export interface BottomBarProps {
   toast: string | null;
   toastTone: "info" | "error";
   defaultPrivacy: string;
+  preset: string;
   width: number;
-  height: number;
-  layoutMode: BoardLayoutMode;
   surfaces: ThemeSurfaces;
 }
 
@@ -18,15 +16,11 @@ export function BottomBar({
   toast,
   toastTone,
   defaultPrivacy,
+  preset,
   width,
-  height,
-  layoutMode,
   surfaces,
 }: BottomBarProps) {
-  const statusText =
-    width < 115
-      ? layoutMode
-      : `DB:WAL  AI:${defaultPrivacy.toUpperCase()}  ${width}x${height} ${layoutMode}`;
+  const statusText = `WAL · ${defaultPrivacy.toUpperCase()} · ${preset.toUpperCase()}`;
   const maxLeft = Math.max(12, width - Bun.stringWidth(statusText) - 5);
   const leftText = truncateDisplay(toast ?? hints, maxLeft);
 

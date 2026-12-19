@@ -2,6 +2,7 @@ import type { SlatuiConfig } from "../../config/schema.ts";
 import { formatLocalDateTime, formatWaitingDuration } from "../../core/services/time.ts";
 import type { NodeDetail } from "../../core/types.ts";
 import { truncateDisplay } from "../state/board-model.ts";
+import { formatKeyLabel, type ResolvedKeymap } from "../state/keymap.ts";
 import {
   areaLabel,
   kindColor,
@@ -11,7 +12,8 @@ import {
   type ThemeSurfaces,
 } from "../theme.ts";
 
-export type DetailEditField = "checklist" | "link" | "notes" | "blocker" | "due" | "defer" | "ref";
+export type DetailEditField =
+  "title" | "checklist" | "link" | "notes" | "blocker" | "due" | "scheduled" | "defer" | "ref";
 
 export type DetailSplitState =
   | { phase: "idle" }
@@ -20,11 +22,13 @@ export type DetailSplitState =
   | { phase: "preview"; items: string[]; routeLabel: string };
 
 const EDIT_FIELD_LABELS: Record<DetailEditField, string> = {
+  title: "Edit title",
   checklist: "New checklist item",
   link: "Add link (label|kind|target or url)",
   notes: "Edit notes",
   blocker: "Blocker note (empty clears)",
   due: "Due date/time (e.g. 3d, 2026-12-25, empty clears)",
+  scheduled: "Scheduled time (e.g. 2026-12-25 15:00, empty clears)",
   defer: "Defer until (e.g. 2d, empty clears)",
   ref: "External ref (empty clears)",
 };
@@ -32,6 +36,7 @@ const EDIT_FIELD_LABELS: Record<DetailEditField, string> = {
 export interface DetailOverlayProps {
   detail: NodeDetail;
   config: SlatuiConfig;
+  keymap: ResolvedKeymap;
   surfaces: ThemeSurfaces;
   width: number;
   height: number;
@@ -47,6 +52,7 @@ export interface DetailOverlayProps {
 export function DetailOverlay({
   detail,
   config,
+  keymap,
   surfaces,
   width,
   height,
@@ -79,10 +85,12 @@ export function DetailOverlay({
   ].join(" · ");
 
   const scheduleParts: string[] = [];
+  if (node.scheduled_at) scheduleParts.push(`At: ${formatLocalDateTime(node.scheduled_at)}`);
   if (node.due_at) scheduleParts.push(`Due: ${formatLocalDateTime(node.due_at)}`);
   if (node.defer_until) scheduleParts.push(`Defer: ${formatLocalDateTime(node.defer_until)}`);
   if (node.external_ref) scheduleParts.push(`Ref: ${node.external_ref}`);
   if (node.recurrence) scheduleParts.push(`Repeat: +${node.recurrence}`);
+  const vertLabel = `${formatKeyLabel(keymap.nav_up)}/${formatKeyLabel(keymap.nav_down)}`;
 
   return (
     <box
@@ -130,7 +138,7 @@ export function DetailOverlay({
         <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={1}>
           <box flexDirection="column">
             <text fg={PALETTE.teal}>
-              {`Checklist (${checklist_progress.done}/${checklist_progress.total})  [j/k move · Space toggle · c add · x del]`}
+              {`Checklist (${checklist_progress.done}/${checklist_progress.total})  [${vertLabel} move · Space toggle · c add · x del]`}
             </text>
             {checklists.length === 0 ? (
               <text fg={PALETTE.overlay0}> (no checklist items)</text>
@@ -174,7 +182,7 @@ export function DetailOverlay({
           ) : null}
 
           <box flexDirection="column">
-            <text fg={PALETTE.sky}>{"Links  [Tab next · l add · o open]"}</text>
+            <text fg={PALETTE.sky}>{"Links  [Tab next · L add · o open]"}</text>
             {node.links.length === 0 ? (
               <text fg={PALETTE.overlay0}> (no links)</text>
             ) : (
@@ -286,7 +294,7 @@ export function DetailOverlay({
         ) : (
           <text fg={PALETTE.overlay1}>
             {truncateDisplay(
-              "s:status p:prio b:blocker d:due f:defer r:ref c:check C:ai-split l:link n:notes o:open Esc:close",
+              `${formatKeyLabel(keymap.edit)}:title s:status p:prio b:blocker t:due T:at f:defer r:ref c:check C:ai-split L:link n:notes o:open ${formatKeyLabel(keymap.delete)}:archive Esc:close`,
               innerWidth,
             )}
           </text>

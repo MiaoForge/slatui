@@ -26,9 +26,10 @@
   - **`[4] Inbox`**：36/64 分栏异步草稿审查队列（`[PIPE]`/`[CLIP]`/`[MANUAL]`、`[LOCAL]`/`[CLOUD]`、
     `[PARSED]`/`[UNPARSED]`/`[FAILED]`），支持原文切换（`r`）、覆盖 Area（`e`）、AI 解析/重解析
     （`p`）、事务验收（`y`/`Enter`）与丢弃（`d`）。
-  - **全局浮窗**：卡片详情（`Enter` — 交互子清单、依赖、系统默认应用打开外链、行内编辑、`C` AI
-    拆子清单）、AI 拆解（`i` / `Ctrl+K`）、模糊跳转（`/` / `Ctrl+P`）、Scope 过滤（`f`）与帮助
-    （`?`）。
+  - **全局浮窗**：浮动命令面板（`?` / `:`）、可视化配置与快捷键面板（`config` 命令，实时切换
+    `ijkl`/`vim` 预设、冲突检测与原子落盘）、卡片详情（`Enter` — 交互子清单、依赖、`xdg-open`
+    外链、行内编辑、`C` AI 拆子清单）、AI 拆解（`Ctrl+K`）、模糊跳转（`/` / `Ctrl+P`）、Scope
+    过滤（`f`）与动态帮助（`F1` / `help` 命令）。
 - **`ccf-ddl` + 自定义 `conferences.toml` 自动监测引擎**：
   - 基于 `ETag` 的增量 `allconf.yml` 拉取（`304 Not Modified`）并合并本地
     `~/.config/slatui/conferences.toml`（兼容扁平与嵌套格式）。
@@ -132,22 +133,28 @@ bun run build:bin
 
 ## 常用快捷键
 
-| 范围 | 按键 | 功能 |
+默认采用 **`ijkl`** 预设（`i`/`j`/`k`/`l` + 方向键；可在命令面板执行 `:config preset vim` 或在
+`config` 浮窗的 `[Keybindings]` 标签页实时切换为 **`vim`** 预设）：
+
+| 范围 | 按键（默认 `ijkl` / `vim`） | 功能 |
 | --- | --- | --- |
+| 全局 | `?` / `:` | 浮动命令面板（`config`、`help`、`add`、`scope` 等） |
+| 全局 | `F1` | 动态快捷键帮助浮窗 |
 | 全局 | `1` / `2` / `3` / `4` | 切换 Board / Tree / Radar / Inbox |
-| 全局 | `i` / `Ctrl+K` | 打开 AI 拆解浮窗（`input`/`error` 态按 `Tab` 切路由） |
+| 全局 | `Ctrl+K` | 打开 AI 拆解浮窗（`input`/`error` 态按 `Tab` 切路由） |
 | 全局 | `/` / `Ctrl+P` | 模糊跳转节点与会议 |
-| 全局 | `u` / `?` / `q` | 撤销 / 帮助 / 退出 |
-| Board | `h` `j` `k` `l` | 跨列与卡片移动焦点 |
-| Board | `g` | 切换 Area / Status 双分列 |
-| Board | `Space` / `H` `L` | 推进状态 / 左右跨列移动卡片 |
-| Board | `a` / `Enter` / `f` | 行内快录 / 卡片详情 / Scope 过滤 |
+| 全局 | `u` / `q` | 撤销 / 退出 |
+| Board | `i` `j` `k` `l`（`h` `j` `k` `l`）/ 方向键 | 跨列与卡片移动焦点 |
+| Board | `J` `L`（`H` `L`） | 左右跨列移动卡片 |
+| Board | `g` / `Space` / `Enter` / `f` | 切换 Area/Status / 推进状态 / 详情 / Scope |
+| Board | `a` / `e` / `d` | 行内快录 / 重命名标题 / 软归档（`u` 撤销） |
 | Board | `D` / `V` / `A` | 展开 Done / 显示延后卡 / 归档 Done |
-| Detail | `j` `k` `Space` / `c` `C` `x` | 清单移动与勾选 / 新增、AI 拆清单、删除 |
-| Detail | `s` / `p` / `b` `d` `f` `r` / `l` `o` | 状态 / 优先级 / 行内编辑 / 外链增开 |
-| Tree | `h` `l` / `Enter` / `n` / `a` | 折叠展开 / Scope 或详情 / 新建子节点 / 快录 |
+| Detail | `i` `k`（`k` `j`）`Space` / `c` `C` `x` | 清单移动与勾选 / 新增、AI 拆清单、删除 |
+| Detail | `e` `n` `t` `T` `f` `b` `r` | 编辑标题 / 备注 / 截止 / 日程 / 延后 / 阻塞 / 外链编号 |
+| Detail | `s` / `p` / `L` `o` `Tab` / `d` | 状态 / 优先级 / 增开切外链 / 软归档 |
+| Tree | `j` `l`（`h` `l`）/ `Enter` / `n` `a` `e` `d` | 折叠展开 / Scope 或详情 / 新建子节点、快录、重命名、归档子树 |
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | 切分区 / 浏览、取关、绑定、改投、锁定、确认、同步、Triage |
-| Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | 移动 / 验收 / AI 解析 / 改 Area / 切原文 / 丢弃 |
+| Inbox | `i` `k`（`k` `j`）/ `y` `Enter` / `p` `e` `r` `d` | 移动 / 验收 / AI 解析 / 改 Area / 切原文 / 丢弃 |
 
 ### 审阅草稿和使用 AI
 

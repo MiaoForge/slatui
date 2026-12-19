@@ -63,7 +63,8 @@ describe("tui/App headless rendering & interactions", () => {
     expect(wideFrame).toContain("Research");
     expect(wideFrame).toContain("OSS");
     expect(wideFrame).toContain("Life");
-    expect(wideFrame).toContain("wide");
+    expect(wideFrame).toContain("WAL · PRIVATE · IJKL");
+    expect(wideFrame).toContain("?:cmd");
     expect(wideFrame).toContain("Run ablation");
     expect(wideFrame).toContain("Active 2");
     expect(wideFrame).toContain("Overdue 0");
@@ -75,7 +76,7 @@ describe("tui/App headless rendering & interactions", () => {
     );
     await medium.renderOnce();
     const mediumFrame = medium.captureCharFrame();
-    expect(mediumFrame).toContain("medium");
+    expect(mediumFrame).toContain("WAL · PRIVATE · IJKL");
     expect(mediumFrame).toContain("Run ablation");
     await medium.dispose();
 
@@ -85,7 +86,7 @@ describe("tui/App headless rendering & interactions", () => {
     );
     await narrow.renderOnce();
     const narrowFrame = narrow.captureCharFrame();
-    expect(narrowFrame).toContain("narrow");
+    expect(narrowFrame).toContain("WAL · PRIVATE · IJKL");
     expect(narrowFrame).toContain("RES(");
     expect(narrowFrame).toContain("Run ablation");
     await narrow.dispose();
