@@ -1493,7 +1493,84 @@ describe("AI workflows & staged write plan", () => {
         modelFactory: () => decompModel,
       });
       expect(decompSystem).toContain("strictly in English");
-      expect(decompSystem).not.toContain("与导师召开 Zephyr 合作会议");
+      expect(decompSystem).not.toContain("Zephyr");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("proactive ask_user prompt drops Zephyr example, suppresses duplicate reason after preamble, and emits onTurnComplete", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const config = makeConfig("confirm");
+    const systems: string[] = [];
+    const receivedRequests: Array<{ reason: string | null; questions: string[] }> = [];
+    const turnEvents: Array<{ elapsedMs: number; kind: "plan" | "clarify" | "text" }> = [];
+
+    try {
+      let step = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async (options) => {
+          step += 1;
+          const sysPart = options.prompt.find((p) => p.role === "system");
+          systems.push(typeof sysPart?.content === "string" ? sysPart.content : "");
+          if (step === 1) {
+            return {
+              stream: simulateReadableStream({
+                chunks: [
+                  { type: "text-start" as const, id: "pre-1" },
+                  { type: "text-delta" as const, id: "pre-1", delta: "需要确认几个细节：" },
+                  { type: "text-end" as const, id: "pre-1" },
+                  {
+                    type: "tool-call" as const,
+                    toolCallId: "ask-zh-1",
+                    toolName: "ask_user",
+                    input: JSON.stringify({
+                      reason: "需要确认几个细节",
+                      questions: ["要调研的具体方向是什么？", "需要产出笔记还是PPT？"],
+                    }),
+                  },
+                  {
+                    type: "finish" as const,
+                    finishReason: { unified: "tool-calls" as const, raw: "tool_calls" },
+                    usage: makeUsage(),
+                  },
+                ],
+              }),
+            };
+          }
+          return stageToolStream({
+            create_tasks: [
+              { title: "完成方法对比调研笔记", area_key: "research", due_at: "2026-12-22" },
+            ],
+          });
+        },
+      });
+
+      await runNaturalLanguageCli(db, config, "这周要做完相关调研", {
+        isTTY: true,
+        askUser: async (req) => {
+          receivedRequests.push(req);
+          return { action: "answer", text: "对比方法 A 和 B，产出调研笔记" };
+        },
+        onTurnComplete: (info) => turnEvents.push(info),
+        reviewPlan: async () => ({ action: "no" }),
+        modelFactory: () => model,
+      });
+
+      expect(systems[0]).not.toContain("Zephyr");
+      expect(systems[0]).toContain("Proactively call `ask_user`");
+      expect(systems[0]).toContain("张老师");
+      expect(receivedRequests).toEqual([
+        {
+          reason: null,
+          questions: ["要调研的具体方向是什么？", "需要产出笔记还是PPT？"],
+        },
+      ]);
+      expect(turnEvents).toHaveLength(2);
+      expect(turnEvents[0]?.kind).toBe("clarify");
+      expect(turnEvents[0]?.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(turnEvents[1]?.kind).toBe("plan");
+      expect(turnEvents[1]?.elapsedMs).toBeGreaterThanOrEqual(0);
     } finally {
       db.close();
     }

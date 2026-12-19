@@ -72,6 +72,7 @@ export interface NaturalLanguageCliOptions extends CommonAiWorkflowOptions {
   lang?: PromptLanguage;
   askUser?: (request: ClarificationRequest) => Promise<ClarificationAnswer>;
   onClarifyResume?: (skipped: boolean) => void;
+  onTurnComplete?: (info: { elapsedMs: number; kind: "plan" | "clarify" | "text" }) => void;
   reviewPlan?: (plan: StagedWritePlan, previewText: string) => Promise<PlanReviewDecision>;
   onReviseStart?: (round: number) => void;
   onToolCall?: (name: string) => void;
@@ -150,7 +151,7 @@ function buildGroomingRules(lang: PromptLanguage): string {
     return [
       "任务专业化整理（严格忠实于用户陈述的事实，严禁编造未提及的技术细节或多余卡片）：",
       "- 将口语化表述整理为简洁、专业、可直接执行的动宾或名词短语标题（去掉「我要」「顺便」「一下」「目前还不知道」等口语词，保留关键名词和专有名词）。",
-      "- 示例：「下周一和大老板开 Zephyr 合作会议，之前要调研完」→ 会议标题「与导师召开 Zephyr 合作会议」（kind: 'meet'，scheduled_at 设为下周一），调研标题「完成 Zephyr 合作会前调研」（due_at 设为会议之前，并在会议的 blocked_by_refs 中引用调研标题）。",
+      "- 示例：「明天下午3点跟张老师讨论实验初稿，上午前先把对比图画完」→ 会议标题「与张老师讨论实验初稿」（kind: 'meet'，scheduled_at 设为明天 15:00），前置任务标题「完成实验对比图」（due_at 设为明天 12:00，并在会议的 blocked_by_refs 中引用该前置任务标题）。",
       "- 会议时间写入 `scheduled_at`，会前交付物写入 `due_at`（早于会议日期）；前置依赖一律使用 `blocked_by_refs`（不要写进 `blocker_note`）；`blocker_note` 仅用于等待外部人员或事件的 `waiting` 状态任务；按紧迫度设置合理优先级（如 3 天内临近会议/截止设 `high`）。",
       "- 次要说明（如「具体时段待定」、参与人、主题、约束）写入简洁的 `notes`，不要堆在标题里。",
       "- 宽泛任务（调研、准备、实验等）可附 2-3 条简短、有依据、非臆造的 checklist 步骤；严禁虚构用户未提及的框架、构建或交付物。",
@@ -160,7 +161,7 @@ function buildGroomingRules(lang: PromptLanguage): string {
   return [
     "Task grooming (stay 100% faithful to stated facts — NEVER invent unmentioned technical specifics or extra cards):",
     "- Turn casual colloquial phrasing into crisp, professional, action-oriented noun/verb-object titles (strip filler like 'I need to', 'just', 'maybe'; preserve key names and terms accurately).",
-    "- Example: 'meeting with advisor next Monday about Zephyr, need to finish reading before' -> meeting title 'Hold Zephyr collaboration meeting with advisor' (kind: 'meet', scheduled_at on next Monday), prep title 'Complete Zephyr pre-meeting research' (due_at before meeting, meeting blocked_by_refs referencing prep title).",
+    "- Example: 'Discuss draft with Prof. Zhang tomorrow 3pm, finish comparison figure by noon' -> meeting title 'Discuss draft with Prof. Zhang' (kind: 'meet', scheduled_at tomorrow 15:00), prep title 'Finish comparison figure' (due_at tomorrow 12:00, meeting blocked_by_refs referencing prep title).",
     "- Put meeting timestamps in `scheduled_at`, pre-meeting deliverables in `due_at` (before the meeting). For prerequisite tasks in the workspace or same batch, ALWAYS use `blocked_by_refs` (never `blocker_note`). Only use `blocker_note` when a task has status 'waiting' on an external party or event. Assign realistic priority (e.g., `high` for imminent <3d deadlines/meetings).",
     "- Move secondary context (e.g., 'time TBD', participants, topics, constraints) into concise `notes` instead of cluttering the title.",
     "- For broad tasks (research, preparation, experiments), optionally include 2-3 brief, grounded, non-speculative checklist steps; never hallucinate unmentioned frameworks, builds, or deliverables.",
@@ -297,7 +298,7 @@ export async function runNaturalLanguageCli(
     : [
         "When proposing writes, call `propose_changes` directly in ONE batch with NO preamble prose.",
         canClarify
-          ? "Clarification decision: If the request is already clear enough (event/action + enough context; even if exact clock hour is TBD), call `propose_changes` directly and note '具体时段待定' (zh) / 'time TBD' (en). Only call `ask_user` with 1-3 short plain-language questions when the request is genuinely vague/incomplete (missing what/who/when/goal, or ambiguous existing task target). Never output raw prose questions without `ask_user`."
+          ? "Clarification decision: Proactively call `ask_user` (1-3 short plain-language questions, NO preamble prose) whenever key planning details are missing or ambiguous — specifically: (1) a broad task lacks concrete scope or deliverable (e.g. '做完相关调研', '准备一下', '补一下实验' without direction/output), (2) a meeting or important schedule lacks a rough time window/participants/topic, or (3) it is unclear whether the request relates to an existing similar task or project in the workspace. Skip `ask_user` and call `propose_changes` directly ONLY when the request is already concrete and self-contained (clear action + timeframe + no ambiguity, e.g. '周三交电费', '明天下午3点在302跟张老师讨论论文初稿', '下周三前修完 @slatui 的 PR #42 竞态 bug'). Users can skip clarification with a single Enter, so asking 1-3 crisp questions when details are missing is far better than inventing generic placeholder checklists. Never output raw prose questions without `ask_user`."
           : "Do NOT ask follow-up questions or tell the user to reply — this is a non-interactive one-shot command.",
         "Keep `propose_changes.note` ultra-short (at most 1 short sentence, only when genuinely helpful such as noting an untouched similar task or assumption; omit when obvious).",
         "NEVER mention internal field, tool, or schema names (`blocked_by_refs`, `propose_changes`, `ask_user`, `scheduled_at`, `due_at`, `backlog`, `in_progress`, `target_project_ref`, `notes`) in `note`, `notes`, `ask_user` questions, or user-facing answers. Speak plain, natural everyday language.",
@@ -332,6 +333,7 @@ export async function runNaturalLanguageCli(
     stagedPlan: StagedWritePlan | null;
     clarification: ClarificationRequest | null;
   }> => {
+    const turnStartedAt = Date.now();
     let stagedPlan: StagedWritePlan | null = null;
     let pendingClarification: ClarificationRequest | null = null;
     const tools = options.readOnly
@@ -423,6 +425,13 @@ export async function runNaturalLanguageCli(
       throw new Error(formatStreamError(error));
     }
 
+    const kind: "plan" | "clarify" | "text" = hasStagedMutations(stagedPlan)
+      ? "plan"
+      : pendingClarification !== null
+        ? "clarify"
+        : "text";
+    options.onTurnComplete?.({ elapsedMs: Date.now() - turnStartedAt, kind });
+
     return {
       text: stripThinkTags(rawText),
       stagedPlan,
@@ -447,7 +456,9 @@ export async function runNaturalLanguageCli(
     clarificationRounds < MAX_CLARIFICATION_ROUNDS
   ) {
     const req = lastResult.clarification;
-    const reply = await options.askUser(req);
+    const reply = await options.askUser(
+      lastResult.text.trim().length > 0 ? { reason: null, questions: req.questions } : req,
+    );
     if (reply.action === "cancel") {
       cancelled = true;
       break;

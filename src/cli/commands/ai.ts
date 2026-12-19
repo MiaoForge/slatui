@@ -324,6 +324,17 @@ async function executeNaturalLanguage(
           process.stderr.write(`${msg}\n`);
         }
       },
+      onTurnComplete: (info) => {
+        if (info.kind === "plan" || info.kind === "clarify") {
+          const secs = (info.elapsedMs / 1000).toFixed(1);
+          const msg = isZh ? `完成 (${secs}s)` : `Done (${secs}s)`;
+          if (activeRoute) {
+            process.stderr.write(`[${activeRoute.profileName} · ${activeRoute.trust}] ${msg}\n`);
+          } else {
+            process.stderr.write(`${msg}\n`);
+          }
+        }
+      },
       reviewPlan: (plan, preview) => promptReviewPlan(plan, preview, { lang }),
       onToolCall:
         process.env.SLATUI_TRACE_TOOLS === "1"

@@ -1614,7 +1614,7 @@ export function buildStagingTool(
     const onAskUser = options.onAskUser;
     tools.ask_user = tool({
       description:
-        "Ask the user 1-3 short, plain-language clarifying questions ONLY when the request is genuinely too vague or ambiguous (e.g. unclear topic/purpose, ambiguous existing task to update, or missing essential scope/timeframe) to draft a faithful plan. Do NOT call this if the request is already clear enough (for example, when only an exact clock hour is unspecified — stage the plan directly and note '具体时段待定' / 'time TBD'). Never expose internal field or tool names.",
+        "Proactively ask the user 1-3 short, plain-language clarifying questions (with NO preamble prose) whenever key planning details are missing or ambiguous: (1) a broad task lacks concrete scope or deliverable (e.g., 'do research' / 'run some experiments' without direction/output), (2) a meeting or important schedule lacks a rough time window, participants, or topic, or (3) it is unclear whether the request relates to an existing similar task or project. Skip `ask_user` and call `propose_changes` directly ONLY when the request is already concrete and self-contained (clear action + timeframe + no ambiguity). Users can skip with one Enter, so asking crisp questions beats inventing generic placeholders. Never expose internal field or tool names.",
       inputSchema: z.object({
         reason: z.string().optional(),
         questions: z.array(z.string().min(1)).min(1).max(3),
