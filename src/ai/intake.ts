@@ -1,0 +1,1031 @@
+import type { Database } from "bun:sqlite";
+import type { LanguageModel } from "ai";
+import { z } from "zod";
+import type { IntakeSpec } from "../config/intake.ts";
+import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
+import { getNodeBySlug, resolveProjectRef } from "../core/repos/nodes.ts";
+import { DraftChecklistItemSchema, normalizeDraftChecklistItem } from "../core/schemas/draft.ts";
+import { parseTimeInput } from "../core/services/time.ts";
+import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import { generateStructuredObject } from "./structured.ts";
+import {
+  formatPreviewTime,
+  type PromptLanguage,
+  type StagedMilestone,
+  type StagedProject,
+  type StagedTask,
+  type StagedWritePlan,
+} from "./tools.ts";
+
+export const SlotValueSchema = z.object({
+  state: z.enum(["known", "tbd", "missing"]),
+  value: z.string().nullable().optional(),
+});
+
+export type SlotValue = z.infer<typeof SlotValueSchema>;
+
+export const MISSING_SLOT: SlotValue = { state: "missing", value: null };
+export const TBD_SLOT: SlotValue = { state: "tbd", value: null };
+
+const DEFAULT_SLOTS = {
+  title: MISSING_SLOT,
+  area: MISSING_SLOT,
+  date: MISSING_SLOT,
+  time_window: MISSING_SLOT,
+  location_or_format: MISSING_SLOT,
+  scope: MISSING_SLOT,
+  prep_steps: MISSING_SLOT,
+  blocker: MISSING_SLOT,
+  project_ref: MISSING_SLOT,
+  recurrence: MISSING_SLOT,
+  external_ref: MISSING_SLOT,
+};
+
+export const IntakeItemSlotsSchema = z
+  .object({
+    title: SlotValueSchema.default(MISSING_SLOT),
+    area: SlotValueSchema.default(MISSING_SLOT),
+    date: SlotValueSchema.default(MISSING_SLOT),
+    time_window: SlotValueSchema.default(MISSING_SLOT),
+    location_or_format: SlotValueSchema.default(MISSING_SLOT),
+    scope: SlotValueSchema.default(MISSING_SLOT),
+    prep_steps: SlotValueSchema.default(MISSING_SLOT),
+    blocker: SlotValueSchema.default(MISSING_SLOT),
+    project_ref: SlotValueSchema.default(MISSING_SLOT),
+    recurrence: SlotValueSchema.default(MISSING_SLOT),
+    external_ref: SlotValueSchema.default(MISSING_SLOT),
+  })
+  .default(DEFAULT_SLOTS);
+
+export const IntakeItemSchema = z.object({
+  archetype: z.enum(["event", "deliverable", "chore"]),
+  stage_title: z.string().nullable().default(null),
+  kind: z.string().default("misc"),
+  priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
+  status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
+  slots: IntakeItemSlotsSchema,
+  checklist: z.array(DraftChecklistItemSchema).default([]),
+  blocked_by_refs: z.array(z.string().min(1)).default([]),
+  notes: z.string().default(""),
+});
+
+export const IntakeProjectSchema = z.object({
+  slug: z.string().nullable().default(null),
+  title: SlotValueSchema.default(MISSING_SLOT),
+  area: SlotValueSchema.default(MISSING_SLOT),
+  existing_ref: z.string().nullable().default(null),
+  deadline: SlotValueSchema.default(MISSING_SLOT),
+  deadline_venue: z.string().nullable().optional(),
+});
+
+export const IntakeStateSchema = z.object({
+  shape: z.enum(["single_card", "tree", "standalone_list"]),
+  archetype: z.enum(["event", "deliverable", "plan", "chore"]),
+  project: IntakeProjectSchema.nullable().optional(),
+  items: z.array(IntakeItemSchema).min(1).max(15),
+  note: z.string().nullable().optional(),
+});
+
+export type IntakeItem = z.infer<typeof IntakeItemSchema>;
+export type IntakeProject = z.infer<typeof IntakeProjectSchema>;
+export type IntakeState = z.infer<typeof IntakeStateSchema>;
+
+// Flat wire schemas sent to LLMs (no nested `slots` wrapper and no `z.union`).
+export const IntakeChecklistWireItemSchema = z.object({
+  title: z.string().min(1),
+  done: z.boolean().optional(),
+});
+
+export const IntakeItemWireSchema = z.object({
+  archetype: z.enum(["event", "deliverable", "chore"]),
+  stage_title: z.string().nullable().optional(),
+  kind: z.string().nullable().optional(),
+  priority: z.enum(["low", "med", "high", "urgent"]).nullable().optional(),
+  status: z.enum(["backlog", "in_progress", "waiting"]).nullable().optional(),
+  title: z.string().nullable().optional(),
+  area: z.string().nullable().optional(),
+  date: z.string().nullable().optional(),
+  time_window: z.string().nullable().optional(),
+  location_or_format: z.string().nullable().optional(),
+  scope: z.string().nullable().optional(),
+  prep_steps: z.string().nullable().optional(),
+  blocker: z.string().nullable().optional(),
+  project_ref: z.string().nullable().optional(),
+  recurrence: z.string().nullable().optional(),
+  external_ref: z.string().nullable().optional(),
+  checklist: z.array(IntakeChecklistWireItemSchema).optional(),
+  blocked_by_refs: z.array(z.string().min(1)).optional(),
+  notes: z.string().nullable().optional(),
+});
+
+export const IntakeProjectWireSchema = z.object({
+  slug: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Short meaningful lowercase ASCII kebab-case slug like 'cvpr-2027' or 'zephyr-collab' whenever creating a project.",
+    ),
+  title: z.string().nullable().optional(),
+  area: z.string().nullable().optional(),
+  existing_ref: z.string().nullable().optional(),
+  deadline: z.string().nullable().optional(),
+  deadline_venue: z.string().nullable().optional(),
+});
+
+export const IntakeStateWireSchema = z.object({
+  shape: z.enum(["single_card", "tree", "standalone_list"]),
+  archetype: z.enum(["event", "deliverable", "plan", "chore"]),
+  project: IntakeProjectWireSchema.nullable().optional(),
+  items: z.array(IntakeItemWireSchema).min(1).max(15),
+  note: z.string().nullable().optional(),
+});
+
+export type IntakeItemWire = z.infer<typeof IntakeItemWireSchema>;
+export type IntakeProjectWire = z.infer<typeof IntakeProjectWireSchema>;
+export type IntakeStateWire = z.infer<typeof IntakeStateWireSchema>;
+
+const TBD_TOKENS = new Set([
+  "tbd",
+  "unknown",
+  "unsure",
+  "uncertain",
+  "none",
+  "n/a",
+  "na",
+  "待定",
+  "待确认",
+  "不确定",
+  "未知",
+  "无",
+  "暂无",
+  "没有",
+]);
+
+export function normalizeWireSlot(raw: string | null | undefined): SlotValue {
+  if (raw === null || raw === undefined) return MISSING_SLOT;
+  const trimmed = raw.trim();
+  if (!trimmed) return MISSING_SLOT;
+  if (TBD_TOKENS.has(trimmed.toLowerCase())) return TBD_SLOT;
+  return { state: "known", value: trimmed };
+}
+
+function toWireSlot(slot: SlotValue | undefined): string | null {
+  if (!slot || slot.state === "missing") return null;
+  if (slot.state === "tbd") return "tbd";
+  return slot.value?.trim() || null;
+}
+
+export function normalizeIntakeWireState(wire: IntakeStateWire): IntakeState {
+  const project: IntakeProject | null = wire.project
+    ? {
+        slug: wire.project.slug?.trim() || null,
+        title: normalizeWireSlot(wire.project.title),
+        area: normalizeWireSlot(wire.project.area),
+        existing_ref: wire.project.existing_ref?.trim() || null,
+        deadline: normalizeWireSlot(wire.project.deadline),
+        deadline_venue: wire.project.deadline_venue?.trim() || null,
+      }
+    : null;
+
+  const items: IntakeItem[] = wire.items.map((it) => ({
+    archetype: it.archetype,
+    stage_title: it.stage_title?.trim() || null,
+    kind: it.kind?.trim() || "misc",
+    priority: it.priority ?? "med",
+    status: it.status ?? "backlog",
+    slots: {
+      title: normalizeWireSlot(it.title),
+      area: normalizeWireSlot(it.area),
+      date: normalizeWireSlot(it.date),
+      time_window: normalizeWireSlot(it.time_window),
+      location_or_format: normalizeWireSlot(it.location_or_format),
+      scope: normalizeWireSlot(it.scope),
+      prep_steps: normalizeWireSlot(it.prep_steps),
+      blocker: normalizeWireSlot(it.blocker),
+      project_ref: normalizeWireSlot(it.project_ref),
+      recurrence: normalizeWireSlot(it.recurrence),
+      external_ref: normalizeWireSlot(it.external_ref),
+    },
+    checklist: (it.checklist ?? [])
+      .map((c) => ({ title: c.title.trim(), done: Boolean(c.done) }))
+      .filter((c) => c.title.length > 0),
+    blocked_by_refs: (it.blocked_by_refs ?? []).map((r) => r.trim()).filter(Boolean),
+    notes: it.notes?.trim() ?? "",
+  }));
+
+  return {
+    shape: wire.shape,
+    archetype: wire.archetype,
+    project,
+    items,
+    note: wire.note?.trim() || null,
+  };
+}
+
+export function toWireIntakeState(state: IntakeState): IntakeStateWire {
+  return {
+    shape: state.shape,
+    archetype: state.archetype,
+    project: state.project
+      ? {
+          slug: state.project.slug,
+          title: toWireSlot(state.project.title),
+          area: toWireSlot(state.project.area),
+          existing_ref: state.project.existing_ref,
+          deadline: toWireSlot(state.project.deadline),
+          deadline_venue: state.project.deadline_venue ?? null,
+        }
+      : null,
+    items: state.items.map((it) => ({
+      archetype: it.archetype,
+      stage_title: it.stage_title,
+      kind: it.kind,
+      priority: it.priority,
+      status: it.status,
+      title: toWireSlot(it.slots.title),
+      area: toWireSlot(it.slots.area),
+      date: toWireSlot(it.slots.date),
+      time_window: toWireSlot(it.slots.time_window),
+      location_or_format: toWireSlot(it.slots.location_or_format),
+      scope: toWireSlot(it.slots.scope),
+      prep_steps: toWireSlot(it.slots.prep_steps),
+      blocker: toWireSlot(it.slots.blocker),
+      project_ref: toWireSlot(it.slots.project_ref),
+      recurrence: toWireSlot(it.slots.recurrence),
+      external_ref: toWireSlot(it.slots.external_ref),
+      checklist: it.checklist.map(normalizeDraftChecklistItem),
+      blocked_by_refs: it.blocked_by_refs,
+      notes: it.notes || null,
+    })),
+    note: state.note ?? null,
+  };
+}
+
+export interface IntakeQuestion {
+  slotKey: string;
+  text: string;
+  allowTbd: boolean;
+  required: boolean;
+}
+
+export interface IntakeEvaluation {
+  ready: boolean;
+  capturedSummary: string;
+  questions: IntakeQuestion[];
+}
+
+const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+const WEEKDAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+const AREA_LABEL_ZH: Record<string, string> = {
+  research: "科研",
+  oss: "开源",
+  life: "生活",
+};
+
+const EXPLICIT_CLOCK_RE = /\b([01]?\d|2[0-3]):([0-5]\d)\b/;
+const DATE_ONLY_RE = /^(\d{4}-\d{2}-\d{2})$/;
+const VALID_RECURRENCES = new Set<RecurrenceRule>(["daily", "weekly", "monthly", "yearly"]);
+
+function hasKnownValue(slot: SlotValue | undefined): boolean {
+  return slot?.state === "known" && Boolean(slot.value?.trim());
+}
+
+function isSlotResolved(slot: SlotValue | undefined): boolean {
+  if (!slot) return false;
+  if (slot.state === "tbd") return true;
+  return slot.state === "known" && Boolean(slot.value?.trim());
+}
+
+function getItemSlotBySpecName(item: IntakeItem, slotName: string): SlotValue | undefined {
+  switch (slotName) {
+    case "title":
+      return item.slots.title;
+    case "area":
+      return item.slots.area;
+    case "date":
+    case "due_date":
+      return item.slots.date;
+    case "time_window":
+      return item.slots.time_window;
+    case "location_or_format":
+      return item.slots.location_or_format;
+    case "scope":
+      return item.slots.scope;
+    case "prep_steps":
+      if (item.checklist.length > 0) {
+        return { state: "known", value: `${item.checklist.length}` };
+      }
+      return item.slots.prep_steps;
+    case "blocker":
+      return item.slots.blocker;
+    case "project_ref":
+      return item.slots.project_ref;
+    case "recurrence":
+      return item.slots.recurrence;
+    case "external_ref":
+      return item.slots.external_ref;
+    default:
+      return undefined;
+  }
+}
+
+function formatAreaHuman(config: SlatuiConfig, areaKey: string, lang: PromptLanguage): string {
+  const matched = getAreaConfig(config, areaKey);
+  if (lang === "zh") {
+    return AREA_LABEL_ZH[(matched?.key ?? areaKey).toLowerCase()] ?? matched?.label ?? areaKey;
+  }
+  return matched?.label ?? areaKey;
+}
+
+function formatDateSummary(rawDate: string, lang: PromptLanguage): string {
+  const trimmed = rawDate.trim();
+  const m = DATE_ONLY_RE.exec(trimmed);
+  if (m?.[1]) {
+    const dt = new Date(`${m[1]}T12:00:00`);
+    if (!Number.isNaN(dt.getTime())) {
+      const wd = (lang === "zh" ? WEEKDAYS_ZH : WEEKDAYS_EN)[dt.getDay()] ?? "";
+      return wd ? `${m[1]} (${wd})` : m[1];
+    }
+  }
+  return trimmed;
+}
+
+function buildCapturedSummary(
+  state: IntakeState,
+  spec: IntakeSpec,
+  config: SlatuiConfig,
+  lang: PromptLanguage,
+): string {
+  const isZh = lang === "zh";
+  const archSpec = spec.archetypes[state.archetype];
+  const archLabel = archSpec ? (isZh ? archSpec.label_zh : archSpec.label_en) : state.archetype;
+
+  if (state.shape === "tree") {
+    const projTitle = hasKnownValue(state.project?.title)
+      ? state.project?.title.value?.trim()
+      : isZh
+        ? "未命名项目"
+        : "Untitled project";
+    const parts = [
+      isZh ? `已识别（${archLabel}）：「${projTitle}」` : `Captured (${archLabel}): "${projTitle}"`,
+    ];
+    if (hasKnownValue(state.project?.area) && state.project?.area.value) {
+      parts.push(
+        `${isZh ? "领域" : "Area"}: ${formatAreaHuman(config, state.project.area.value, lang)}`,
+      );
+    }
+    if (state.items.length > 0) {
+      parts.push(isZh ? `${state.items.length} 个子任务` : `${state.items.length} subtask(s)`);
+    }
+    if (hasKnownValue(state.project?.deadline) && state.project?.deadline.value) {
+      parts.push(
+        `${isZh ? "截止" : "Deadline"}: ${formatDateSummary(state.project.deadline.value, lang)}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  if (state.items.length === 1 && state.items[0]) {
+    const item = state.items[0];
+    const title = hasKnownValue(item.slots.title)
+      ? item.slots.title.value?.trim()
+      : isZh
+        ? "待命名事项"
+        : "Untitled";
+    const parts = [
+      isZh ? `已识别（${archLabel}）：「${title}」` : `Captured (${archLabel}): "${title}"`,
+    ];
+    if (hasKnownValue(item.slots.date) && item.slots.date.value) {
+      parts.push(`${isZh ? "日期" : "Date"}: ${formatDateSummary(item.slots.date.value, lang)}`);
+    } else if (item.slots.date.state === "tbd") {
+      parts.push(isZh ? "日期: 待定" : "Date: TBD");
+    }
+    if (hasKnownValue(item.slots.time_window) && item.slots.time_window.value) {
+      parts.push(`${isZh ? "时段" : "Time"}: ${item.slots.time_window.value.trim()}`);
+    }
+    if (hasKnownValue(item.slots.area) && item.slots.area.value) {
+      parts.push(
+        `${isZh ? "领域" : "Area"}: ${formatAreaHuman(config, item.slots.area.value, lang)}`,
+      );
+    }
+    if (item.checklist.length > 0) {
+      parts.push(
+        isZh ? `清单 ${item.checklist.length} 项` : `${item.checklist.length} checklist item(s)`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  return isZh
+    ? `已识别 ${state.items.length} 项独立事项`
+    : `Captured ${state.items.length} standalone item(s)`;
+}
+
+export function evaluateIntakeState(
+  state: IntakeState,
+  spec: IntakeSpec,
+  config: SlatuiConfig,
+  lang: PromptLanguage,
+  round: number,
+  askedSlotKeys: Set<string>,
+): IntakeEvaluation {
+  const isZh = lang === "zh";
+  const capturedSummary = buildCapturedSummary(state, spec, config, lang);
+  const questions: IntakeQuestion[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushQuestion = (q: IntakeQuestion) => {
+    if (questions.length >= 3) return;
+    if (seenKeys.has(q.slotKey)) return;
+    if (!q.text.trim()) return;
+    seenKeys.add(q.slotKey);
+    questions.push(q);
+  };
+
+  if (state.shape === "tree") {
+    const planSpec = spec.archetypes.plan;
+    if (planSpec) {
+      const checkPlanSlot = (slotName: string, slotValue: SlotValue | undefined) => {
+        const slotSpec = planSpec.slots[slotName];
+        if (!slotSpec) return;
+        const resolved = isSlotResolved(slotValue);
+        if (resolved) return;
+
+        const key = `plan:${slotName}`;
+        // Required slots keep asking while missing (until known/tbd/skip/max rounds);
+        // optional ask_if_missing slots are asked at most once.
+        const shouldAsk =
+          slotSpec.required || (round === 0 && slotSpec.ask_if_missing && !askedSlotKeys.has(key));
+        if (!shouldAsk) return;
+
+        pushQuestion({
+          slotKey: key,
+          text: isZh ? slotSpec.ask_zh || slotSpec.label_zh : slotSpec.ask_en || slotSpec.label_en,
+          allowTbd: slotSpec.allow_tbd,
+          required: slotSpec.required,
+        });
+      };
+
+      const titleSlot = state.project?.existing_ref
+        ? { state: "known" as const, value: state.project.existing_ref }
+        : state.project?.title;
+      checkPlanSlot("project_title", titleSlot);
+      checkPlanSlot("area", state.project?.area);
+
+      const tasksResolved =
+        state.items.length >= 1 && state.items.every((it) => hasKnownValue(it.slots.title));
+      checkPlanSlot("tasks", tasksResolved ? { state: "known", value: "ok" } : MISSING_SLOT);
+      checkPlanSlot("deadline", state.project?.deadline);
+    }
+
+    return {
+      ready: questions.length === 0,
+      capturedSummary,
+      questions,
+    };
+  }
+
+  for (let i = 0; i < state.items.length; i += 1) {
+    const item = state.items[i];
+    if (!item) continue;
+    const archSpec = spec.archetypes[item.archetype];
+    if (!archSpec) continue;
+
+    for (const [slotName, slotSpec] of Object.entries(archSpec.slots)) {
+      const slotValue = getItemSlotBySpecName(item, slotName);
+      if (isSlotResolved(slotValue)) continue;
+
+      const slotKey = state.items.length === 1 ? slotName : `item${i}:${slotName}`;
+      const isOptionalRound0 =
+        round === 0 && slotSpec.ask_if_missing && !askedSlotKeys.has(slotKey);
+      // Required slots keep asking while missing; optional ask_if_missing slots ask at most once.
+      const isRequiredMissing = slotSpec.required;
+
+      if (!isRequiredMissing && !isOptionalRound0) continue;
+
+      const rawPrompt = isZh
+        ? slotSpec.ask_zh || slotSpec.label_zh
+        : slotSpec.ask_en || slotSpec.label_en;
+      const itemLabel = hasKnownValue(item.slots.title) ? item.slots.title.value?.trim() : "";
+      const text =
+        state.items.length > 1 && itemLabel
+          ? isZh
+            ? `「${itemLabel}」${rawPrompt}`
+            : `[${itemLabel}] ${rawPrompt}`
+          : rawPrompt;
+
+      pushQuestion({
+        slotKey,
+        text,
+        allowTbd: slotSpec.allow_tbd,
+        required: slotSpec.required,
+      });
+    }
+  }
+
+  return {
+    ready: questions.length === 0,
+    capturedSummary,
+    questions,
+  };
+}
+
+function setItemSlotBySpecName(item: IntakeItem, slotName: string, nextValue: SlotValue): void {
+  switch (slotName) {
+    case "title":
+      item.slots.title = nextValue;
+      break;
+    case "area":
+      item.slots.area = nextValue;
+      break;
+    case "date":
+    case "due_date":
+      item.slots.date = nextValue;
+      break;
+    case "time_window":
+      item.slots.time_window = nextValue;
+      break;
+    case "location_or_format":
+      item.slots.location_or_format = nextValue;
+      break;
+    case "scope":
+      item.slots.scope = nextValue;
+      break;
+    case "prep_steps":
+      item.slots.prep_steps = nextValue;
+      break;
+    case "blocker":
+      item.slots.blocker = nextValue;
+      break;
+    case "project_ref":
+      item.slots.project_ref = nextValue;
+      break;
+    case "recurrence":
+      item.slots.recurrence = nextValue;
+      break;
+    case "external_ref":
+      item.slots.external_ref = nextValue;
+      break;
+  }
+}
+
+export function resolveSkippedIntakeState(
+  state: IntakeState,
+  spec: IntakeSpec,
+  config: SlatuiConfig,
+): IntakeState {
+  const next = structuredClone(state);
+
+  if (next.shape === "tree") {
+    const planDefaultArea = spec.archetypes.plan?.default_area ?? config.general.default_area;
+    if (next.project) {
+      if (next.project.area.state === "missing") {
+        next.project.area = { state: "known", value: planDefaultArea };
+      }
+      if (next.project.deadline.state === "missing") {
+        next.project.deadline = TBD_SLOT;
+      }
+    }
+    const projectArea = hasKnownValue(next.project?.area)
+      ? (next.project?.area.value as string)
+      : planDefaultArea;
+    for (const item of next.items) {
+      if (item.slots.area.state === "missing") {
+        const fallbackArea = spec.archetypes[item.archetype]?.default_area ?? projectArea;
+        item.slots.area = { state: "known", value: fallbackArea };
+      }
+    }
+    return next;
+  }
+
+  for (const item of next.items) {
+    const archSpec = spec.archetypes[item.archetype];
+    const defaultArea = archSpec?.default_area ?? config.general.default_area;
+    if (item.slots.area.state === "missing") {
+      item.slots.area = { state: "known", value: defaultArea };
+    }
+    if (!archSpec) continue;
+    for (const [slotName, slotSpec] of Object.entries(archSpec.slots)) {
+      if (!slotSpec.required && !slotSpec.ask_if_missing) continue;
+      if (slotName === "area" || slotName === "title") continue;
+      const cur = getItemSlotBySpecName(item, slotName);
+      if (cur?.state === "missing") {
+        setItemSlotBySpecName(item, slotName, TBD_SLOT);
+      }
+    }
+  }
+
+  return next;
+}
+
+function normalizeAreaKey(config: SlatuiConfig, raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return config.general.default_area;
+  return getAreaConfig(config, trimmed)?.key ?? config.general.default_area;
+}
+
+function buildAsciiSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (cleaned) return cleaned.slice(0, 32);
+  return `plan-${Date.now().toString(36).slice(-5)}`;
+}
+
+const DATE_TBD_RE = /日期.*(待定|未定|待确认)|date\s+tbd/i;
+const TIME_TBD_RE = /(时段|时间).*(待定|未定|待确认)|time\s+tbd/i;
+const FORMAT_TBD_RE = /(形式|线上|线下|地点).*(待定|未定|待确认)|format\s+tbd/i;
+
+function resolveDateAndNotes(
+  item: IntakeItem,
+  now: Date,
+  lang: PromptLanguage,
+): { iso: string | null; extraNotes: string[] } {
+  const isZh = lang === "zh";
+  const extraNotes: string[] = [];
+  let iso: string | null = null;
+  const combinedExisting = () => [item.notes, ...extraNotes].join(" ");
+
+  if (hasKnownValue(item.slots.date) && item.slots.date.value) {
+    const rawDate = item.slots.date.value.trim();
+    const dateMatch = DATE_ONLY_RE.exec(rawDate);
+    const clockMatch =
+      hasKnownValue(item.slots.time_window) && item.slots.time_window.value
+        ? EXPLICIT_CLOCK_RE.exec(item.slots.time_window.value)
+        : null;
+
+    if (dateMatch?.[1] && clockMatch?.[1] && clockMatch?.[2]) {
+      const hh = clockMatch[1].padStart(2, "0");
+      const mm = clockMatch[2];
+      try {
+        iso = parseTimeInput(`${dateMatch[1]} ${hh}:${mm}`, now);
+      } catch {
+        iso = null;
+      }
+    } else if (dateMatch?.[1]) {
+      // Strictly date-only when no explicit HH:mm clock time is known.
+      try {
+        iso = parseTimeInput(dateMatch[1], now);
+      } catch {
+        iso = null;
+      }
+    } else {
+      try {
+        iso = parseTimeInput(rawDate, now);
+      } catch {
+        iso = null;
+      }
+    }
+  } else if (item.slots.date.state === "tbd" && !DATE_TBD_RE.test(combinedExisting())) {
+    extraNotes.push(isZh ? "日期待定" : "date TBD");
+  }
+
+  if (hasKnownValue(item.slots.time_window) && item.slots.time_window.value) {
+    const tw = item.slots.time_window.value.trim();
+    if (!EXPLICIT_CLOCK_RE.test(tw)) {
+      extraNotes.push(tw);
+    }
+  } else if (
+    item.slots.time_window.state === "tbd" &&
+    item.archetype === "event" &&
+    !TIME_TBD_RE.test(combinedExisting())
+  ) {
+    extraNotes.push(isZh ? "具体时段待定" : "time TBD");
+  }
+
+  if (hasKnownValue(item.slots.location_or_format) && item.slots.location_or_format.value) {
+    extraNotes.push(item.slots.location_or_format.value.trim());
+  } else if (
+    item.slots.location_or_format.state === "tbd" &&
+    item.archetype === "event" &&
+    !FORMAT_TBD_RE.test(combinedExisting())
+  ) {
+    extraNotes.push(isZh ? "形式待定" : "format TBD");
+  }
+
+  if (hasKnownValue(item.slots.scope) && item.slots.scope.value) {
+    extraNotes.push(item.slots.scope.value.trim());
+  } else if (item.slots.scope.state === "tbd" && item.archetype === "deliverable") {
+    extraNotes.push(isZh ? "具体范围待定" : "scope TBD");
+  }
+
+  return { iso, extraNotes };
+}
+
+function mergeNotes(base: string, extras: string[]): string {
+  const parts: string[] = [];
+  const baseTrimmed = base.trim();
+  if (baseTrimmed) parts.push(baseTrimmed);
+  for (const extra of extras) {
+    const t = extra.trim();
+    if (!t) continue;
+    if (parts.some((p) => p.toLowerCase().includes(t.toLowerCase()))) continue;
+    parts.push(t);
+  }
+  return parts.join("；");
+}
+
+function compileItemToStagedTask(
+  item: IntakeItem,
+  spec: IntakeSpec,
+  db: Database,
+  config: SlatuiConfig,
+  now: Date,
+  lang: PromptLanguage,
+  forcedProjectRef: string | null,
+  forcedAreaKey: string | null,
+  allowStageTitle: boolean,
+): StagedTask {
+  const archDefaultKind = spec.archetypes[item.archetype]?.default_kind ?? "misc";
+  const kind = item.kind.trim() && item.kind !== "misc" ? item.kind.trim() : archDefaultKind;
+
+  let targetProjectRef: string | null = forcedProjectRef;
+  const archetypeDefaultArea =
+    spec.archetypes[item.archetype]?.default_area ?? config.general.default_area;
+  let resolvedArea =
+    forcedAreaKey ??
+    (hasKnownValue(item.slots.area)
+      ? normalizeAreaKey(config, item.slots.area.value)
+      : normalizeAreaKey(config, archetypeDefaultArea));
+
+  if (!targetProjectRef && hasKnownValue(item.slots.project_ref) && item.slots.project_ref.value) {
+    const proj = resolveProjectRef(db, item.slots.project_ref.value.trim());
+    if (proj) {
+      targetProjectRef = proj.slug ? `@${proj.slug}` : `#${proj.seq_id}`;
+      resolvedArea = proj.area_key;
+    }
+  }
+
+  const { iso, extraNotes } = resolveDateAndNotes(item, now, lang);
+  const isEvent = item.archetype === "event" || kind === "meet";
+  const scheduledAt = isEvent ? iso : null;
+  const dueAt = isEvent ? null : iso;
+
+  let status: Exclude<NodeStatus, "done"> = item.status;
+  let blockerNote: string | null = null;
+  if (hasKnownValue(item.slots.blocker) && item.slots.blocker.value) {
+    blockerNote = item.slots.blocker.value.trim();
+    status = "waiting";
+  }
+
+  let recurrence: RecurrenceRule | null = null;
+  if (hasKnownValue(item.slots.recurrence) && item.slots.recurrence.value) {
+    const candidate = item.slots.recurrence.value.trim().toLowerCase() as RecurrenceRule;
+    if (VALID_RECURRENCES.has(candidate)) {
+      recurrence = candidate;
+    }
+  }
+
+  const externalRef =
+    hasKnownValue(item.slots.external_ref) && item.slots.external_ref.value
+      ? item.slots.external_ref.value.trim()
+      : null;
+
+  const title = hasKnownValue(item.slots.title)
+    ? (item.slots.title.value?.trim() ?? "")
+    : lang === "zh"
+      ? "未命名任务"
+      : "Untitled task";
+
+  return {
+    title,
+    area_key: resolvedArea,
+    target_project_ref: targetProjectRef,
+    target_stage_title: allowStageTitle ? item.stage_title?.trim() || null : null,
+    kind,
+    priority: item.priority as NodePriority,
+    status,
+    due_at: dueAt,
+    scheduled_at: scheduledAt,
+    defer_until: null,
+    external_ref: externalRef,
+    blocker_note: blockerNote,
+    recurrence,
+    notes: mergeNotes(item.notes, extraNotes),
+    checklist: item.checklist.map(normalizeDraftChecklistItem).filter((c) => c.title.length > 0),
+    blocked_by_refs: item.blocked_by_refs.map((r) => r.trim()).filter(Boolean),
+  };
+}
+
+export function compileIntakeToStagedPlan(
+  state: IntakeState,
+  spec: IntakeSpec,
+  db: Database,
+  config: SlatuiConfig,
+  now: Date = new Date(),
+  lang: PromptLanguage = "zh",
+): StagedWritePlan {
+  if (state.shape === "single_card") {
+    const primary = state.items[0];
+    if (!primary) {
+      throw new Error("Intake state has no items to compile.");
+    }
+    const merged: IntakeItem = structuredClone(primary);
+    for (let i = 1; i < state.items.length; i += 1) {
+      const extra = state.items[i];
+      if (!extra) continue;
+      merged.checklist.push(...extra.checklist);
+      if (extra.notes.trim()) {
+        merged.notes = mergeNotes(merged.notes, [extra.notes]);
+      }
+      if (!hasKnownValue(merged.slots.blocker) && hasKnownValue(extra.slots.blocker)) {
+        merged.slots.blocker = extra.slots.blocker;
+      }
+    }
+    const task = compileItemToStagedTask(merged, spec, db, config, now, lang, null, null, false);
+    return {
+      note: state.note?.trim() || null,
+      create_project: null,
+      create_tasks: [task],
+      update_tasks: [],
+      create_milestones: [],
+    };
+  }
+
+  if (state.shape === "tree" && spec.structure.multi_task_mode === "tree") {
+    const projectSpec = state.project;
+    let createProject: StagedProject | null = null;
+    let forcedProjectRef: string | null = null;
+    let forcedAreaKey: string | null = null;
+
+    if (projectSpec?.existing_ref?.trim()) {
+      const existing = resolveProjectRef(db, projectSpec.existing_ref.trim());
+      if (existing) {
+        forcedProjectRef = existing.slug ? `@${existing.slug}` : `#${existing.seq_id}`;
+        forcedAreaKey = existing.area_key;
+      }
+    }
+
+    if (!forcedProjectRef) {
+      const projTitle =
+        hasKnownValue(projectSpec?.title) && projectSpec?.title.value
+          ? projectSpec.title.value.trim()
+          : hasKnownValue(state.items[0]?.slots.title) && state.items[0]?.slots.title.value
+            ? state.items[0].slots.title.value.trim()
+            : lang === "zh"
+              ? "新计划"
+              : "New Plan";
+      const areaKey = normalizeAreaKey(
+        config,
+        projectSpec?.area.value ?? state.items[0]?.slots.area.value,
+      );
+      const slug = buildAsciiSlug(projectSpec?.slug || projTitle);
+      const existingBySlug = getNodeBySlug(db, slug);
+      createProject = {
+        slug,
+        title: projTitle,
+        area_key: existingBySlug?.node_type === "project" ? existingBySlug.area_key : areaKey,
+        notes: "",
+        existing_seq_id: existingBySlug?.node_type === "project" ? existingBySlug.seq_id : null,
+      };
+      forcedProjectRef = `@${slug}`;
+      forcedAreaKey = createProject.area_key;
+    }
+
+    const createTasks = state.items.map((item) =>
+      compileItemToStagedTask(
+        item,
+        spec,
+        db,
+        config,
+        now,
+        lang,
+        forcedProjectRef,
+        forcedAreaKey,
+        true,
+      ),
+    );
+
+    const createMilestones: StagedMilestone[] = [];
+    if (hasKnownValue(projectSpec?.deadline) && projectSpec?.deadline.value) {
+      try {
+        const deadlineIso = parseTimeInput(projectSpec.deadline.value.trim(), now);
+        createMilestones.push({
+          area_key: forcedAreaKey ?? config.general.default_area,
+          target_project_ref: forcedProjectRef,
+          venue:
+            projectSpec.deadline_venue?.trim() ||
+            createProject?.title ||
+            (lang === "zh" ? "项目截止" : "Project deadline"),
+          phase: "deadline",
+          deadline_at: deadlineIso,
+          timezone: "local",
+        });
+      } catch {
+        // Ignore unparseable optional deadline rather than failing compilation.
+      }
+    }
+
+    return {
+      note: state.note?.trim() || null,
+      create_project: createProject,
+      create_tasks: createTasks,
+      update_tasks: [],
+      create_milestones: createMilestones,
+    };
+  }
+
+  // standalone_list (or tree downgraded to flat via intake.yaml)
+  const createTasks = state.items.map((item) =>
+    compileItemToStagedTask(item, spec, db, config, now, lang, null, null, false),
+  );
+  return {
+    note: state.note?.trim() || null,
+    create_project: null,
+    create_tasks: createTasks,
+    update_tasks: [],
+    create_milestones: [],
+  };
+}
+
+export function buildIntakeSchemaPrompt(spec: IntakeSpec, lang: PromptLanguage): string {
+  const isZh = lang === "zh";
+  const archLines = Object.entries(spec.archetypes).map(([key, arch]) => {
+    const reqSlots = Object.entries(arch.slots)
+      .filter(([, s]) => s.required)
+      .map(([k]) => k)
+      .join(", ");
+    const askSlots = Object.entries(arch.slots)
+      .filter(([, s]) => !s.required && s.ask_if_missing)
+      .map(([k]) => k)
+      .join(", ");
+    return `- \`${key}\` (${isZh ? arch.label_zh : arch.label_en}, shape=${arch.default_shape}, kind=${arch.default_kind}): required=[${reqSlots}]${askSlots ? `, ask_if_missing=[${askSlots}]` : ""}`;
+  });
+
+  return [
+    "Declarative Intake Spec (`intake.yaml`) — ALWAYS use `submit_intake` for ANY brand-new capture/planning request:",
+    ...archLines,
+    "Flat Wire 3-State Slot rules (STRICT — put all slot fields directly on each item, NO nested `slots` object):",
+    "- Set each field to: a concrete string if explicitly stated by the user (`known`), `'tbd'` if the user explicitly says uncertain / TBD / none (`tbd`), or `null` if unmentioned (`missing` — NEVER guess or fabricate!).",
+    "- `date` is strictly `YYYY-MM-DD` (DATE ONLY, never clock time). Put exact `HH:mm` or human window (`上午`/`下午`/`morning`/`afternoon`) in `time_window`.",
+    "- Shape selection: `single_card` for 1 event / 1 deliverable / 1 chore (all prep/review steps go inside `checklist`, with `done: true` for finished steps and `blocker` for waiting); `tree` for >=2 distinct subtasks sharing one project/goal (populate `project` with a short meaningful lowercase ASCII kebab-case `slug` like `'cvpr-2027'`, and optional `stage_title` per subtask); `standalone_list` for >=2 genuinely unrelated items.",
+    "- Do NOT repeat slot info (`area`, `date`, `time_window`, `location_or_format`, `blocker`) inside `notes` — keep `notes` strictly for extra context not captured by slots.",
+    isZh
+      ? "- 在中文模式下，`note` 和 `notes` 中严禁出现英文领域键名（`research` / `oss` / `life`），请使用「科研 / 开源 / 生活」。"
+      : "- Keep all titles, notes, and checklists strictly in English.",
+    "- Do NOT invent clock times, scopes, or extra tasks.",
+  ].join("\n");
+}
+
+export async function mergeIntakeReply(params: {
+  model: LanguageModel;
+  currentIntake: IntakeState;
+  askedQuestions: string[];
+  userReply: string;
+  spec: IntakeSpec;
+  config: SlatuiConfig;
+  now: Date;
+  lang: PromptLanguage;
+  skeleton: string;
+  temperature?: number;
+  timeoutMs?: number;
+  abortSignal?: AbortSignal;
+}): Promise<IntakeState> {
+  const isZh = params.lang === "zh";
+  const system = [
+    "You update a flat `IntakeState` JSON based on the user's clarification or revision reply.",
+    "Rules:",
+    "- Preserve every existing non-null value and `'tbd'` field unless the user explicitly changes it.",
+    "- Use flat 3-state slot encoding on each item: concrete string if known, `'tbd'` if user explicitly says unknown/TBD/skip/none, `null` if still unmentioned.",
+    "- Keep `date` strictly `YYYY-MM-DD` (date-only). Put explicit `HH:mm` or human window (`下午`/`morning`) in `time_window`.",
+    "- Do NOT repeat slot info (`area`, `date`, `time_window`, `location_or_format`, `blocker`) inside `notes` — keep `notes` strictly for extra context.",
+    "- If the user asks to expand into a project tree (e.g. '展开成项目树' / 'split into a tree'), set `shape = 'tree'`, populate `project` (with a short lowercase ASCII kebab-case `slug`) and optional `stage_title` on items.",
+    "- If the user asks to merge into a single card (e.g. '合并成一张卡' / 'merge into one card'), set `shape = 'single_card'` and combine steps into `checklist`.",
+    "- Keep completed prep steps marked `{ title, done: true }` in `checklist`.",
+    isZh
+      ? "- 所有文本使用自然简洁的中文；`area` 字段可用 research/oss/life，但 `note`/`notes` 中严禁出现英文领域键名（请用「科研 / 开源 / 生活」）。"
+      : "- Keep all titles, notes, and checklists strictly in English.",
+    `Current local time: ${formatPreviewTime(params.now.toISOString(), params.lang)}`,
+    "",
+    "Workspace snapshot:",
+    params.skeleton,
+  ].join("\n");
+
+  const prompt = [
+    "Current IntakeState JSON:",
+    JSON.stringify(toWireIntakeState(params.currentIntake)),
+    params.askedQuestions.length > 0
+      ? `\nQuestions just asked:\n${params.askedQuestions.map((q, i) => `${i + 1}. ${q}`).join("\n")}`
+      : "",
+    `\nUser reply / feedback:\n${params.userReply}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const { data } = await generateStructuredObject({
+    model: params.model,
+    schema: IntakeStateWireSchema,
+    system,
+    prompt,
+    temperature: params.temperature,
+    timeoutMs: params.timeoutMs,
+    abortSignal: params.abortSignal,
+  });
+
+  return normalizeIntakeWireState(data);
+}

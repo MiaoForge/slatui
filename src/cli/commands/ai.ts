@@ -318,6 +318,7 @@ async function executeNaturalLanguage(
       writeMode: options.writeMode,
       isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
       lang,
+      intakeSpecFile: paths.intakeSpecFile,
       askUser: (req) => promptClarification(req, lang),
       onClarifyResume: () => {
         const msg = isZh ? "正在整理方案..." : "Drafting plan...";

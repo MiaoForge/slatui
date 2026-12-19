@@ -53,10 +53,16 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
   - Three-layer structured output pipeline with real-time `<think>...</think>` stream filtering,
     single corrective retry, fatal network/timeout fast-fail, and lazy-load-safe `GET /models`
     endpoint probing (`slt doctor --ai`).
-  - Unified staged write plan (`propose_changes`) with adaptive clarification (`ask_user` only when
-    genuinely ambiguous in TTY), interactive bilingual `[Enter/y] Confirm [r] Revise [i] Save to Inbox
-    [n] Cancel` review by default (`cli_write_mode = "confirm"`), read-only `slt ask`, no delete
-    tools, and typo protection so mistyped commands like `slt doctro` never trigger AI.
+  - Declarative **`intake.yaml` paradigm engine**: brand-new captures run through `submit_intake`
+    with 3-state slots (`known` | `tbd` | `missing`), deterministic slot-driven clarification (zero
+    re-asking known/TBD slots, single Enter skips remaining optional slots), and deterministic
+    compilation into either a **single Board card + `[x]`/`[ ]` checklist** or an ASCII-previewed
+    **Project → Stage → Task tree** (`target_stage_title` supported in Board commit and Inbox).
+  - Unified staged write plan (`propose_changes`) for task updates, interactive bilingual
+    `[Enter/y] Confirm [i] Save to Inbox [n] Cancel` review by default (`cli_write_mode =
+    "confirm"`, direct natural-language revision such as `"expand into a tree"`), read-only
+    `slt ask`, no delete tools, and typo protection so mistyped commands like `slt doctro` never
+    trigger AI.
 
 ## Core Stack
 
@@ -130,7 +136,7 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | `slt report [--since 7d] [--area <key>] [--ai]` | Generate deterministic or AI-polished Markdown/JSON report |
 | `slt export [--format md\|json] [-o <path>]` | Export workspace snapshot |
 | `slt init-desktop [--install-systemd] [--print]` | Generate `systemd --user`, Waybar, and Hyprland integration files |
-| `slt config <cmd>` | Manage `config.toml` & AI profiles (`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `ai`) |
+| `slt config <cmd>` | Manage `config.toml`, `intake.yaml`, & AI profiles (`show` \| `path` \| `init` \| `get` \| `set` \| `edit` \| `intake` \| `ai`) |
 | `slt ask "<question>"` | Read-only natural-language query (zero write tools) |
 | `slt do "<instruction>" [--mode confirm\|smart\|inbox]` | Natural-language action with staged plan review (`[Y/r/i/n]`) |
 | `slt ingest [text] [--notify]` | Parse piped/clipboard/manual text into Inbox draft (fail-closed) |

@@ -886,6 +886,7 @@ describe("AI workflows & staged write plan", () => {
             title: "Meeting TBD time",
             area_key: "research",
             target_project_ref: null,
+            target_stage_title: null,
             kind: "meet",
             priority: "high",
             status: "backlog",
@@ -903,6 +904,7 @@ describe("AI workflows & staged write plan", () => {
             title: "Meeting exact time",
             area_key: "research",
             target_project_ref: null,
+            target_stage_title: null,
             kind: "meet",
             priority: "med",
             status: "backlog",
@@ -1317,9 +1319,10 @@ describe("AI workflows & staged write plan", () => {
       expect(plan.create_milestones[0]?.area_key).toBe("oss");
 
       const zhPreview = formatStagedPlanPreview(plan, config, new Date(), "zh");
-      expect(zhPreview).toContain("[开源 · PR]");
-      expect(zhPreview).not.toContain("[科研 · PR]");
-      expect(zhPreview).toContain("里程碑 [开源]");
+      expect(zhPreview).toContain("[=] 项目 @slatui [开源]");
+      expect(zhPreview).toContain("[PR] 修复文档拼写");
+      expect(zhPreview).not.toContain("[科研");
+      expect(zhPreview).toContain("◆ 里程碑 「v0.2.0」");
 
       const zhCommit = commitStagedPlan(
         db,
@@ -1559,7 +1562,7 @@ describe("AI workflows & staged write plan", () => {
       });
 
       expect(systems[0]).not.toContain("Zephyr");
-      expect(systems[0]).toContain("Proactively call `ask_user`");
+      expect(systems[0]).toContain("submit_intake");
       expect(systems[0]).toContain("只建 1 张卡");
       expect(systems[0]).toContain("绝不编造时刻");
       expect(receivedRequests).toEqual([

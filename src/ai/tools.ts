@@ -32,8 +32,8 @@ import type {
   NodeStatus,
   RecurrenceRule,
 } from "../core/types.ts";
+import { type IntakeState, IntakeStateWireSchema, normalizeIntakeWireState } from "./intake.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
-
 
 export type PromptLanguage = "zh" | "en";
 
@@ -67,6 +67,7 @@ export interface StagedTask {
   title: string;
   area_key: string;
   target_project_ref: string | null;
+  target_stage_title: string | null;
   kind: string;
   priority: NodePriority;
   status: Exclude<NodeStatus, "done">;
@@ -121,6 +122,7 @@ export interface StagingToolOptions {
   scope?: WorkspaceScope;
   now?: Date;
   onStagePlan: (plan: StagedWritePlan) => void;
+  onSubmitIntake?: (state: IntakeState) => void;
   allowClarification?: boolean;
   onAskUser?: (request: ClarificationRequest) => void;
 }
@@ -318,46 +320,30 @@ export function formatStagedPlanPreview(
     plan.create_tasks.length +
     plan.update_tasks.length +
     plan.create_milestones.length;
-  const lines: string[] = [isZh ? `整理方案（${count} 项）：` : `Planned changes (${count}):`];
-  let idx = 1;
 
-  if (plan.create_project) {
-    const p = plan.create_project;
-    const areaDisp = formatAreaDisplay(config, p.area_key, lang);
-    if (p.existing_seq_id !== null) {
-      lines.push(
-        isZh
-          ? `  ${idx}. [=] 归属项目 @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
-          : `  ${idx}. [=] Reuse project @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`,
-      );
-    } else {
-      lines.push(
-        isZh
-          ? `  ${idx}. [+] 新建项目 @${p.slug} 「${p.title}」 [${areaDisp}]`
-          : `  ${idx}. [+] Project @${p.slug} "${p.title}" [${areaDisp}]`,
-      );
-      if (p.notes.trim()) {
-        lines.push(`        ${isZh ? "备注" : "note"}: ${p.notes.trim()}`);
-      }
-    }
-    idx += 1;
-  }
-
+  const projectTaskCounts = new Map<string, number>();
   for (const t of plan.create_tasks) {
-    const areaDisp = formatAreaDisplay(config, t.area_key, lang);
-    const kindDisp = formatKindDisplay(t.kind, lang);
-    lines.push(
-      isZh
-        ? `  ${idx}. [+] 任务 [${areaDisp} · ${kindDisp}] ${t.title}`
-        : `  ${idx}. [+] Task [${areaDisp} · ${kindDisp}] ${t.title}`,
-    );
+    if (t.target_project_ref?.trim()) {
+      const norm = formatProjectRefBadge(t.target_project_ref).toLowerCase();
+      projectTaskCounts.set(norm, (projectTaskCounts.get(norm) ?? 0) + 1);
+    }
+  }
+  const hasSharedProject = Array.from(projectTaskCounts.values()).some((n) => n >= 2);
+  const useTreePreview =
+    Boolean(plan.create_project) ||
+    plan.create_tasks.some((t) => Boolean(t.target_stage_title?.trim())) ||
+    hasSharedProject;
+
+  const formatTaskDetails = (t: StagedTask, indent: string, out: string[]) => {
     const meta: string[] = [];
-    const projBadge = t.target_project_ref
-      ? formatProjectRefBadge(t.target_project_ref)
-      : plan.create_project
-        ? `@${plan.create_project.slug}`
-        : null;
-    if (projBadge) meta.push(isZh ? `项目:${projBadge}` : `proj:${projBadge}`);
+    if (!useTreePreview) {
+      const projBadge = t.target_project_ref
+        ? formatProjectRefBadge(t.target_project_ref)
+        : plan.create_project
+          ? `@${plan.create_project.slug}`
+          : null;
+      if (projBadge) meta.push(isZh ? `项目:${projBadge}` : `proj:${projBadge}`);
+    }
     if (t.status !== "backlog") {
       meta.push(isZh ? `状态:${STATUS_LABEL_ZH[t.status]}` : `status:${t.status}`);
     }
@@ -397,20 +383,194 @@ export function formatStagedPlanPreview(
       );
     }
     if (meta.length > 0) {
-      lines.push(`        ${meta.join(" · ")}`);
+      out.push(`${indent}${meta.join(" · ")}`);
     }
     if (t.blocker_note?.trim()) {
-      lines.push(`        ${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}`);
+      out.push(`${indent}${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}`);
     }
     if (t.notes.trim()) {
       const compactNotes = t.notes.replace(/\s+/g, " ").trim();
-      lines.push(
-        `        ${isZh ? "备注" : "notes"}: ${compactNotes.length > 100 ? `${compactNotes.slice(0, 99)}…` : compactNotes}`,
+      out.push(
+        `${indent}${isZh ? "备注" : "notes"}: ${compactNotes.length > 100 ? `${compactNotes.slice(0, 99)}…` : compactNotes}`,
       );
     }
     for (const step of t.checklist) {
-      lines.push(`        ${step.done ? "[x]" : "[ ]"} ${step.title}`);
+      out.push(`${indent}${step.done ? "[x]" : "[ ]"} ${step.title}`);
     }
+  };
+
+  if (useTreePreview) {
+    const lines: string[] = [
+      isZh ? `整理方案（树形 · ${count} 项）：` : `Planned changes (tree · ${count}):`,
+    ];
+
+    const resolveTaskGroupKey = (t: StagedTask): string => {
+      if (t.target_project_ref?.trim()) {
+        return formatProjectRefBadge(t.target_project_ref).toLowerCase();
+      }
+      if (plan.create_project) {
+        return `@${plan.create_project.slug}`.toLowerCase();
+      }
+      return "__standalone__";
+    };
+
+    const groupedTasks = new Map<string, StagedTask[]>();
+    const projectOrder: string[] = [];
+    if (plan.create_project) {
+      projectOrder.push(`@${plan.create_project.slug}`.toLowerCase());
+    }
+    for (const t of plan.create_tasks) {
+      const key = resolveTaskGroupKey(t);
+      if (key !== "__standalone__" && !projectOrder.includes(key)) {
+        projectOrder.push(key);
+      }
+      const list = groupedTasks.get(key) ?? [];
+      list.push(t);
+      groupedTasks.set(key, list);
+    }
+
+    const groupedMilestones = new Map<string, StagedMilestone[]>();
+    const standaloneMilestones: StagedMilestone[] = [];
+    for (const ms of plan.create_milestones) {
+      const key = ms.target_project_ref?.trim()
+        ? formatProjectRefBadge(ms.target_project_ref).toLowerCase()
+        : plan.create_project
+          ? `@${plan.create_project.slug}`.toLowerCase()
+          : "";
+      if (key && projectOrder.includes(key)) {
+        const list = groupedMilestones.get(key) ?? [];
+        list.push(ms);
+        groupedMilestones.set(key, list);
+      } else {
+        standaloneMilestones.push(ms);
+      }
+    }
+
+    for (const projKey of projectOrder) {
+      const isCreatedProj =
+        plan.create_project && `@${plan.create_project.slug}`.toLowerCase() === projKey;
+      if (isCreatedProj && plan.create_project) {
+        const p = plan.create_project;
+        const areaDisp = formatAreaDisplay(config, p.area_key, lang);
+        if (p.existing_seq_id !== null) {
+          lines.push(
+            isZh
+              ? `  [=] 项目 @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
+              : `  [=] Project @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`,
+          );
+        } else {
+          lines.push(
+            isZh
+              ? `  [+] 项目 @${p.slug} 「${p.title}」 [${areaDisp}]`
+              : `  [+] Project @${p.slug} "${p.title}" [${areaDisp}]`,
+          );
+        }
+      } else {
+        const sample = groupedTasks.get(projKey)?.[0];
+        const areaDisp = sample ? formatAreaDisplay(config, sample.area_key, lang) : "";
+        lines.push(
+          isZh
+            ? `  [=] 项目 ${projKey}${areaDisp ? ` [${areaDisp}]` : ""}`
+            : `  [=] Project ${projKey}${areaDisp ? ` [${areaDisp}]` : ""}`,
+        );
+      }
+
+      const tasksInProj = groupedTasks.get(projKey) ?? [];
+      const msInProj = groupedMilestones.get(projKey) ?? [];
+      const stageOrder: string[] = [];
+      const byStage = new Map<string, StagedTask[]>();
+      const directTasks: StagedTask[] = [];
+      for (const t of tasksInProj) {
+        const st = t.target_stage_title?.trim();
+        if (st) {
+          if (!stageOrder.includes(st)) stageOrder.push(st);
+          const list = byStage.get(st) ?? [];
+          list.push(t);
+          byStage.set(st, list);
+        } else {
+          directTasks.push(t);
+        }
+      }
+
+      type TreeEntry =
+        | { kind: "stage"; title: string; tasks: StagedTask[] }
+        | { kind: "task"; task: StagedTask }
+        | { kind: "milestone"; ms: StagedMilestone };
+      const entries: TreeEntry[] = [
+        ...stageOrder.map((title) => ({
+          kind: "stage" as const,
+          title,
+          tasks: byStage.get(title) ?? [],
+        })),
+        ...directTasks.map((task) => ({ kind: "task" as const, task })),
+        ...msInProj.map((ms) => ({ kind: "milestone" as const, ms })),
+      ];
+
+      entries.forEach((entry, ei) => {
+        const isLast = ei === entries.length - 1;
+        const branch = isLast ? "└─" : "├─";
+        const cont = isLast ? "   " : "│  ";
+        if (entry.kind === "stage") {
+          lines.push(`  ${branch} ${isZh ? `阶段：${entry.title}` : `Stage: ${entry.title}`}`);
+          entry.tasks.forEach((t, ti) => {
+            const tLast = ti === entry.tasks.length - 1;
+            const tBranch = tLast ? "└─" : "├─";
+            const tCont = tLast ? "   " : "│  ";
+            const kindDisp = formatKindDisplay(t.kind, lang);
+            lines.push(`  ${cont}${tBranch} [+] [${kindDisp}] ${t.title}`);
+            formatTaskDetails(t, `  ${cont}${tCont}    `, lines);
+          });
+        } else if (entry.kind === "task") {
+          const kindDisp = formatKindDisplay(entry.task.kind, lang);
+          lines.push(`  ${branch} [+] [${kindDisp}] ${entry.task.title}`);
+          formatTaskDetails(entry.task, `  ${cont}    `, lines);
+        } else {
+          const phaseDisp = isZh ? PHASE_LABEL_ZH[entry.ms.phase] : entry.ms.phase;
+          lines.push(
+            isZh
+              ? `  ${branch} ◆ 里程碑 「${entry.ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(entry.ms.deadline_at, "zh")}`
+              : `  ${branch} ◆ Milestone "${entry.ms.venue}" (${phaseDisp}) due ${formatPreviewTime(entry.ms.deadline_at, "en")}`,
+          );
+        }
+      });
+    }
+
+    const standaloneTasks = groupedTasks.get("__standalone__") ?? [];
+    for (const t of standaloneTasks) {
+      const areaDisp = formatAreaDisplay(config, t.area_key, lang);
+      const kindDisp = formatKindDisplay(t.kind, lang);
+      lines.push(`  [+] [${areaDisp} · ${kindDisp}] ${t.title}`);
+      formatTaskDetails(t, "      ", lines);
+    }
+
+    for (const ms of standaloneMilestones) {
+      const areaDisp = formatAreaDisplay(config, ms.area_key, lang);
+      const phaseDisp = isZh ? PHASE_LABEL_ZH[ms.phase] : ms.phase;
+      lines.push(
+        isZh
+          ? `  [+] 里程碑 [${areaDisp}] 「${ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(ms.deadline_at, "zh")}`
+          : `  [+] Milestone [${areaDisp}] "${ms.venue}" (${phaseDisp}) due ${formatPreviewTime(ms.deadline_at, "en")}`,
+      );
+    }
+
+    if (plan.note?.trim()) {
+      lines.push(`  ${isZh ? "说明" : "Note"}: ${plan.note.trim()}`);
+    }
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [isZh ? `整理方案（${count} 项）：` : `Planned changes (${count}):`];
+  let idx = 1;
+
+  for (const t of plan.create_tasks) {
+    const areaDisp = formatAreaDisplay(config, t.area_key, lang);
+    const kindDisp = formatKindDisplay(t.kind, lang);
+    lines.push(
+      isZh
+        ? `  ${idx}. [+] 任务 [${areaDisp} · ${kindDisp}] ${t.title}`
+        : `  ${idx}. [+] Task [${areaDisp} · ${kindDisp}] ${t.title}`,
+    );
+    formatTaskDetails(t, "        ", lines);
     idx += 1;
   }
 
@@ -560,6 +720,7 @@ export function commitStagedPlan(
     }
 
     const createdByTitle = new Map<string, NodeRecord>();
+    const stageCache = new Map<string, NodeRecord>();
     const pendingCreatedDeps: Array<{ task: NodeRecord; refs: string[] }> = [];
 
     for (const t of plan.create_tasks) {
@@ -576,10 +737,38 @@ export function commitStagedPlan(
       }
 
       const areaKey = targetProject ? targetProject.area_key : normalizeAreaKey(config, t.area_key);
-      const parentPrivacy = targetProject ? getNodeById(db, targetProject.id)?.privacy : undefined;
+      let parentId: string | null = targetProject?.id ?? null;
+
+      if (targetProject && t.target_stage_title?.trim()) {
+        const stageTitle = t.target_stage_title.trim();
+        const cacheKey = `${targetProject.id}:${stageTitle.toLowerCase()}`;
+        let stage = stageCache.get(cacheKey);
+        if (!stage) {
+          const existingStages = listNodes(db, {
+            parentId: targetProject.id,
+            nodeType: "stage",
+          });
+          stage = existingStages.find((s) => s.title.toLowerCase() === stageTitle.toLowerCase());
+        }
+        if (!stage) {
+          stage = createNode(db, {
+            area_key: targetProject.area_key,
+            parent_id: targetProject.id,
+            node_type: "stage",
+            title: stageTitle,
+            privacy: targetProject.privacy,
+          });
+          undoableCount += 1;
+          effects.push(isZh ? `已新建阶段 「${stage.title}」` : `Created stage "${stage.title}"`);
+        }
+        stageCache.set(cacheKey, stage);
+        parentId = stage.id;
+      }
+
+      const parentPrivacy = parentId ? getNodeById(db, parentId)?.privacy : undefined;
       const created = createNode(db, {
         area_key: areaKey,
-        parent_id: targetProject?.id ?? null,
+        parent_id: parentId,
         node_type: "task",
         title: t.title.trim(),
         notes: t.notes,
@@ -791,7 +980,7 @@ export function saveStagedPlanToInbox(
             title: t.title,
             area_key: t.area_key,
             target_project_ref: t.target_project_ref,
-            target_stage_title: null,
+            target_stage_title: t.target_stage_title,
             kind: t.kind,
             priority: t.priority,
             status: t.status,
@@ -1326,6 +1515,7 @@ export function buildStagingTool(
               title: z.string().min(1),
               area_key: z.string().optional(),
               target_project_ref: z.string().nullable().optional(),
+              target_stage_title: z.string().nullable().optional(),
               kind: z.string().optional(),
               priority: z.enum(["low", "med", "high", "urgent"]).optional(),
               status: z.enum(["backlog", "in_progress", "waiting"]).optional(),
@@ -1473,6 +1663,7 @@ export function buildStagingTool(
             title,
             area_key: resolvedAreaKey,
             target_project_ref: targetProject?.ref ?? null,
+            target_stage_title: t.target_stage_title?.trim() || null,
             kind: t.kind?.trim() || "misc",
             priority: (t.priority ?? "med") as NodePriority,
             status: (t.status ?? "backlog") as Exclude<NodeStatus, "done">,
@@ -1612,6 +1803,35 @@ export function buildStagingTool(
       },
     }),
   };
+
+  if (options.onSubmitIntake) {
+    const onSubmitIntake = options.onSubmitIntake;
+    tools.submit_intake = tool({
+      description:
+        "Submit flat 3-state intake fields (concrete string = known, 'tbd' = explicitly uncertain/none, null = unmentioned/missing) for ANY brand-new capture or planning request according to `intake.yaml`. Fill fields directly on each item (NO nested `slots` object). NEVER guess or fabricate clock times, scopes, or extra tasks. The deterministic engine will ask any missing questions and compile the final single-card or project tree plan.",
+      inputSchema: IntakeStateWireSchema,
+      execute: async (input) => {
+        const normalized = normalizeIntakeWireState(input);
+        const missingTreeTitle =
+          normalized.shape === "tree" &&
+          normalized.items.some((item) => item.slots.title.state !== "known");
+        const missingSingleWithContent =
+          normalized.items.length === 1 &&
+          normalized.items[0] !== undefined &&
+          normalized.items[0].slots.title.state !== "known" &&
+          (normalized.items[0].checklist.length > 0 || normalized.items[0].notes.trim().length > 0);
+        if (missingTreeTitle || missingSingleWithContent) {
+          return {
+            status: "error",
+            message:
+              "Every item needs a concrete `title` extracted from the user's request. Please call `submit_intake` again with `title` filled.",
+          };
+        }
+        onSubmitIntake(normalized);
+        return { status: "intake_submitted" };
+      },
+    });
+  }
 
   if (options.allowClarification && options.onAskUser) {
     const onAskUser = options.onAskUser;

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { APICallError, type ModelMessage, stepCountIs, streamText } from "ai";
+import { loadIntakeSpec } from "../config/intake.ts";
 import { type CliWriteMode, getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
 import { getSyncMeta, setSyncMeta } from "../core/repos/conferences.ts";
 import {
@@ -17,6 +18,14 @@ import {
 } from "../core/repos/nodes.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
+import {
+  buildIntakeSchemaPrompt,
+  compileIntakeToStagedPlan,
+  evaluateIntakeState,
+  type IntakeState,
+  mergeIntakeReply,
+  resolveSkippedIntakeState,
+} from "./intake.ts";
 import {
   defaultLanguageModelFactory,
   type LanguageModelFactory,
@@ -70,6 +79,7 @@ export interface NaturalLanguageCliOptions extends CommonAiWorkflowOptions {
   writeMode?: CliWriteMode;
   isTTY?: boolean;
   lang?: PromptLanguage;
+  intakeSpecFile?: string;
   askUser?: (request: ClarificationRequest) => Promise<ClarificationAnswer>;
   onClarifyResume?: (skipped: boolean) => void;
   onTurnComplete?: (info: { elapsedMs: number; kind: "plan" | "clarify" | "text" }) => void;
@@ -291,6 +301,7 @@ export async function runNaturalLanguageCli(
   const factory = options.modelFactory ?? defaultLanguageModelFactory;
   const model = factory(route.profile, route.profileName, options.env);
   const skeleton = buildWorkspaceContextSkeleton(db, config, now, scope);
+  const { spec: intakeSpec } = loadIntakeSpec(options.intakeSpecFile, options.env);
 
   const readTools = buildReadTools(db, config, now, scope);
   const writeMode = options.writeMode ?? config.ai.cli_write_mode;
@@ -300,12 +311,13 @@ export async function runNaturalLanguageCli(
   const modeNote = options.readOnly
     ? "You are in READ-ONLY mode (`slt ask`). Answer strictly using the workspace snapshot and read tools. Do not claim to have modified any tasks. In Q&A or help replies, conclude cleanly without tacking on a conversational follow-up offer like '需要我帮你排一下顺序吗？' or 'Would you like me to...?'."
     : [
-        "When proposing writes, call `propose_changes` directly in ONE batch with NO preamble prose.",
+        "For ANY brand-new capture or planning request, call `submit_intake` with NO preamble prose (NEVER call `propose_changes` directly for brand-new captures). For updating existing `#seq_id` tasks, call `propose_changes` (`update_tasks`) directly in ONE batch with NO preamble prose.",
         canClarify
-          ? "Clarification decision: Proactively call `ask_user` (1-3 short plain-language questions, NO preamble prose) whenever key planning details are missing or ambiguous — specifically: (1) a broad task lacks concrete scope or deliverable (e.g. '做完相关调研', '准备一下', '补一下实验' without direction/output), (2) a meeting or important schedule lacks a rough time window/participants/topic, or (3) it is unclear whether the request relates to an existing similar task or project in the workspace. Skip `ask_user` and call `propose_changes` directly ONLY when the request is already concrete and self-contained (clear action + timeframe + no ambiguity, e.g. '周三交电费', '明天下午3点在302跟张老师讨论论文初稿', '下周三前修完 @slatui 的 PR #42 竞态 bug'). Users can skip clarification with a single Enter, so asking 1-3 crisp questions when details are missing is far better than inventing generic placeholder checklists. Never output raw prose questions without `ask_user`."
+          ? "Clarification decision: For brand-new captures, `submit_intake` lets the deterministic slot engine ask any missing questions from `intake.yaml` — just report every slot honestly as `known`, `tbd`, or `missing`. For updating existing `#seq_id` tasks, call `ask_user` if the target `#seq_id` or update value is ambiguous. Never output raw prose questions without `submit_intake` or `ask_user`."
           : "Do NOT ask follow-up questions or tell the user to reply — this is a non-interactive one-shot command.",
-        "Keep `propose_changes.note` ultra-short (at most 1 short sentence, only when genuinely helpful such as noting an untouched similar task or assumption; omit when obvious).",
-        "NEVER mention internal field, tool, or schema names (`blocked_by_refs`, `propose_changes`, `ask_user`, `scheduled_at`, `due_at`, `backlog`, `in_progress`, `target_project_ref`, `notes`) in `note`, `notes`, `ask_user` questions, or user-facing answers. Speak plain, natural everyday language.",
+        buildIntakeSchemaPrompt(intakeSpec, lang),
+        "Keep `propose_changes.note` / `submit_intake.note` ultra-short (at most 1 short sentence, only when genuinely helpful; omit when obvious).",
+        "NEVER mention internal field, tool, or schema names (`blocked_by_refs`, `propose_changes`, `submit_intake`, `ask_user`, `scheduled_at`, `due_at`, `backlog`, `in_progress`, `target_project_ref`, `notes`) in `note`, `notes`, `ask_user` questions, or user-facing answers. Speak plain, natural everyday language.",
         "When updating a previously TBD meeting time to a specific time, remove stale '具体时段待定' / 'time TBD' wording from `notes` if present.",
         "Do NOT invent new projects unless explicitly requested or clearly launching a multi-stage initiative.",
         "Do NOT split a single event/goal into multiple scattered cards — keep its prep, review, and follow-up steps inside ONE card's `checklist` (mark completed ones `done: true`), and put waiting state on that same card.",
@@ -335,10 +347,12 @@ export async function runNaturalLanguageCli(
   ): Promise<{
     text: string;
     stagedPlan: StagedWritePlan | null;
+    stagedIntake: IntakeState | null;
     clarification: ClarificationRequest | null;
   }> => {
     const turnStartedAt = Date.now();
     let stagedPlan: StagedWritePlan | null = null;
+    let stagedIntake: IntakeState | null = null;
     let pendingClarification: ClarificationRequest | null = null;
     const tools = options.readOnly
       ? readTools
@@ -350,6 +364,9 @@ export async function runNaturalLanguageCli(
             allowClarification,
             onStagePlan: (plan) => {
               stagedPlan = mergeStagedPlans(stagedPlan, plan);
+            },
+            onSubmitIntake: (intake) => {
+              stagedIntake = intake;
             },
             onAskUser: (req) => {
               pendingClarification = req;
@@ -384,7 +401,8 @@ export async function runNaturalLanguageCli(
           : {},
       stopWhen: [
         stepCountIs(config.ai.max_tool_steps + 1),
-        () => hasStagedMutations(stagedPlan) || pendingClarification !== null,
+        () =>
+          hasStagedMutations(stagedPlan) || stagedIntake !== null || pendingClarification !== null,
       ],
       onError: () => {
         // Handled explicitly below without dumping SDK requests or credentials.
@@ -429,16 +447,18 @@ export async function runNaturalLanguageCli(
       throw new Error(formatStreamError(error));
     }
 
-    const kind: "plan" | "clarify" | "text" = hasStagedMutations(stagedPlan)
-      ? "plan"
-      : pendingClarification !== null
-        ? "clarify"
-        : "text";
+    const kind: "plan" | "clarify" | "text" =
+      hasStagedMutations(stagedPlan) || stagedIntake !== null
+        ? "plan"
+        : pendingClarification !== null
+          ? "clarify"
+          : "text";
     options.onTurnComplete?.({ elapsedMs: Date.now() - turnStartedAt, kind });
 
     return {
       text: stripThinkTags(rawText),
       stagedPlan,
+      stagedIntake,
       clarification: pendingClarification,
     };
   };
@@ -447,51 +467,114 @@ export async function runNaturalLanguageCli(
   let clarificationRounds = 0;
   let lastResult = await runTurn(history, canClarify);
   let activePlan = lastResult.stagedPlan;
+  let currentIntake: IntakeState | null = lastResult.stagedIntake;
   const writeEffects: string[] = [];
   let undoableCount = 0;
   let savedToInbox = false;
   let cancelled = false;
 
-  while (
-    canClarify &&
-    !hasStagedMutations(activePlan) &&
-    lastResult.clarification &&
-    options.askUser &&
-    clarificationRounds < MAX_CLARIFICATION_ROUNDS
-  ) {
-    const req = lastResult.clarification;
-    const reply = await options.askUser(
-      lastResult.text.trim().length > 0 ? { reason: null, questions: req.questions } : req,
-    );
-    if (reply.action === "cancel") {
-      cancelled = true;
-      break;
-    }
+  if (!options.readOnly && currentIntake) {
+    const askedSlotKeys = new Set<string>();
+    for (let round = 0; round <= intakeSpec.max_clarify_rounds; round += 1) {
+      const evaluation = evaluateIntakeState(
+        currentIntake,
+        intakeSpec,
+        config,
+        lang,
+        round,
+        askedSlotKeys,
+      );
 
-    clarificationRounds += 1;
-    const askedText = req.questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
-    history.push({ role: "assistant", content: askedText });
+      if (
+        evaluation.ready ||
+        !isTTY ||
+        !options.askUser ||
+        round === intakeSpec.max_clarify_rounds
+      ) {
+        if (!evaluation.ready) {
+          currentIntake = resolveSkippedIntakeState(currentIntake, intakeSpec, config);
+        }
+        activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
+        break;
+      }
 
-    if (reply.action === "skip") {
-      history.push({
-        role: "user",
-        content:
-          "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information via propose_changes (do not ask again).",
+      for (const q of evaluation.questions) {
+        askedSlotKeys.add(q.slotKey);
+      }
+      const reply = await options.askUser({
+        reason: evaluation.capturedSummary,
+        questions: evaluation.questions.map((q) => q.text),
       });
-      options.onClarifyResume?.(true);
-      lastResult = await runTurn(history, false);
-    } else {
-      const stillAllow = clarificationRounds < MAX_CLARIFICATION_ROUNDS;
-      history.push({
-        role: "user",
-        content: stillAllow
-          ? `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (or ask_user only if a critical ambiguity still remains).`
-          : `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (do not ask again).`,
-      });
+      if (reply.action === "cancel") {
+        cancelled = true;
+        break;
+      }
+      if (reply.action === "skip") {
+        currentIntake = resolveSkippedIntakeState(currentIntake, intakeSpec, config);
+        activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
+        break;
+      }
+
       options.onClarifyResume?.(false);
-      lastResult = await runTurn(history, stillAllow);
+      const mergeStart = Date.now();
+      currentIntake = await mergeIntakeReply({
+        model,
+        currentIntake,
+        askedQuestions: evaluation.questions.map((q) => q.text),
+        userReply: reply.text,
+        spec: intakeSpec,
+        config,
+        now,
+        lang,
+        skeleton,
+        temperature: route.profile.temperature,
+        timeoutMs: config.ai.timeout_ms,
+        abortSignal: options.abortSignal,
+      });
+      options.onTurnComplete?.({ elapsedMs: Date.now() - mergeStart, kind: "plan" });
     }
-    activePlan = lastResult.stagedPlan;
+  } else {
+    while (
+      canClarify &&
+      !hasStagedMutations(activePlan) &&
+      lastResult.clarification &&
+      options.askUser &&
+      clarificationRounds < MAX_CLARIFICATION_ROUNDS
+    ) {
+      const req = lastResult.clarification;
+      const reply = await options.askUser(
+        lastResult.text.trim().length > 0 ? { reason: null, questions: req.questions } : req,
+      );
+      if (reply.action === "cancel") {
+        cancelled = true;
+        break;
+      }
+
+      clarificationRounds += 1;
+      const askedText = req.questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+      history.push({ role: "assistant", content: askedText });
+
+      if (reply.action === "skip") {
+        history.push({
+          role: "user",
+          content:
+            "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information via propose_changes (do not ask again).",
+        });
+        options.onClarifyResume?.(true);
+        lastResult = await runTurn(history, false);
+      } else {
+        const stillAllow = clarificationRounds < MAX_CLARIFICATION_ROUNDS;
+        history.push({
+          role: "user",
+          content: stillAllow
+            ? `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (or ask_user only if a critical ambiguity still remains).`
+            : `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (do not ask again).`,
+        });
+        options.onClarifyResume?.(false);
+        lastResult = await runTurn(history, stillAllow);
+      }
+      activePlan = lastResult.stagedPlan;
+    }
   }
 
   const recordOutcome = (outcome: {
@@ -556,14 +639,35 @@ export async function runNaturalLanguageCli(
           break;
         }
 
-        history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });
-        history.push({
-          role: "user",
-          content: `Revise the plan based on feedback: ${decision.feedback}. Call propose_changes with the complete updated plan.`,
-        });
-        options.onReviseStart?.(round + 1);
-        lastResult = await runTurn(history, false);
-        activePlan = lastResult.stagedPlan;
+        if (currentIntake) {
+          options.onReviseStart?.(round + 1);
+          const reviseStart = Date.now();
+          currentIntake = await mergeIntakeReply({
+            model,
+            currentIntake,
+            askedQuestions: [],
+            userReply: decision.feedback,
+            spec: intakeSpec,
+            config,
+            now,
+            lang,
+            skeleton,
+            temperature: route.profile.temperature,
+            timeoutMs: config.ai.timeout_ms,
+            abortSignal: options.abortSignal,
+          });
+          options.onTurnComplete?.({ elapsedMs: Date.now() - reviseStart, kind: "plan" });
+          activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
+        } else {
+          history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });
+          history.push({
+            role: "user",
+            content: `Revise the plan based on feedback: ${decision.feedback}. Call propose_changes with the complete updated plan.`,
+          });
+          options.onReviseStart?.(round + 1);
+          lastResult = await runTurn(history, false);
+          activePlan = lastResult.stagedPlan;
+        }
       }
     }
   }

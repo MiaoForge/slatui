@@ -1,7 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { DEFAULT_INTAKE_YAML, loadIntakeSpec, parseIntakeYaml } from "../../config/intake.ts";
 import { loadConfig } from "../../config/loader.ts";
 import { resolvePaths } from "../../config/paths.ts";
 import { type AiProfileConfig, ConfigSchema } from "../../config/schema.ts";
@@ -110,6 +119,7 @@ function runConfigPath(argv: string[]): void {
   console.log(`config_file: ${paths.configFile}`);
   console.log(`config_dir:  ${paths.configDir}`);
   console.log(`custom_conf: ${paths.customConferencesFile}`);
+  console.log(`intake_spec: ${paths.intakeSpecFile}`);
   console.log(`data_dir:    ${paths.dataDir}`);
   console.log(`db_file:     ${paths.dbFile}`);
   console.log(`cache_dir:   ${paths.cacheDir}`);
@@ -432,6 +442,114 @@ function runConfigAiRm(argv: string[]): void {
   }
 }
 
+function writeFileAtomic(filePath: string, content: string): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpFile = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmpFile, content, "utf8");
+    renameSync(tmpFile, filePath);
+  } catch (error) {
+    if (existsSync(tmpFile)) {
+      try {
+        unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+    throw error;
+  }
+}
+
+async function runConfigIntakeCommand(argv: string[]): Promise<void> {
+  const [sub, ...rest] = argv;
+  const paths = resolvePaths();
+
+  switch (sub) {
+    case undefined:
+    case "show": {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          json: { type: "boolean", default: false },
+        },
+      });
+      const loaded = loadIntakeSpec(paths.intakeSpecFile);
+      if (values.json) {
+        console.log(
+          JSON.stringify(
+            { intake_spec: loaded.path, exists: loaded.exists, spec: loaded.spec },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      console.log(`intake_spec: ${loaded.path} (${loaded.exists ? "loaded" : "defaults"})`);
+      console.log(`version: ${loaded.spec.version}`);
+      console.log(`max_clarify_rounds: ${loaded.spec.max_clarify_rounds}`);
+      console.log(
+        `structure.single_event_as_checklist: ${loaded.spec.structure.single_event_as_checklist}`,
+      );
+      console.log(`structure.multi_task_mode: ${loaded.spec.structure.multi_task_mode}`);
+      console.log(`structure.unrelated_tasks_mode: ${loaded.spec.structure.unrelated_tasks_mode}`);
+      console.log("archetypes:");
+      for (const [key, arch] of Object.entries(loaded.spec.archetypes)) {
+        const slotNames = Object.keys(arch.slots).join(", ");
+        console.log(`  - ${key} (${arch.default_shape}, kind=${arch.default_kind}): ${slotNames}`);
+      }
+      return;
+    }
+
+    case "path": {
+      console.log(paths.intakeSpecFile);
+      return;
+    }
+
+    case "init": {
+      const { values } = parseArgs({
+        args: rest,
+        allowPositionals: false,
+        options: {
+          force: { type: "boolean", default: false },
+        },
+      });
+      if (existsSync(paths.intakeSpecFile) && !values.force) {
+        throw new Error(
+          `Intake spec already exists at ${paths.intakeSpecFile}. Pass --force to overwrite.`,
+        );
+      }
+      writeFileAtomic(paths.intakeSpecFile, DEFAULT_INTAKE_YAML);
+      console.log(`Initialized intake spec: ${paths.intakeSpecFile}`);
+      return;
+    }
+
+    case "edit": {
+      if (!existsSync(paths.intakeSpecFile)) {
+        writeFileAtomic(paths.intakeSpecFile, DEFAULT_INTAKE_YAML);
+      }
+      const editor = process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || "vi";
+      const proc = Bun.spawn(["sh", "-c", `${editor} "$1"`, "sh", paths.intakeSpecFile], {
+        stdio: ["inherit", "inherit", "inherit"],
+      });
+      const exitCode = await proc.exited;
+      if (exitCode !== 0) {
+        throw new Error(`Editor exited with code ${exitCode}.`);
+      }
+      const rawText = readFileSync(paths.intakeSpecFile, "utf8");
+      parseIntakeYaml(rawText, paths.intakeSpecFile);
+      console.log(`Validated ${paths.intakeSpecFile}`);
+      return;
+    }
+
+    default:
+      throw new Error(
+        `Unknown config intake subcommand "${sub}". Expected show | path | init | edit.`,
+      );
+  }
+}
+
 export async function runConfigCommand(argv: string[]): Promise<void> {
   const [sub, ...rest] = argv;
 
@@ -461,6 +579,10 @@ export async function runConfigCommand(argv: string[]): Promise<void> {
       await runConfigEdit();
       return;
 
+    case "intake":
+      await runConfigIntakeCommand(rest);
+      return;
+
     case "ai": {
       const [aiSub, ...aiRest] = rest;
       switch (aiSub) {
@@ -487,7 +609,7 @@ export async function runConfigCommand(argv: string[]): Promise<void> {
 
     default:
       throw new Error(
-        `Unknown config subcommand "${sub}". Expected show | path | init | get | set | edit | ai.`,
+        `Unknown config subcommand "${sub}". Expected show | path | init | get | set | edit | intake | ai.`,
       );
   }
 }

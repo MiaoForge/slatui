@@ -219,11 +219,12 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 
 ### 5.2 统一暂存写工具（Staging Write Tool，仅写意图可用）
 
-**安全红线：绝不暴露 `delete_node` 或批量删除工具；写操作统一经 `propose_changes` 暂存并立即停止多余推理回合，经用户审查后单事务原子落盘。**
+**安全红线：绝不暴露 `delete_node` 或批量删除工具；新建录入优先经声明式 `intake.yaml` + `submit_intake` 三态槽位状态机与确定性编译器产出计划，既有任务更新经 `propose_changes` 暂存，经用户审查后单事务原子落盘。**
 
 | 工具名 | 职责 | 事务与审计 |
 | :--- | :--- | :--- |
-| `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | 审查通过（`[Y]`）或 `smart` 简单建卡时单 `db.transaction()` 原子提交 + 支持 `slt undo`；`[i]` 保存为 Inbox 草稿；`[r]` 携带反馈重新修订；`[n]` 零落盘零额外调用取消 |
+| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交三态槽位（`known` / `tbd` / `missing`）与形状（`single_card` / `tree` / `standalone_list`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（绝不重复追问 `known`/`tbd`），跳过则将可待定项置 `tbd` 并立即编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划 |
+| `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `target_stage_title`/`scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | 审查通过（`[Y]`）或 `smart` 简单建卡时单 `db.transaction()` 原子提交 + 支持 `slt undo`；`[i]` 保存为 Inbox 草稿；直接输入反馈则重新修订/重编译；`[n]` 零落盘零额外调用取消 |
 | `ask_user` | 仅在交互式 TTY 且请求确实过于模糊/缺关键信息时提出 1–3 个简短平实问题（最多 2 轮；非 TTY / 只读模式不注册） | 回车跳过并直接生成最小方案；输入回答后继续暂存；`q`/`取消`/EOF 零写入退出 |
 
 ---
