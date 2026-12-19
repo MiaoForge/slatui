@@ -150,20 +150,24 @@ function buildGroomingRules(lang: PromptLanguage): string {
   if (lang === "zh") {
     return [
       "任务专业化整理（严格忠实于用户陈述的事实，严禁编造未提及的技术细节或多余卡片）：",
-      "- 将口语化表述整理为简洁、专业、可直接执行的动宾或名词短语标题（去掉「我要」「顺便」「一下」「目前还不知道」等口语词，保留关键名词和专有名词）。",
-      "- 示例：「明天下午3点跟张老师讨论实验初稿，上午前先把对比图画完」→ 会议标题「与张老师讨论实验初稿」（kind: 'meet'，scheduled_at 设为明天 15:00），前置任务标题「完成实验对比图」（due_at 设为明天 12:00，并在会议的 blocked_by_refs 中引用该前置任务标题）。",
-      "- 会议时间写入 `scheduled_at`，会前交付物写入 `due_at`（早于会议日期）；前置依赖一律使用 `blocked_by_refs`（不要写进 `blocker_note`）；`blocker_note` 仅用于等待外部人员或事件的 `waiting` 状态任务；按紧迫度设置合理优先级（如 3 天内临近会议/截止设 `high`）。",
-      "- 次要说明（如「具体时段待定」、参与人、主题、约束）写入简洁的 `notes`，不要堆在标题里。",
+      "- **卡片粒度（最高优先级规则）：默认 1 件事 / 1 个目标 / 1 个交付物 = 1 张看板卡片。** 该事件所属的全部准备步骤、材料制作、审阅跟进与收尾动作，一律放进**同一张卡片的 `checklist`**（已完成的步骤设为 `{ title: '...', done: true }`，未完成的设为 `{ title: '...', done: false }`），**严禁拆成多张散落的看板卡片**！",
+      "- 如果该卡片目前在等待他人确认/审核（如等老师看 slides），直接在这**同一张卡片**上设置 `status: 'waiting'` + `blocker_note`（不要另建一张「等待…」卡片）。",
+      "- **仅在以下两种情况才创建多张卡片**：(1) 用户明确提到彼此**完全独立**的多个事件/任务（如「周三交电费，下个月1号交房租」或「明天跟张老师开会，晚上买猫粮，后天审 PR」）；(2) 用户**明确要求**单独建卡追踪某个前置任务（如「单独建一张调研卡」「分开记两个任务」）。",
+      "- 示例：「下周二下午 ZTE 验收，slides 已准备好待老师审核，还需写项目介绍」→ **只建 1 张卡** `ZTE 第一期验收`（kind: 'meet'，scheduled_at: '2026-12-22'（只写日期，绝不编造时刻！），status: 'waiting'，blocker_note: '等待老师审核验收 slides'，notes: '下午，具体时段待定'，checklist: [{ title: '准备验收 slides', done: true }, { title: '跟进老师审核验收 slides', done: false }, { title: '准备项目介绍材料', done: false }]）。",
+      "- **时间规则**：用户未确定具体钟点（如「不确定时间」「时间待定」「下午」未说几点）时，只传**日期字符串**（如 `'2026-12-22'`），**严禁编造 `'14:00'` 或 `'09:00'` 等时刻**，并在 `notes` 注明「具体时段待定」。会议/日程时间放入 `scheduled_at`；**不要**把同一天复制填进 `due_at`（只有存在独立截止日期时才填 `due_at`）。",
+      "- 将口语化表述整理为简洁、专业、可直接执行的动宾或名词短语标题（去掉「我要」「顺便」「一下」「目前还不知道」等口语词，保留关键名词和专有名词）。前置依赖（仅当确实是多张独立卡片时）使用 `blocked_by_refs`；按紧迫度设置合理优先级（如 3 天内临近会议/截止设 `high`）。",
       "- 宽泛任务（调研、准备、实验等）可附 2-3 条简短、有依据、非臆造的 checklist 步骤；严禁虚构用户未提及的框架、构建或交付物。",
       "- 所有标题、备注、清单、说明、反问原因与问题、以及回答均必须使用自然简洁的中文；提及领域请用「科研 / 开源 / 生活」，不要暴露 research / oss / life 等内部键名。",
     ].join("\n");
   }
   return [
     "Task grooming (stay 100% faithful to stated facts — NEVER invent unmentioned technical specifics or extra cards):",
-    "- Turn casual colloquial phrasing into crisp, professional, action-oriented noun/verb-object titles (strip filler like 'I need to', 'just', 'maybe'; preserve key names and terms accurately).",
-    "- Example: 'Discuss draft with Prof. Zhang tomorrow 3pm, finish comparison figure by noon' -> meeting title 'Discuss draft with Prof. Zhang' (kind: 'meet', scheduled_at tomorrow 15:00), prep title 'Finish comparison figure' (due_at tomorrow 12:00, meeting blocked_by_refs referencing prep title).",
-    "- Put meeting timestamps in `scheduled_at`, pre-meeting deliverables in `due_at` (before the meeting). For prerequisite tasks in the workspace or same batch, ALWAYS use `blocked_by_refs` (never `blocker_note`). Only use `blocker_note` when a task has status 'waiting' on an external party or event. Assign realistic priority (e.g., `high` for imminent <3d deadlines/meetings).",
-    "- Move secondary context (e.g., 'time TBD', participants, topics, constraints) into concise `notes` instead of cluttering the title.",
+    "- **Card granularity (#1 rule): DEFAULT is 1 event / 1 goal / 1 deliverable = 1 single Board card.** Put all preparation steps, materials, review follow-ups, and sub-steps for that same event inside **that single card's `checklist`** (mark already-finished items as `{ title: '...', done: true }`, remaining items as `{ title: '...', done: false }`). Do NOT split one event into multiple scattered Board cards!",
+    "- If that card is currently waiting on someone (e.g., advisor reviewing slides), reflect it on the **same card** via `status: 'waiting'` + `blocker_note` — never create a separate 'Wait for...' card.",
+    "- **ONLY create multiple cards** when (1) the user mentions **genuinely independent** events/tasks (e.g., 'pay electric bill Wednesday, pay rent on the 1st'), OR (2) the user **explicitly asks** to track a prerequisite as its own separate card (e.g., 'make a separate research card').",
+    "- Example: 'ZTE phase-1 review next Tuesday afternoon, slides ready and awaiting advisor review, still need project intro' -> **1 single card** `ZTE phase-1 review` (kind: 'meet', scheduled_at: '2026-12-22' (date-only — never invent a clock time!), status: 'waiting', blocker_note: 'Waiting for advisor to review slides', notes: 'Afternoon, exact time TBD', checklist: [{ title: 'Prepare review slides', done: true }, { title: 'Follow up on advisor slide review', done: false }, { title: 'Prepare project intro material', done: false }]).",
+    "- **Time rules**: When the exact clock time is unspecified or uncertain ('afternoon', 'time TBD'), pass **date-only** (e.g., `'2026-12-22'`) — NEVER fabricate `'14:00'` or `'09:00'` — and note `'time TBD'` in `notes`. Put meeting/event dates in `scheduled_at`; do NOT copy the same date into `due_at` unless there is a distinct deadline.",
+    "- Turn casual colloquial phrasing into crisp, professional, action-oriented noun/verb-object titles (strip filler like 'I need to', 'just', 'maybe'; preserve key names and terms accurately). Only use `blocked_by_refs` when two genuinely separate cards have a dependency. Assign realistic priority (e.g., `high` for imminent <3d deadlines/meetings).",
     "- For broad tasks (research, preparation, experiments), optionally include 2-3 brief, grounded, non-speculative checklist steps; never hallucinate unmentioned frameworks, builds, or deliverables.",
     "- CRITICAL: Write ALL titles, notes, checklists, explanations, clarification reasons/questions, and answers strictly in English (even if existing workspace tasks are in another language).",
   ].join("\n");
@@ -303,8 +307,8 @@ export async function runNaturalLanguageCli(
         "Keep `propose_changes.note` ultra-short (at most 1 short sentence, only when genuinely helpful such as noting an untouched similar task or assumption; omit when obvious).",
         "NEVER mention internal field, tool, or schema names (`blocked_by_refs`, `propose_changes`, `ask_user`, `scheduled_at`, `due_at`, `backlog`, `in_progress`, `target_project_ref`, `notes`) in `note`, `notes`, `ask_user` questions, or user-facing answers. Speak plain, natural everyday language.",
         "When updating a previously TBD meeting time to a specific time, remove stale '具体时段待定' / 'time TBD' wording from `notes` if present.",
-        "Do NOT invent new projects unless explicitly requested or clearly launching a multi-stage initiative (a meeting + prep research = 2 tasks, NOT a project).",
-        "Do NOT inflate a single task into 3-5 guessed cards; put concrete sub-steps inside `checklist`.",
+        "Do NOT invent new projects unless explicitly requested or clearly launching a multi-stage initiative.",
+        "Do NOT split a single event/goal into multiple scattered cards — keep its prep, review, and follow-up steps inside ONE card's `checklist` (mark completed ones `done: true`), and put waiting state on that same card.",
         "AI never deletes data directly for safety; if a user asks how to remove/undo items, tell them they can run `slt undo` for recent changes or archive/remove items in the interactive board (`slt`). Never tell beginners 'this tool has no delete feature'.",
         "In Q&A or help replies, conclude cleanly without tacking on a conversational follow-up offer like '需要我帮你排一下顺序吗？' or 'Would you like me to...?'."
       ].join("\n");
@@ -615,7 +619,8 @@ export async function runDecompose(
   const system = [
     "You convert unstructured notes, emails, or messages into structured slatui tasks, optional project creation, and optional hard milestones.",
     "Reuse an existing project slug in `target_project_ref` (e.g. `@cvpr-paper`) whenever applicable instead of inventing a new project.",
-    "Only fill `create_project` if the text clearly starts a brand-new multi-stage project not listed below (a meeting + prep research = 2 tasks, NOT a project).",
+    "Only fill `create_project` if the text clearly starts a brand-new multi-stage project not listed below.",
+    "Default to 1 event / 1 goal = 1 card with its preparation/review steps inside `checklist` (mark completed ones `done: true`).",
     "Convert relative dates using the current local time shown below.",
     buildGroomingRules(lang),
     "",

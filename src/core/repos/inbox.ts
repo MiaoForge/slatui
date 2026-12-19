@@ -4,6 +4,7 @@ import { getAreaConfig, resolveAreaPrivacy, type SlatuiConfig } from "../../conf
 import {
   type DecomposeDraft,
   DecomposeDraftSchema,
+  normalizeDraftChecklistItem,
   UpdateTaskProposalSchema,
 } from "../schemas/draft.ts";
 import { formatLocalDateTime, parseConferenceDeadline, parseTimeInput } from "../services/time.ts";
@@ -411,10 +412,10 @@ function applyItems(
         recurrence: taskDraft.recurrence,
       });
 
-      for (const itemTitle of taskDraft.checklist) {
-        const trimmed = itemTitle.trim();
-        if (!trimmed) continue;
-        addChecklistItem(db, createdTask.id, trimmed);
+      for (const rawItem of taskDraft.checklist) {
+        const item = normalizeDraftChecklistItem(rawItem);
+        if (!item.title) continue;
+        addChecklistItem(db, createdTask.id, item.title, item.done);
         checklistCount += 1;
       }
 
@@ -555,10 +556,10 @@ export function acceptInboxDraft(
       }
 
       let checklistCount = 0;
-      for (const step of input.add_checklist ?? []) {
-        const trimmed = step.trim();
-        if (!trimmed) continue;
-        addChecklistItem(db, target.id, trimmed);
+      for (const rawStep of input.add_checklist ?? []) {
+        const item = normalizeDraftChecklistItem(rawStep);
+        if (!item.title) continue;
+        addChecklistItem(db, target.id, item.title, item.done);
         checklistCount += 1;
       }
 

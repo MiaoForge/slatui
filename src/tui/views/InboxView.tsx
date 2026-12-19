@@ -234,9 +234,10 @@ export function InboxView({
               <text fg={PALETTE.teal}>Add Checklist Items:</text>
               {p.add_checklist.map((step, i) => {
                 const key = `${draft.id}:chk:${i}`;
+                const item = normalizeDraftChecklistItem(step);
                 return (
                   <text key={key} fg={PALETTE.subtext1}>
-                    {truncateDisplay(`  [ ] ${step}`, innerW)}
+                    {truncateDisplay(`  ${item.done ? "[x]" : "[ ]"} ${item.title}`, innerW)}
                   </text>
                 );
               })}

@@ -292,6 +292,59 @@ describe("inbox repository", () => {
       db.close();
     }
   });
+
+  test("applyDecomposeDraft supports mixed string and { title, done } checklist items", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const config = ConfigSchema.parse({});
+    try {
+      const res = applyDecomposeDraft(
+        db,
+        {
+          summary: "ZTE review",
+          suggested_area: "research",
+          create_project: null,
+          tasks: [
+            {
+              title: "ZTE 第一期验收",
+              area_key: "research",
+              target_project_ref: null,
+              target_stage_title: null,
+              kind: "meet",
+              priority: "high",
+              status: "waiting",
+              due_at: null,
+              scheduled_at: "2026-12-22",
+              defer_until: null,
+              external_ref: null,
+              recurrence: null,
+              blocker_note: "等待老师审核 slides",
+              notes: "下午，具体时段待定",
+              checklist: [
+                { title: "准备验收 slides", done: true },
+                "跟进老师审核",
+                { title: "准备项目介绍", done: false },
+              ],
+              blocked_by_refs: [],
+            },
+          ],
+          milestones: [],
+        },
+        config,
+      );
+
+      expect(res.checklistCount).toBe(3);
+      const taskId = res.tasks[0]?.id;
+      expect(taskId).toBeDefined();
+      const items = listChecklists(db, taskId as string);
+      expect(items.map((i) => ({ title: i.title, done: i.done }))).toEqual([
+        { title: "准备验收 slides", done: true },
+        { title: "跟进老师审核", done: false },
+        { title: "准备项目介绍", done: false },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 test("draft references preserve stage ancestry and unresolved references keep drafts pending", () => {

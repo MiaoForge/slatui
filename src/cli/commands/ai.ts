@@ -116,11 +116,12 @@ export async function promptClarification(
     request.questions.forEach((q, idx) => {
       outputStream.write(`  ${idx + 1}. ${q}\n`);
     });
-    const prompt =
+    const hint =
       lang === "zh"
-        ? "补充回答（直接回车跳过并出方案 / q 取消）> "
-        : "Your reply (Enter to skip & draft plan / q to cancel) > ";
-    const answer = await reader.ask(prompt);
+        ? "补充回答（直接回车跳过并出方案 / q 取消）"
+        : "Your reply (Enter to skip & draft plan / q to cancel)";
+    outputStream.write(`${hint}\n`);
+    const answer = await reader.ask("> ");
     if (answer === null) return { action: "cancel" };
     const trimmed = answer.trim();
     if (!trimmed) return { action: "skip" };
@@ -167,11 +168,12 @@ export async function promptReviewPlan(
   const reader = createLineReader(rl, outputStream);
   try {
     outputStream.write(`\n${previewText}\n\n`);
-    const reviewPrompt = isZh
-      ? "[回车/y] 确认  [i] 存收件箱  [n] 取消  （或直接输入修改意见）> "
-      : "[Enter/y] Confirm  [i] Inbox  [n] Cancel  (or type feedback to revise) > ";
+    const reviewHint = isZh
+      ? "[回车/y] 确认  [i] 存收件箱  [n] 取消  （或直接输入修改意见）"
+      : "[Enter/y] Confirm  [i] Inbox  [n] Cancel  (or type feedback to revise)";
+    outputStream.write(`${reviewHint}\n`);
     while (true) {
-      const answer = await reader.ask(reviewPrompt);
+      const answer = await reader.ask("> ");
       if (answer === null) return { action: "no" };
       const raw = answer.trim();
       const lower = raw.toLowerCase();
@@ -210,7 +212,8 @@ export async function promptReviewPlan(
       }
 
       if (lower === "r" || lower === "revise" || raw === "改" || raw === "修改") {
-        const feedback = await reader.ask(isZh ? "补充或修改意见 > " : "Revise > ");
+        outputStream.write(isZh ? "补充或修改意见\n" : "Revise feedback\n");
+        const feedback = await reader.ask("> ");
         if (feedback === null) return { action: "no" };
         if (!feedback.trim()) continue;
         return { action: "revise", feedback: feedback.trim() };

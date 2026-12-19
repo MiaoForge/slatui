@@ -1,5 +1,25 @@
 import { z } from "zod";
 
+export const DraftChecklistItemSchema = z.union([
+  z.string().min(1),
+  z.object({
+    title: z.string().min(1),
+    done: z.boolean().optional(),
+  }),
+]);
+
+export type DraftChecklistItem = z.infer<typeof DraftChecklistItemSchema>;
+
+export function normalizeDraftChecklistItem(item: DraftChecklistItem): {
+  title: string;
+  done: boolean;
+} {
+  if (typeof item === "string") {
+    return { title: item.trim(), done: false };
+  }
+  return { title: item.title.trim(), done: Boolean(item.done) };
+}
+
 export const DraftTaskSchema = z.object({
   title: z.string().min(1),
   area_key: z.string().min(1),
@@ -15,7 +35,7 @@ export const DraftTaskSchema = z.object({
   recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().default(null),
   blocker_note: z.string().nullable().default(null),
   notes: z.string().default(""),
-  checklist: z.array(z.string().min(1)).default([]),
+  checklist: z.array(DraftChecklistItemSchema).default([]),
   blocked_by_refs: z.array(z.string().min(1)).default([]),
 });
 
@@ -90,7 +110,7 @@ export const UpdateTaskProposalSchema = z.object({
     defer_until: z.string().nullable().optional(),
     scheduled_at: z.string().nullable().optional(),
     notes: z.string().optional(),
-    add_checklist: z.array(z.string()).optional(),
+    add_checklist: z.array(DraftChecklistItemSchema).optional(),
     add_blocked_by_refs: z.array(z.string().min(1)).optional(),
   }),
 });

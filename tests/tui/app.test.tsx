@@ -380,6 +380,64 @@ describe("tui/App headless rendering & interactions", () => {
       db.close();
     }
   });
+
+  test("TaskCard truncates long meta line before !H without wrapping and renders scheduled_at countdown for meetings", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const proj = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "zephyr-collab",
+      title: "Zephyr Collab",
+    });
+    const meeting = createNode(db, {
+      area_key: "research",
+      parent_id: proj.id,
+      node_type: "task",
+      title: "ZTE 第一期验收",
+      kind: "meet",
+      priority: "high",
+      status: "backlog",
+      scheduled_at: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000 - 3600 * 1000).toISOString(),
+    });
+    addChecklistItem(db, meeting.id, "准备验收 slides", true);
+    addChecklistItem(db, meeting.id, "准备项目介绍", false);
+
+    // Medium 105-col viewport: 3 Area columns where narrow meta line previously collided with !H.
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 105, height: 30, kittyKeyboard: true },
+    );
+
+    try {
+      await setup.renderOnce();
+      const frame = setup.captureCharFrame();
+      // Never wrap 0/!H or 1/!H across !H on a tight medium column
+      expect(frame).not.toMatch(/\/!H/);
+      const metaRow = frame.split("\n").find((line) => line.includes("!H"));
+      expect(metaRow).toBeDefined();
+      expect(metaRow).toContain("[meet]");
+      expect(metaRow).toContain("@zephyr");
+    } finally {
+      await setup.dispose();
+    }
+
+    // Wide 140-col viewport shows scheduled_at countdown (2d) and checklist progress without wrapping !H
+    const wide = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 140, height: 30, kittyKeyboard: true },
+    );
+    try {
+      await wide.renderOnce();
+      const wideFrame = wide.captureCharFrame();
+      expect(wideFrame).toContain("2d");
+      expect(wideFrame).toContain("1/");
+      expect(wideFrame).not.toMatch(/\/!H/);
+    } finally {
+      await wide.dispose();
+      db.close();
+    }
+  });
 });
 
 for (const width of [80, 100, 140]) {

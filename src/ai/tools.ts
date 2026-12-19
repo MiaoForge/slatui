@@ -22,6 +22,7 @@ import {
   resolveProjectRef,
   updateNode,
 } from "../core/repos/nodes.ts";
+import { DraftChecklistItemSchema, normalizeDraftChecklistItem } from "../core/schemas/draft.ts";
 import { buildReport } from "../core/services/report.ts";
 import { formatCountdown, parseConferenceDeadline, parseTimeInput } from "../core/services/time.ts";
 import type {
@@ -76,7 +77,7 @@ export interface StagedTask {
   blocker_note: string | null;
   recurrence: RecurrenceRule | null;
   notes: string;
-  checklist: string[];
+  checklist: Array<{ title: string; done: boolean }>;
   blocked_by_refs: string[];
 }
 
@@ -95,7 +96,7 @@ export interface StagedUpdate {
   defer_until?: string | null;
   scheduled_at?: string | null;
   notes?: string;
-  add_checklist: string[];
+  add_checklist: Array<{ title: string; done: boolean }>;
   add_blocked_by_refs: string[];
 }
 
@@ -408,7 +409,7 @@ export function formatStagedPlanPreview(
       );
     }
     for (const step of t.checklist) {
-      lines.push(`        [ ] ${step}`);
+      lines.push(`        ${step.done ? "[x]" : "[ ]"} ${step.title}`);
     }
     idx += 1;
   }
@@ -476,7 +477,7 @@ export function formatStagedPlanPreview(
       lines.push(`        ${diffs.join(" · ")}`);
     }
     for (const step of u.add_checklist) {
-      lines.push(`        [ ] ${step}`);
+      lines.push(`        ${step.done ? "[x]" : "[ ]"} ${step.title}`);
     }
     idx += 1;
   }
@@ -596,8 +597,7 @@ export function commitStagedPlan(
       undoableCount += 1;
 
       for (const step of t.checklist) {
-        const trimmed = step.trim();
-        if (trimmed) addChecklistItem(db, created.id, trimmed);
+        if (step.title.trim()) addChecklistItem(db, created.id, step.title, step.done);
       }
 
       const normTitle = created.title.trim().toLowerCase();
@@ -657,8 +657,7 @@ export function commitStagedPlan(
       }
 
       for (const step of u.add_checklist) {
-        const trimmed = step.trim();
-        if (trimmed) addChecklistItem(db, target.id, trimmed);
+        if (step.title.trim()) addChecklistItem(db, target.id, step.title, step.done);
       }
 
       if (u.add_blocked_by_refs.length > 0) {
@@ -1337,7 +1336,7 @@ export function buildStagingTool(
               blocker_note: z.string().nullable().optional(),
               recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().optional(),
               notes: z.string().optional(),
-              checklist: z.array(z.string()).optional(),
+              checklist: z.array(DraftChecklistItemSchema).optional(),
               blocked_by_refs: z.array(z.string().min(1)).optional(),
             }),
           )
@@ -1355,7 +1354,7 @@ export function buildStagingTool(
               defer_until: z.string().nullable().optional(),
               scheduled_at: z.string().nullable().optional(),
               notes: z.string().optional(),
-              add_checklist: z.array(z.string()).optional(),
+              add_checklist: z.array(DraftChecklistItemSchema).optional(),
               add_blocked_by_refs: z.array(z.string().min(1)).optional(),
             }),
           )
@@ -1484,7 +1483,9 @@ export function buildStagingTool(
             blocker_note: t.blocker_note?.trim() || null,
             recurrence: (t.recurrence ?? null) as RecurrenceRule | null,
             notes: t.notes?.trim() ?? "",
-            checklist: (t.checklist ?? []).map((s) => s.trim()).filter(Boolean),
+            checklist: (t.checklist ?? [])
+              .map(normalizeDraftChecklistItem)
+              .filter((item) => item.title.length > 0),
             blocked_by_refs: (t.blocked_by_refs ?? []).map((s) => s.trim()).filter(Boolean),
           });
         }
@@ -1500,7 +1501,9 @@ export function buildStagingTool(
             errors.push(deniedMsg);
             continue;
           }
-          const addChecklist = (u.add_checklist ?? []).map((s) => s.trim()).filter(Boolean);
+          const addChecklist = (u.add_checklist ?? [])
+            .map(normalizeDraftChecklistItem)
+            .filter((item) => item.title.length > 0);
           const addBlockedByRefs = (u.add_blocked_by_refs ?? [])
             .map((s) => s.trim())
             .filter(Boolean);

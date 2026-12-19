@@ -40,9 +40,11 @@ export function TaskCard({
 }: TaskCardProps) {
   const statusInfo = STATUS_META[card.status];
   const prio = priorityBadge(card.priority);
-  const due = formatCountdown(card.due_at);
+  const timeInfo = formatCountdown(card.due_at ?? card.scheduled_at);
   const waitingAge = card.status === "waiting" ? formatWaitingDuration(card.waiting_since) : "";
-  const available = Math.max(1, colInnerWidth - Bun.stringWidth(prio.label) - 1);
+  // Subtract card's own border (2) + paddingLeft/Right (2) = 4 cols.
+  const cardInnerWidth = Math.max(10, colInnerWidth - 4);
+  const available = Math.max(1, cardInnerWidth - Bun.stringWidth(prio.label) - 1);
 
   const borderColor = selected ? PALETTE.blue : surfaces.borderMuted;
   const bgColor = selected ? surfaces.selectedCardBg : surfaces.cardBg;
@@ -65,8 +67,8 @@ export function TaskCard({
   }
   if (waitingAge) {
     metaParts.push(`wait:${waitingAge}`);
-  } else if (due.text) {
-    metaParts.push(due.text);
+  } else if (timeInfo.text) {
+    metaParts.push(timeInfo.text);
   }
   // Keep the checklist count intact when the slug or kind is long.
   const progress =
@@ -91,10 +93,10 @@ export function TaskCard({
   const titlePrefix = `${badgeText} #${card.seq_id} `;
   const titleText = truncateDisplay(
     card.title,
-    Math.max(1, colInnerWidth - Bun.stringWidth(titlePrefix)),
+    Math.max(1, cardInnerWidth - Bun.stringWidth(titlePrefix)),
   );
   const metaLine = [truncateDisplay(label, detailsWidth), progress].filter(Boolean).join(" ");
-  const thirdLine = truncateDisplay(thirdParts.join(" · "), colInnerWidth);
+  const thirdLine = truncateDisplay(thirdParts.join(" · "), cardInnerWidth);
 
   return (
     <box
@@ -117,7 +119,7 @@ export function TaskCard({
       </box>
       <box flexDirection="row" justifyContent="space-between" width="100%">
         <text fg={kindColor(config, card.kind)}>{metaLine}</text>
-        <text fg={due.urgency !== "none" ? urgencyColor(due.urgency) : prio.color}>
+        <text fg={timeInfo.urgency !== "none" ? urgencyColor(timeInfo.urgency) : prio.color}>
           {prio.label}
         </text>
       </box>

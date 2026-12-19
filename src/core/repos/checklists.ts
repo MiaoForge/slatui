@@ -42,7 +42,12 @@ export function listChecklists(db: Database, nodeId: string): ChecklistItem[] {
   return rows.map(mapChecklistRow);
 }
 
-export function addChecklistItem(db: Database, nodeId: string, title: string): ChecklistItem {
+export function addChecklistItem(
+  db: Database,
+  nodeId: string,
+  title: string,
+  done = false,
+): ChecklistItem {
   const trimmed = title.trim();
   if (!trimmed) {
     throw new Error("Checklist item title cannot be empty.");
@@ -56,17 +61,18 @@ export function addChecklistItem(db: Database, nodeId: string, title: string): C
   const sortOrder = (maxRow?.max_order ?? 0) + 100;
   const now = new Date().toISOString();
   const id = randomUUID();
+  const doneInt = done ? 1 : 0;
 
   db.prepare(
     `INSERT INTO checklists (id, node_id, title, done, sort_order, created_at, updated_at)
-     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5)`,
-  ).run(id, nodeId, trimmed, sortOrder, now);
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)`,
+  ).run(id, nodeId, trimmed, doneInt, sortOrder, now);
 
   return {
     id,
     node_id: nodeId,
     title: trimmed,
-    done: false,
+    done,
     sort_order: sortOrder,
     created_at: now,
     updated_at: now,

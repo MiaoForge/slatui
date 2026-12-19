@@ -26,6 +26,7 @@ import { acceptInboxDraft, listInboxDrafts } from "../../src/core/repos/inbox.ts
 import {
   archiveNode,
   createNode,
+  getNodeDetail,
   listBoardTasks,
   listProjects,
   moveNodeStatus,
@@ -1559,7 +1560,8 @@ describe("AI workflows & staged write plan", () => {
 
       expect(systems[0]).not.toContain("Zephyr");
       expect(systems[0]).toContain("Proactively call `ask_user`");
-      expect(systems[0]).toContain("张老师");
+      expect(systems[0]).toContain("只建 1 张卡");
+      expect(systems[0]).toContain("绝不编造时刻");
       expect(receivedRequests).toEqual([
         {
           reason: null,
@@ -1571,6 +1573,69 @@ describe("AI workflows & staged write plan", () => {
       expect(turnEvents[0]?.elapsedMs).toBeGreaterThanOrEqual(0);
       expect(turnEvents[1]?.kind).toBe("plan");
       expect(turnEvents[1]?.elapsedMs).toBeGreaterThanOrEqual(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("propose_changes accepts mixed string and { title, done: true } checklist items, previews [x]/[ ], and commits done state", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const config = makeConfig("confirm");
+    let previewCaptured = "";
+    try {
+      const model = new MockLanguageModelV4({
+        doStream: async () =>
+          stageToolStream({
+            create_tasks: [
+              {
+                title: "ZTE 第一期验收",
+                area_key: "research",
+                kind: "meet",
+                priority: "high",
+                status: "waiting",
+                scheduled_at: "2026-12-22",
+                blocker_note: "等待老师审核 slides",
+                notes: "下午，具体时段待定",
+                checklist: [
+                  { title: "准备验收 slides", done: true },
+                  "跟进老师审核 slides",
+                  { title: "准备项目介绍材料", done: false },
+                ],
+              },
+            ],
+          }),
+      });
+
+      const res = await runNaturalLanguageCli(
+        db,
+        config,
+        "22号下午 ZTE 第一期验收，slides 好了等老师审核，还需项目介绍",
+        {
+          isTTY: true,
+          now: new Date("2026-12-19T08:00:00.000Z"),
+          reviewPlan: async (_plan, preview) => {
+            previewCaptured = preview;
+            return { action: "yes" };
+          },
+          modelFactory: () => model,
+        },
+      );
+
+      expect(previewCaptured).toContain("[x] 准备验收 slides");
+      expect(previewCaptured).toContain("[ ] 跟进老师审核 slides");
+      expect(previewCaptured).toContain("[ ] 准备项目介绍材料");
+      expect(res.cancelled).toBe(false);
+
+      const tasks = listBoardTasks(db);
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]?.checklist_done).toBe(1);
+      expect(tasks[0]?.checklist_total).toBe(3);
+      const detail = getNodeDetail(db, tasks[0]?.id as string);
+      expect(detail?.checklists.map((c) => ({ title: c.title, done: c.done }))).toEqual([
+        { title: "准备验收 slides", done: true },
+        { title: "跟进老师审核 slides", done: false },
+        { title: "准备项目介绍材料", done: false },
+      ]);
     } finally {
       db.close();
     }
