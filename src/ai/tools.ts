@@ -41,19 +41,40 @@ export function detectPromptLanguage(text: string): PromptLanguage {
   return /[\u3400-\u9FFF]/.test(text) ? "zh" : "en";
 }
 
+export interface ClarificationOption {
+  label: string;
+  value: string;
+  slotValue?: string;
+}
+
+export interface ClarificationQuestionItem {
+  text: string;
+  slotKey?: string;
+  allowTbd?: boolean;
+  options?: ClarificationOption[];
+}
+
 export interface ClarificationRequest {
   reason: string | null;
   questions: string[];
+  items?: ClarificationQuestionItem[];
 }
 
 export type ClarificationAnswer =
-  { action: "answer"; text: string } | { action: "skip" } | { action: "cancel" };
+  | {
+      action: "answer";
+      text: string;
+      slotAnswers?: Record<string, string>;
+      deterministicOnly?: boolean;
+    }
+  | { action: "skip" }
+  | { action: "cancel" };
 
 export type PlanReviewDecision =
-  | { action: "yes" }
+  | { action: "yes"; plan?: StagedWritePlan }
   | { action: "no" }
-  | { action: "inbox" }
-  | { action: "revise"; feedback: string };
+  | { action: "inbox"; plan?: StagedWritePlan }
+  | { action: "revise"; feedback: string; plan?: StagedWritePlan };
 
 export interface StagedProject {
   slug: string;

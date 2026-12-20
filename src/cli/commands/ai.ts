@@ -12,10 +12,17 @@ import {
 } from "../../ai/tools.ts";
 import { runDailyTriage, runIngest, runNaturalLanguageCli } from "../../ai/workflows.ts";
 import { loadConfig } from "../../config/loader.ts";
-import type { CliWriteMode } from "../../config/schema.ts";
+import type { CliWriteMode, SlatuiConfig } from "../../config/schema.ts";
 import { openDatabase } from "../../core/db.ts";
 import type { InboxSource } from "../../core/repos/inbox.ts";
 import { defaultNotifySendDispatcher } from "../../integrations/notify.ts";
+import {
+  isInteractiveTty,
+  runInteractiveClarification,
+  runInteractiveReviewPlan,
+  type TtyReadable,
+  type TtyWritable,
+} from "../interactive.ts";
 
 function parseExplicitRoute(raw?: string): ExplicitRouteChoice | undefined {
   if (!raw?.trim()) return undefined;
@@ -101,8 +108,19 @@ export async function promptClarification(
     output?: NodeJS.WritableStream;
   } = {},
 ): Promise<ClarificationAnswer> {
-  const inputStream = io.input ?? process.stdin;
-  const outputStream = io.output ?? process.stderr;
+  const inputStream = (io.input ?? process.stdin) as TtyReadable;
+  const outputStream = (io.output ?? process.stderr) as TtyWritable;
+
+  const hasQuickPick = Boolean(
+    request.items?.some((item) => item.options && item.options.length > 0),
+  );
+  if (hasQuickPick && isInteractiveTty(inputStream, outputStream)) {
+    return runInteractiveClarification(request, lang, {
+      input: inputStream,
+      output: outputStream,
+    });
+  }
+
   const rl = createInterface({
     input: inputStream,
     output: outputStream,
@@ -149,18 +167,30 @@ export async function promptClarification(
 }
 
 export async function promptReviewPlan(
-  _plan: StagedWritePlan,
+  plan: StagedWritePlan,
   previewText: string,
   io: {
     input?: NodeJS.ReadableStream;
     output?: NodeJS.WritableStream;
     lang?: PromptLanguage;
+    config?: SlatuiConfig;
+    now?: Date;
   } = {},
 ): Promise<PlanReviewDecision> {
   const lang = io.lang ?? "en";
   const isZh = lang === "zh";
-  const inputStream = io.input ?? process.stdin;
-  const outputStream = io.output ?? process.stderr;
+  const inputStream = (io.input ?? process.stdin) as TtyReadable;
+  const outputStream = (io.output ?? process.stderr) as TtyWritable;
+
+  if (io.config && isInteractiveTty(inputStream, outputStream)) {
+    return runInteractiveReviewPlan(plan, io.config, {
+      input: inputStream,
+      output: outputStream,
+      now: io.now,
+      lang,
+    });
+  }
+
   const rl = createInterface({
     input: inputStream,
     output: outputStream,
@@ -339,7 +369,8 @@ async function executeNaturalLanguage(
           }
         }
       },
-      reviewPlan: (plan, preview) => promptReviewPlan(plan, preview, { lang }),
+      reviewPlan: (plan, preview) =>
+        promptReviewPlan(plan, preview, { lang, config, now: new Date() }),
       onToolCall:
         process.env.SLATUI_TRACE_TOOLS === "1"
           ? (name) => process.stderr.write(`[tool] ${name}\n`)

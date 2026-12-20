@@ -58,11 +58,12 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
     re-asking known/TBD slots, single Enter skips remaining optional slots), and deterministic
     compilation into either a **single Board card + `[x]`/`[ ]` checklist** or an ASCII-previewed
     **Project → Stage → Task tree** (`target_stage_title` supported in Board commit and Inbox).
-  - Unified staged write plan (`propose_changes`) for task updates, interactive bilingual
-    `[Enter/y] Confirm [i] Save to Inbox [n] Cancel` review by default (`cli_write_mode =
-    "confirm"`, direct natural-language revision such as `"expand into a tree"`), read-only
-    `slt ask`, no delete tools, and typo protection so mistyped commands like `slt doctro` never
-    trigger AI.
+  - Unified staged write plan (`propose_changes`) for task updates, inline ANSI interactive
+    clarification quick-picks and plan preview (`↑/↓` navigate, `Space` toggle `[ ]`↔`[x]` /
+    single-select, `d`/`Backspace` exclude or restore items with dimmed strikethrough, `Enter`
+    confirm, `r` or direct typing to revise, `i` save to Inbox, `n`/`Esc` cancel — pure Bun without
+    alt-screen), read-only `slt ask`, no delete tools, and typo protection so mistyped commands like
+    `slt doctro` never trigger AI.
 
 ## Core Stack
 

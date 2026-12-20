@@ -52,9 +52,10 @@
     （`known` | `tbd` | `missing`），由确定性状态机驱动追问（绝不重复追问已确认/待定槽位，直接
     回车一键跳过并标记为待定），并确定性编译为 **单张卡片 + `[x]`/`[ ]` 清单** 或带 ASCII 树形
     预览的 **Project → Stage → Task 项目树**（支持 `target_stage_title` 无损入库与 Inbox）。
-  - 既有任务更新走 `propose_changes` 统一暂存；默认 `cli_write_mode = "confirm"` 双语平实交互
-    审查（支持直接输入修改意见如「展开成树」/「合并成一张卡」），零删除工具；支持只读 `slt ask`
-    与 Typo 防误触（如 `slt doctro` 直接提示修正而不触发 AI）。
+  - 既有任务更新走 `propose_changes` 统一暂存；TTY 下支持内联 ANSI 交互澄清选项与方案预览
+    （`↑/↓` 移动、`Space` 勾选 `[ ]`↔`[x]` 或单选、`d`/`Backspace` 剔除/恢复条目、`Enter` 确认、
+    `r` 或直接打字修订如「展开成树」/「合并成一张卡」、`i` 存收件箱、`n`/`Esc` 取消，无全屏切屏、
+    零 OpenTUI 依赖），零删除工具；支持只读 `slt ask` 与 Typo 防误触。
 
 ## 技术栈
 

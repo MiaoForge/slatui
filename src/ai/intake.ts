@@ -9,6 +9,8 @@ import { parseTimeInput } from "../core/services/time.ts";
 import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
 import { generateStructuredObject } from "./structured.ts";
 import {
+  type ClarificationOption,
+  type ClarificationQuestionItem,
   formatPreviewTime,
   type PromptLanguage,
   type StagedMilestone,
@@ -970,6 +972,235 @@ export function buildIntakeSchemaPrompt(spec: IntakeSpec, lang: PromptLanguage):
       : "- Keep all titles, notes, and checklists strictly in English.",
     "- Do NOT invent clock times, scopes, or extra tasks.",
   ].join("\n");
+}
+
+export function buildClarificationItems(
+  questions: IntakeQuestion[],
+  config: SlatuiConfig,
+  now: Date,
+  lang: PromptLanguage,
+): ClarificationQuestionItem[] {
+  const isZh = lang === "zh";
+
+  const formatLocalYmd = (offsetDays: number): { ymd: string; wd: string } => {
+    const dt = new Date(now);
+    dt.setHours(12, 0, 0, 0);
+    dt.setDate(dt.getDate() + offsetDays);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const d = String(dt.getDate()).padStart(2, "0");
+    const wd = (isZh ? WEEKDAYS_ZH : WEEKDAYS_EN)[dt.getDay()] ?? "";
+    return { ymd: `${y}-${m}-${d}`, wd };
+  };
+
+  const baseSlotName = (slotKey: string): string => {
+    const idx = slotKey.indexOf(":");
+    return idx >= 0 ? slotKey.slice(idx + 1) : slotKey;
+  };
+
+  return questions.map((q) => {
+    const slotName = baseSlotName(q.slotKey);
+    let options: ClarificationOption[] | undefined;
+
+    if (slotName === "area") {
+      options = config.areas.map((area) => ({
+        label: formatAreaHuman(config, area.key, lang),
+        value: area.key,
+        slotValue: area.key,
+      }));
+    } else if (slotName === "date" || slotName === "due_date" || slotName === "deadline") {
+      const today = formatLocalYmd(0);
+      const tmr = formatLocalYmd(1);
+      const in3d = formatLocalYmd(3);
+      const nextWeek = formatLocalYmd(7);
+      const isPlanDeadline = q.slotKey === "plan:deadline";
+      options = [
+        {
+          label: isZh ? `今天 (${today.ymd} ${today.wd})` : `Today (${today.ymd} ${today.wd})`,
+          value: today.ymd,
+          slotValue: today.ymd,
+        },
+        {
+          label: isZh ? `明天 (${tmr.ymd} ${tmr.wd})` : `Tomorrow (${tmr.ymd} ${tmr.wd})`,
+          value: tmr.ymd,
+          slotValue: tmr.ymd,
+        },
+        {
+          label: isZh ? `3天后 (${in3d.ymd} ${in3d.wd})` : `In 3 days (${in3d.ymd} ${in3d.wd})`,
+          value: in3d.ymd,
+          slotValue: in3d.ymd,
+        },
+        {
+          label: isZh
+            ? `下周 (${nextWeek.ymd} ${nextWeek.wd})`
+            : `Next week (${nextWeek.ymd} ${nextWeek.wd})`,
+          value: nextWeek.ymd,
+          slotValue: nextWeek.ymd,
+        },
+        {
+          label: isPlanDeadline ? (isZh ? "无" : "None") : isZh ? "待定" : "TBD",
+          value: "tbd",
+          slotValue: "tbd",
+        },
+      ];
+    } else if (slotName === "time_window") {
+      options = [
+        {
+          label: isZh ? "上午" : "Morning",
+          value: isZh ? "上午" : "morning",
+          slotValue: isZh ? "上午" : "morning",
+        },
+        {
+          label: isZh ? "下午" : "Afternoon",
+          value: isZh ? "下午" : "afternoon",
+          slotValue: isZh ? "下午" : "afternoon",
+        },
+        {
+          label: isZh ? "晚上" : "Evening",
+          value: isZh ? "晚上" : "evening",
+          slotValue: isZh ? "晚上" : "evening",
+        },
+        { label: isZh ? "待定" : "TBD", value: "tbd", slotValue: "tbd" },
+      ];
+    } else if (slotName === "recurrence") {
+      options = [
+        { label: isZh ? "每天" : "Daily", value: "daily", slotValue: "daily" },
+        { label: isZh ? "每周" : "Weekly", value: "weekly", slotValue: "weekly" },
+        { label: isZh ? "每月" : "Monthly", value: "monthly", slotValue: "monthly" },
+        { label: isZh ? "每年" : "Yearly", value: "yearly", slotValue: "yearly" },
+        { label: isZh ? "不重复" : "No repeat", value: "tbd", slotValue: "tbd" },
+      ];
+    }
+
+    return {
+      text: q.text,
+      slotKey: q.slotKey,
+      allowTbd: q.allowTbd,
+      options,
+    };
+  });
+}
+
+export function applyDeterministicSlotAnswers(
+  state: IntakeState,
+  slotAnswers: Record<string, string>,
+  _spec: IntakeSpec,
+): IntakeState {
+  const next = structuredClone(state);
+
+  for (const [slotKey, rawValue] of Object.entries(slotAnswers)) {
+    const slotVal = normalizeWireSlot(rawValue);
+    if (slotKey.startsWith("plan:")) {
+      const planSlot = slotKey.slice("plan:".length);
+      if (!next.project) {
+        next.project = {
+          slug: null,
+          title: MISSING_SLOT,
+          area: MISSING_SLOT,
+          existing_ref: null,
+          deadline: MISSING_SLOT,
+          deadline_venue: null,
+        };
+      }
+      if (planSlot === "area") {
+        next.project.area = slotVal;
+      } else if (planSlot === "deadline") {
+        next.project.deadline = slotVal;
+      } else if (planSlot === "project_title") {
+        next.project.title = slotVal;
+      }
+      continue;
+    }
+
+    const itemMatch = /^item(\d+):(.+)$/.exec(slotKey);
+    if (itemMatch?.[1] && itemMatch[2]) {
+      const idx = Number.parseInt(itemMatch[1], 10);
+      const targetItem = next.items[idx];
+      if (targetItem) {
+        setItemSlotBySpecName(targetItem, itemMatch[2], slotVal);
+      }
+      continue;
+    }
+
+    const firstItem = next.items[0];
+    if (firstItem) {
+      setItemSlotBySpecName(firstItem, slotKey, slotVal);
+    }
+  }
+
+  return next;
+}
+
+export function syncEditedPlanToIntake(
+  intake: IntakeState,
+  editedPlan: StagedWritePlan,
+): IntakeState {
+  const next = structuredClone(intake);
+  next.note = editedPlan.note;
+
+  if (next.shape === "single_card") {
+    const editedTask = editedPlan.create_tasks[0];
+    const primary = next.items[0];
+    if (primary && editedTask) {
+      primary.checklist = editedTask.checklist.map((c) => ({ title: c.title, done: c.done }));
+      next.items = [primary];
+    } else if (!editedTask) {
+      next.items = [];
+    }
+    return next;
+  }
+
+  const remaining = new Map<number, StagedTask>();
+  editedPlan.create_tasks.forEach((task, idx) => {
+    remaining.set(idx, task);
+  });
+  const keptItems: IntakeItem[] = [];
+
+  for (const item of next.items) {
+    const itemTitle = item.slots.title.value?.trim().toLowerCase() ?? "";
+    const itemStage = item.stage_title?.trim().toLowerCase() ?? "";
+    let matchedKey: number | null = null;
+
+    for (const [key, task] of remaining.entries()) {
+      const taskTitle = task.title.trim().toLowerCase();
+      const taskStage = task.target_stage_title?.trim().toLowerCase() ?? "";
+      if (taskTitle === itemTitle && taskStage === itemStage) {
+        matchedKey = key;
+        break;
+      }
+    }
+    if (matchedKey === null) {
+      for (const [key, task] of remaining.entries()) {
+        if (task.title.trim().toLowerCase() === itemTitle) {
+          matchedKey = key;
+          break;
+        }
+      }
+    }
+
+    if (matchedKey !== null) {
+      const matchedTask = remaining.get(matchedKey);
+      remaining.delete(matchedKey);
+      if (matchedTask) {
+        item.checklist = matchedTask.checklist.map((c) => ({ title: c.title, done: c.done }));
+      }
+      keptItems.push(item);
+    }
+  }
+
+  if (keptItems.length > 0) {
+    next.items = keptItems;
+  }
+
+  if (
+    next.project &&
+    hasKnownValue(next.project.deadline) &&
+    editedPlan.create_milestones.length === 0
+  ) {
+    next.project.deadline = TBD_SLOT;
+  }
+
+  return next;
 }
 
 export async function mergeIntakeReply(params: {

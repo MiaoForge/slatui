@@ -611,4 +611,86 @@ describe("Declarative Intake Paradigm Engine", () => {
       db.close();
     }
   });
+
+  test("deterministic quick-pick clarification uses zero extra LLM calls and edited plan commits exact checklist state", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      let streamCalls = 0;
+      let generateCalls = 0;
+      const initialWire: IntakeStateWire = {
+        shape: "single_card",
+        archetype: "event",
+        project: null,
+        items: [
+          {
+            archetype: "event",
+            kind: "meet",
+            title: "导师沟通会",
+            area: null,
+            date: null,
+            time_window: null,
+            checklist: [
+              { title: "整理进度文档", done: false },
+              { title: "冗余步骤", done: false },
+            ],
+          },
+        ],
+      };
+
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          streamCalls += 1;
+          return submitIntakeStream(initialWire);
+        },
+        doGenerate: async () => {
+          generateCalls += 1;
+          throw new Error("deterministic quick-pick must not call LLM merge");
+        },
+      });
+
+      const res = await runNaturalLanguageCli(db, config, "记一个导师沟通会", {
+        isTTY: true,
+        now,
+        modelFactory: () => model,
+        askUser: async (req) => {
+          expect(req.items?.some((i) => i.slotKey === "area" && (i.options?.length ?? 0) > 0)).toBe(
+            true,
+          );
+          return {
+            action: "answer",
+            text: "科研；明天；下午",
+            slotAnswers: {
+              area: "research",
+              date: "2026-12-20",
+              time_window: "下午",
+            },
+            deterministicOnly: true,
+          };
+        },
+        reviewPlan: async (plan) => {
+          // Simulate toggling item 0 to done and excluding item 1
+          const edited = structuredClone(plan);
+          const task = edited.create_tasks[0];
+          if (task) {
+            task.checklist = [{ title: "整理进度文档", done: true }];
+          }
+          return { action: "yes", plan: edited };
+        },
+      });
+
+      expect(streamCalls).toBe(1);
+      expect(generateCalls).toBe(0);
+      expect(res.cancelled).toBe(false);
+      const tasks = listBoardTasks(db);
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]?.area_key).toBe("research");
+      expect(tasks[0]?.notes).toContain("下午");
+      const savedChecklist = listChecklists(db, tasks[0]?.id as string);
+      expect(savedChecklist.map((c) => ({ title: c.title, done: c.done }))).toEqual([
+        { title: "整理进度文档", done: true },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });

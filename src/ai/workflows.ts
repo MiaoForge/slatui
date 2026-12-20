@@ -19,12 +19,15 @@ import {
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
 import {
+  applyDeterministicSlotAnswers,
+  buildClarificationItems,
   buildIntakeSchemaPrompt,
   compileIntakeToStagedPlan,
   evaluateIntakeState,
   type IntakeState,
   mergeIntakeReply,
   resolveSkippedIntakeState,
+  syncEditedPlanToIntake,
 } from "./intake.ts";
 import {
   defaultLanguageModelFactory,
@@ -504,6 +507,7 @@ export async function runNaturalLanguageCli(
       const reply = await options.askUser({
         reason: evaluation.capturedSummary,
         questions: evaluation.questions.map((q) => q.text),
+        items: buildClarificationItems(evaluation.questions, config, now, lang),
       });
       if (reply.action === "cancel") {
         cancelled = true;
@@ -513,6 +517,11 @@ export async function runNaturalLanguageCli(
         currentIntake = resolveSkippedIntakeState(currentIntake, intakeSpec, config);
         activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
         break;
+      }
+
+      if (reply.deterministicOnly && reply.slotAnswers) {
+        currentIntake = applyDeterministicSlotAnswers(currentIntake, reply.slotAnswers, intakeSpec);
+        continue;
       }
 
       options.onClarifyResume?.(false);
@@ -615,10 +624,22 @@ export async function runNaturalLanguageCli(
         const decision = await options.reviewPlan(activePlan, previewText);
 
         if (decision.action === "yes") {
+          const planToCommit = decision.plan ?? activePlan;
+          if (!hasStagedMutations(planToCommit)) {
+            cancelled = true;
+            break;
+          }
+          activePlan = planToCommit;
           recordOutcome(commitStagedPlan(db, config, activePlan, now, lang));
           break;
         }
         if (decision.action === "inbox") {
+          const planToSave = decision.plan ?? activePlan;
+          if (!hasStagedMutations(planToSave)) {
+            cancelled = true;
+            break;
+          }
+          activePlan = planToSave;
           recordOutcome(
             saveStagedPlanToInbox(db, config, activePlan, {
               routeUsed: route.trust,
@@ -639,7 +660,14 @@ export async function runNaturalLanguageCli(
           break;
         }
 
+        if (decision.plan) {
+          activePlan = decision.plan;
+        }
+
         if (currentIntake) {
+          if (decision.plan) {
+            currentIntake = syncEditedPlanToIntake(currentIntake, decision.plan);
+          }
           options.onReviseStart?.(round + 1);
           const reviseStart = Date.now();
           currentIntake = await mergeIntakeReply({
