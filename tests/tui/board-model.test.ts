@@ -3,6 +3,7 @@ import { DEFAULT_AREAS } from "../../src/config/schema.ts";
 import type { BoardTaskItem } from "../../src/core/types.ts";
 import {
   buildAreaBoardColumns,
+  buildAreaDisplayBlocks,
   buildStatusBoardColumns,
   clampSelection,
   getAdjacentStatus,
@@ -41,14 +42,19 @@ function makeCard(overrides: Partial<BoardTaskItem> = {}): BoardTaskItem {
     archived_at: null,
     created_at: "2026-12-19T00:00:00.000Z",
     updated_at: "2026-12-19T00:00:00.000Z",
-    project_id: null,
-    project_slug: null,
-    project_title: null,
-    stage_id: null,
-    stage_title: null,
-    checklist_done: 0,
-    checklist_total: 0,
-    blocker_count: 0,
+    project_id: overrides.project_id ?? null,
+    project_slug: overrides.project_slug ?? null,
+    project_title: overrides.project_title ?? null,
+    stage_id: overrides.stage_id ?? null,
+    stage_title: overrides.stage_title ?? null,
+    stage_sort_order: overrides.stage_sort_order ?? null,
+    project_deadline_at: overrides.project_deadline_at ?? null,
+    project_milestone_label: overrides.project_milestone_label ?? null,
+    project_tasks_done: overrides.project_tasks_done ?? 0,
+    project_tasks_total: overrides.project_tasks_total ?? 0,
+    checklist_done: overrides.checklist_done ?? 0,
+    checklist_total: overrides.checklist_total ?? 0,
+    blocker_count: overrides.blocker_count ?? 0,
   };
 }
 
@@ -118,6 +124,49 @@ describe("tui/state/board-model", () => {
     expect(res?.cards.map((c) => c.seq_id)).toEqual([5, 3, 2, 1]);
     expect(res?.doneCount).toBe(1);
     expect(res?.deferredCount).toBe(2);
+
+    const projectCards: BoardTaskItem[] = [
+      makeCard({
+        seq_id: 10,
+        project_id: "p1",
+        project_slug: "icml-2027",
+        project_title: "ICML 2027",
+        stage_id: "s2",
+        stage_title: "写作阶段",
+        stage_sort_order: 20,
+        project_deadline_at: "2027-01-28T15:59:59.000Z",
+        project_milestone_label: "ICML 2027",
+        project_tasks_done: 1,
+        project_tasks_total: 3,
+      }),
+      makeCard({
+        seq_id: 11,
+        project_id: "p1",
+        project_slug: "icml-2027",
+        project_title: "ICML 2027",
+        stage_id: "s1",
+        stage_title: "实验阶段",
+        stage_sort_order: 10,
+        project_deadline_at: "2027-01-28T15:59:59.000Z",
+        project_milestone_label: "ICML 2027",
+        project_tasks_done: 1,
+        project_tasks_total: 3,
+      }),
+    ];
+    const blocks = buildAreaDisplayBlocks(projectCards);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.kind).toBe("project");
+    if (blocks[0]?.kind === "project") {
+      expect(blocks[0].stages.map((s) => s.stageTitle)).toEqual(["实验阶段", "写作阶段"]);
+      expect(blocks[0].cards.map((c) => c.seq_id)).toEqual([11, 10]);
+      expect(blocks[0].startRowIndex).toBe(0);
+    }
+    const projCols = buildAreaBoardColumns(projectCards, DEFAULT_AREAS, {
+      showDone: false,
+      deferredByArea: {},
+      now,
+    });
+    expect(projCols[0]?.summary).toBe("DDL 41d");
     expect(res?.summary).toContain("2 WIP");
     expect(res?.summary).toContain("1 WAIT");
     expect(res?.summary).toContain("due 2d");

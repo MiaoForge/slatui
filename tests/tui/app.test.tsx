@@ -414,20 +414,24 @@ describe("tui/App headless rendering & interactions", () => {
       const frame = setup.captureCharFrame();
       // Never wrap 0/!H or 1/!H across !H on a tight medium column
       expect(frame).not.toMatch(/\/!H/);
-      const metaRow = frame.split("\n").find((line) => line.includes("!H"));
-      expect(metaRow).toBeDefined();
-      expect(metaRow).toContain("[meet]");
-      expect(metaRow).toContain("@zephyr");
+      expect(frame).toContain("@zephyr");
+      expect(frame).toContain("[meet]");
+      expect(frame).toContain("2d");
+      expect(frame).toContain("!H");
     } finally {
       await setup.dispose();
     }
 
-    // Wide 140-col viewport shows scheduled_at countdown (2d) and checklist progress without wrapping !H
+    // Wide 140-col Status Board renders TaskCard with scheduled_at countdown (2d) and checklist progress (1/2) without wrapping !H
     const wide = await testRender(
       <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
       { width: 140, height: 30, kittyKeyboard: true },
     );
     try {
+      await wide.renderOnce();
+      await act(async () => {
+        wide.mockInput.pressKey("g");
+      });
       await wide.renderOnce();
       const wideFrame = wide.captureCharFrame();
       expect(wideFrame).toContain("2d");
@@ -534,6 +538,149 @@ describe("tui/App headless rendering & interactions", () => {
       await medium.renderOnce();
       const frame = medium.captureCharFrame();
       expect(frame).toContain("1>");
+    } finally {
+      await medium.dispose();
+      db.close();
+    }
+  });
+
+  test("Area Board renders cohesive Project Group Card with DDL, stage counts, row navigation, Space/Enter, and Status inherited DDL + waiting date", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const proj = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "icml-2027",
+      title: "ICML 2027 投稿冲刺",
+    });
+    const expStage = createNode(db, {
+      node_type: "stage",
+      parent_id: proj.id,
+      title: "实验阶段",
+      sort_order: 10,
+    });
+    const writeStage = createNode(db, {
+      node_type: "stage",
+      parent_id: proj.id,
+      title: "写作阶段",
+      sort_order: 20,
+    });
+    const t1 = createNode(db, {
+      node_type: "task",
+      parent_id: expStage.id,
+      title: "跑消融实验与显存对比",
+      kind: "exp",
+      priority: "high",
+      status: "backlog",
+      sort_order: 10,
+    });
+    createNode(db, {
+      node_type: "task",
+      parent_id: expStage.id,
+      title: "整理基线复现表格",
+      kind: "exp",
+      priority: "med",
+      status: "backlog",
+      sort_order: 20,
+    });
+    createNode(db, {
+      node_type: "task",
+      parent_id: writeStage.id,
+      title: "完善 Method 章节",
+      kind: "paper",
+      priority: "high",
+      status: "backlog",
+      sort_order: 10,
+    });
+    const t4 = createNode(db, {
+      node_type: "task",
+      parent_id: writeStage.id,
+      title: "重绘系统架构图并校对",
+      kind: "paper",
+      priority: "med",
+      status: "backlog",
+      sort_order: 20,
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "导师组会确认投稿方向",
+      kind: "meet",
+      status: "waiting",
+      blocker_note: "等待导师确认时间",
+      scheduled_at: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    const ddlDate = new Date(Date.now() + 40 * 24 * 60 * 60 * 1000 - 3600 * 1000).toISOString();
+    db.prepare(
+      `INSERT INTO milestones (id, area_key, project_id, venue, phase, label, deadline_at, timezone, source, locked, status, created_at, updated_at)
+       VALUES ('ms-icml', 'research', ?1, 'ICML 2027', 'full', 'Full Paper', ?2, 'AoE', 'conference', 0, 'upcoming', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z')`,
+    ).run(proj.id, ddlDate);
+
+    // Wide 160x34 check
+    const wide = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 160, height: 34, kittyKeyboard: true },
+    );
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await wide.renderOnce();
+      };
+      await wide.renderOnce();
+      let frame = wide.captureCharFrame();
+      // Cohesive project group card content & header DDL summary
+      expect(frame).toContain("◆ @icml-2027");
+      expect(frame).toContain("0/4");
+      expect(frame).toContain("DDL ICML 2027 ·");
+      expect(frame).toContain("▸ 实验阶段 (0/2)");
+      expect(frame).toContain("▸ 写作阶段 (0/2)");
+      expect(frame).toContain("due 2d");
+      expect(frame).not.toContain("4 active");
+      // Waiting meeting card keeps BOTH its meeting date/countdown AND wait:
+      expect(frame).toContain("wait:");
+      expect(frame).toContain("2d");
+      // Zero wrapped orphan ellipsis inside cards
+      expect(frame.split("\n").filter((l) => /[│┃]\s+…/.test(l))).toHaveLength(0);
+
+      // Navigate into project card: row 0 is waiting meeting, row 1 is t1 (expStage)
+      await step(() => wide.mockInput.pressKey("k"));
+      await step(() => wide.mockInput.pressEnter());
+      frame = wide.captureCharFrame();
+      expect(frame).toContain(`#${t1.seq_id}`);
+      expect(frame).toContain("跑消融实验与显存对比");
+      await step(() => wide.mockInput.pressEscape());
+
+      // Cycle t1 status backlog -> in_progress -> waiting -> done via Space and confirm 1/4!
+      await step(() => wide.mockInput.pressKey(" "));
+      await step(() => wide.mockInput.pressKey(" "));
+      await step(() => wide.mockInput.pressKey(" "));
+      frame = wide.captureCharFrame();
+      expect(getNodeById(db, t1.id)?.status).toBe("done");
+      expect(frame).toContain("1/4");
+
+      // Switch to Status Board (g) -> project cards show inherited `◆` project deadline
+      await step(() => wide.mockInput.pressKey("g"));
+      frame = wide.captureCharFrame();
+      expect(frame).toContain("◆");
+      expect(frame).toContain(`#${t4.seq_id}`);
+      expect(frame).toContain("40d");
+    } finally {
+      await wide.dispose();
+    }
+
+    // Medium 112x30 check: zero CJK wrapping & compact DDL shown
+    const medium = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 112, height: 30, kittyKeyboard: true },
+    );
+    try {
+      await medium.renderOnce();
+      const medFrame = medium.captureCharFrame();
+      expect(medFrame).toContain("◆ @icml-2027");
+      expect(medFrame).toContain("DDL ");
+      expect(medFrame.split("\n").filter((l) => /[│┃]\s+…/.test(l))).toHaveLength(0);
     } finally {
       await medium.dispose();
       db.close();

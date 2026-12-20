@@ -2898,6 +2898,16 @@ export function App({
     if (matchesKeySpec(key, keymap.step_status) && focusedCard) {
       const nextStatus = getNextCycleStatus(focusedCard.status);
       const result = moveNodeStatus(db, focusedCard.id, nextStatus);
+      const pos = locateTaskOnBoard(focusedCard.id, {
+        groupMode,
+        scope,
+        showDone: showDoneInArea,
+        showDeferred,
+      });
+      if (pos) {
+        setFocusedCol(pos.col);
+        setFocusedRow(pos.row);
+      }
       bump();
       showToast(
         result.spawnedNode

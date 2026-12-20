@@ -1,5 +1,5 @@
 import type { SlatuiConfig } from "../../config/schema.ts";
-import { formatCountdown, formatWaitingDuration } from "../../core/services/time.ts";
+import { formatShortDeadline, formatWaitingDuration } from "../../core/services/time.ts";
 import type { BoardGroupMode, BoardLayoutMode, BoardTaskItem } from "../../core/types.ts";
 import { truncateDisplay } from "../state/board-model.ts";
 import {
@@ -21,6 +21,7 @@ export interface TaskCardProps {
   colInnerWidth: number;
   config: SlatuiConfig;
   surfaces: ThemeSurfaces;
+  now?: Date;
 }
 
 function buildMiniProgressBar(done: number, total: number, barWidth = 4): string {
@@ -37,11 +38,26 @@ export function TaskCard({
   colInnerWidth,
   config,
   surfaces,
+  now = new Date(),
 }: TaskCardProps) {
   const statusInfo = STATUS_META[card.status];
   const prio = priorityBadge(card.priority);
-  const timeInfo = formatCountdown(card.due_at ?? card.scheduled_at);
-  const waitingAge = card.status === "waiting" ? formatWaitingDuration(card.waiting_since) : "";
+  const ownTimeFull = formatShortDeadline(card.due_at ?? card.scheduled_at, now, {
+    compact: layoutMode !== "wide",
+  });
+  const ownTimeCompact = formatShortDeadline(card.due_at ?? card.scheduled_at, now, {
+    compact: true,
+  });
+  const inheritedDdl =
+    !ownTimeFull.text && card.project_deadline_at
+      ? formatShortDeadline(card.project_deadline_at, now, {
+          compact: layoutMode !== "wide",
+        })
+      : { text: "", urgency: "none" as const };
+  const activeUrgency = ownTimeFull.urgency !== "none" ? ownTimeFull.urgency : inheritedDdl.urgency;
+
+  const waitingAge =
+    card.status === "waiting" ? formatWaitingDuration(card.waiting_since, now) : "";
   // Subtract card's own border (2) + paddingLeft/Right (2) = 4 cols.
   const cardInnerWidth = Math.max(10, colInnerWidth - 4);
   const available = Math.max(1, cardInnerWidth - Bun.stringWidth(prio.label) - 1);
@@ -53,76 +69,127 @@ export function TaskCard({
     groupMode === "status" ? `[${areaShort(config, card.area_key)}]` : statusInfo.icon;
   const badgeFg = groupMode === "status" ? areaColor(config, card.area_key) : statusInfo.color;
 
-  const checklistLabel =
+  const checklistLabelFull =
     card.checklist_total > 0
       ? layoutMode === "wide"
         ? `${card.checklist_done}/${card.checklist_total} ${buildMiniProgressBar(card.checklist_done, card.checklist_total)}`
         : `${card.checklist_done}/${card.checklist_total}`
       : "";
+  const checklistLabelCompact =
+    card.checklist_total > 0 ? `${card.checklist_done}/${card.checklist_total}` : "";
 
-  const metaParts: string[] = [];
-  metaParts.push(`[${card.kind}]`);
-  if (card.project_slug) {
-    metaParts.push(`@${card.project_slug}`);
-  }
-  if (waitingAge) {
-    metaParts.push(`wait:${waitingAge}`);
-  } else if (timeInfo.text) {
-    metaParts.push(timeInfo.text);
-  }
-  // Keep the checklist count intact when the slug or kind is long.
-  const progress =
-    Bun.stringWidth(checklistLabel) < available
-      ? checklistLabel
-      : card.checklist_total
-        ? `${card.checklist_done}/${card.checklist_total}`
-        : "";
-  const detailsWidth = available - (progress ? Bun.stringWidth(progress) + 1 : 0);
-  const detailed = metaParts.join(" · ");
-  const label = Bun.stringWidth(detailed) <= detailsWidth ? detailed : metaParts.join(" ");
+  const available = Math.max(1, cardInnerWidth - Bun.stringWidth(prio.label) - 1);
+  void available;
+  const inheritedToken = inheritedDdl.text ? `◆ ${inheritedDdl.text}` : "";
+  const inheritedWidth = inheritedToken ? Bun.stringWidth(inheritedToken) + 1 : 0;
 
-  const showThirdLine =
-    layoutMode === "wide" &&
-    Boolean(card.external_ref || card.stage_title || card.blocker_note || card.blocker_count > 0);
   const thirdParts: string[] = [];
   if (card.stage_title) thirdParts.push(card.stage_title);
   if (card.external_ref) thirdParts.push(card.external_ref);
   if (card.blocker_count > 0) thirdParts.push(`blk:${card.blocker_count}`);
   if (card.blocker_note) thirdParts.push(`Blocked: ${card.blocker_note}`);
+  const hasStructuredThird = thirdParts.length > 0;
+  const notesSnippet =
+    !hasStructuredThird && card.notes.trim() ? card.notes.replace(/\s+/g, " ").trim() : "";
+  const showThirdLine = layoutMode === "wide" && (hasStructuredThird || Boolean(notesSnippet));
 
   const titlePrefixWidth = Bun.stringWidth(badgeText) + 1 + Bun.stringWidth(`#${card.seq_id}`) + 1;
   // Reserve 1 extra col on CJK titles so double-width boundaries never wrap onto a second/blank row.
   const titleText = truncateDisplay(card.title, Math.max(4, cardInnerWidth - titlePrefixWidth - 1));
   const prioWidth = prio.label ? Bun.stringWidth(prio.label) + 1 : 0;
-  const metaMaxWidth = Math.max(4, cardInnerWidth - prioWidth);
-  const rawMetaFull = metaParts.join(" · ");
-  const compactChecklistLabel =
-    card.checklist_total > 0 ? `${card.checklist_done}/${card.checklist_total}` : "";
-  const buildMetaParts = (slugOverride: string | null, checklistOverride: string): string[] => {
+  const metaMaxWidth = Math.max(4, cardInnerWidth - prioWidth - inheritedWidth);
+
+  const buildMetaParts = (opts: {
+    slug: string | null;
+    timeText: string;
+    includeWait: boolean;
+    checklist: string;
+  }): string[] => {
     const parts = [`[${card.kind}]`];
-    if (slugOverride) parts.push(`@${slugOverride}`);
-    if (waitingAge) parts.push(`wait:${waitingAge}`);
-    else if (timeInfo.text) parts.push(timeInfo.text);
-    if (checklistOverride) parts.push(checklistOverride);
+    if (opts.slug) parts.push(`@${opts.slug}`);
+    if (opts.timeText) parts.push(opts.timeText);
+    if (opts.includeWait && waitingAge) parts.push(`wait:${waitingAge}`);
+    if (card.recurrence) parts.push(`+${card.recurrence}`);
+    if (opts.checklist) parts.push(opts.checklist);
     return parts;
   };
-  let rawMeta = rawMetaFull;
-  if (Bun.stringWidth(rawMeta) > metaMaxWidth) {
-    rawMeta = buildMetaParts(card.project_slug, compactChecklistLabel).join(" · ");
+
+  // Preserve readable date & waiting context first; degrade gracefully if a narrow column overflows.
+  const ownCountdownOnly = ownTimeCompact.text.includes(" · ")
+    ? (ownTimeCompact.text.split(" · ")[1] ?? ownTimeCompact.text)
+    : ownTimeCompact.text;
+  const candidates: string[] = [
+    buildMetaParts({
+      slug: card.project_slug,
+      timeText: ownTimeFull.text,
+      includeWait: true,
+      checklist: checklistLabelFull,
+    }).join(" · "),
+    buildMetaParts({
+      slug: card.project_slug,
+      timeText: ownTimeCompact.text,
+      includeWait: true,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+    buildMetaParts({
+      slug: card.project_slug,
+      timeText: ownCountdownOnly,
+      includeWait: true,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+    buildMetaParts({
+      slug: null,
+      timeText: ownTimeCompact.text,
+      includeWait: true,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+    buildMetaParts({
+      slug: null,
+      timeText: ownCountdownOnly,
+      includeWait: true,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+  ];
+
+  let rawMeta = candidates[0] ?? "";
+  let matched = false;
+  for (const cand of candidates) {
+    if (Bun.stringWidth(cand) <= metaMaxWidth) {
+      rawMeta = cand;
+      matched = true;
+      break;
+    }
+    rawMeta = cand;
   }
-  if (Bun.stringWidth(rawMeta) > metaMaxWidth && card.project_slug) {
-    const overflow = Bun.stringWidth(rawMeta) - metaMaxWidth;
+
+  if (!matched && card.project_slug) {
+    const countdownCand = buildMetaParts({
+      slug: card.project_slug,
+      timeText: ownCountdownOnly,
+      includeWait: layoutMode === "wide" || !ownCountdownOnly,
+      checklist: checklistLabelCompact,
+    }).join(" · ");
+    const overflow = Bun.stringWidth(countdownCand) - metaMaxWidth;
     const maxSlugWidth = Bun.stringWidth(card.project_slug) - overflow;
     if (maxSlugWidth >= 6) {
       const shortSlug = truncateDisplay(card.project_slug, maxSlugWidth);
-      const shortened = buildMetaParts(shortSlug, compactChecklistLabel).join(" · ");
+      const shortened = buildMetaParts({
+        slug: shortSlug,
+        timeText: ownCountdownOnly,
+        includeWait: layoutMode === "wide" || !ownCountdownOnly,
+        checklist: checklistLabelCompact,
+      }).join(" · ");
       if (Bun.stringWidth(shortened) <= metaMaxWidth) {
         rawMeta = shortened;
       }
     }
   }
+
   const metaLine = truncateDisplay(rawMeta, metaMaxWidth);
-  const thirdLine = truncateDisplay(thirdParts.join(" · "), Math.max(4, cardInnerWidth - 1));
+  const thirdLine = truncateDisplay(
+    hasStructuredThird ? thirdParts.join(" · ") : notesSnippet,
+    Math.max(4, cardInnerWidth - 1),
+  );
 
   return (
     <box
@@ -148,17 +215,26 @@ export function TaskCard({
         </box>
       </box>
       <box flexDirection="row" justifyContent="space-between" width="100%">
-        <text fg={kindColor(config, card.kind)} flexShrink={1}>
-          {metaLine}
-        </text>
+        <box flexDirection="row" gap={1} flexShrink={1}>
+          <text fg={kindColor(config, card.kind)} flexShrink={1}>
+            {metaLine}
+          </text>
+          {inheritedToken ? (
+            <text fg={urgencyColor(inheritedDdl.urgency)} flexShrink={0}>
+              {inheritedToken}
+            </text>
+          ) : null}
+        </box>
         <text
-          fg={timeInfo.urgency !== "none" ? urgencyColor(timeInfo.urgency) : prio.color}
+          fg={activeUrgency !== "none" ? urgencyColor(activeUrgency) : prio.color}
           flexShrink={0}
         >
           {prio.label}
         </text>
       </box>
-      {showThirdLine ? <text fg={PALETTE.subtext0}>{thirdLine}</text> : null}
+      {showThirdLine ? (
+        <text fg={hasStructuredThird ? PALETTE.subtext0 : PALETTE.overlay1}>{thirdLine}</text>
+      ) : null}
     </box>
   );
 }

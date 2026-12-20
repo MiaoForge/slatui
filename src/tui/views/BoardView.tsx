@@ -1,5 +1,6 @@
 import type { SlatuiConfig } from "../../config/schema.ts";
 import type { BoardGroupMode, BoardLayoutMode } from "../../core/types.ts";
+import { ProjectGroupCard } from "../components/ProjectGroupCard.tsx";
 import { TaskCard } from "../components/TaskCard.tsx";
 import { type BoardColumn, getVisibleColumnWindow, truncateDisplay } from "../state/board-model.ts";
 import type { RadarAgendaItem } from "../state/radar-model.ts";
@@ -169,6 +170,35 @@ export function BoardView({
                 {col.cards.length === 0 ? (
                   intro ? null : (
                     <text fg={PALETTE.overlay0}>No visible tasks</text>
+                  )
+                ) : groupMode === "area" && col.blocks ? (
+                  col.blocks.map((block) =>
+                    block.kind === "project" ? (
+                      <ProjectGroupCard
+                        key={`proj:${block.projectId}`}
+                        block={block}
+                        isColFocused={isColFocused}
+                        focusedRow={focusedRow}
+                        captureOpen={captureOpen}
+                        layoutMode={layoutMode}
+                        colInnerWidth={perColWidth}
+                        config={config}
+                        surfaces={surfaces}
+                      />
+                    ) : (
+                      <TaskCard
+                        key={block.card.id}
+                        card={block.card}
+                        selected={
+                          isColFocused && block.startRowIndex === focusedRow && !captureOpen
+                        }
+                        groupMode={groupMode}
+                        layoutMode={layoutMode}
+                        colInnerWidth={perColWidth}
+                        config={config}
+                        surfaces={surfaces}
+                      />
+                    ),
                   )
                 ) : (
                   col.cards.map((card, cardIdx) => (

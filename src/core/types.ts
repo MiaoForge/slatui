@@ -63,6 +63,11 @@ export interface BoardTaskItem extends NodeRecord {
   project_title: string | null;
   stage_id: string | null;
   stage_title: string | null;
+  stage_sort_order: number | null;
+  project_deadline_at: string | null;
+  project_milestone_label: string | null;
+  project_tasks_done: number;
+  project_tasks_total: number;
   checklist_done: number;
   checklist_total: number;
   blocker_count: number;

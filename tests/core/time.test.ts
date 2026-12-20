@@ -3,6 +3,7 @@ import {
   advanceByRecurrence,
   formatCountdown,
   formatLocalDateTime,
+  formatShortDeadline,
   formatWaitingDuration,
   parseConferenceDeadline,
   parseTimeInput,
@@ -82,6 +83,35 @@ describe("core/services/time", () => {
 
     const formatted = formatLocalDateTime("2026-12-19T02:30:00.000Z");
     expect(formatted).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+
+  test("formatShortDeadline handles same-year, cross-year, 23:59 sentinel, and compact modes", () => {
+    const now = new Date(2026, 11, 19, 12, 0, 0, 0);
+    const sameYearTimed = new Date(2026, 11, 21, 14, 30, 0, 0).toISOString();
+    const sameYearDateOnly = new Date(2026, 11, 23, 23, 59, 0, 0).toISOString();
+    const nextYearDateOnly = new Date(2027, 0, 28, 23, 59, 0, 0).toISOString();
+
+    expect(formatShortDeadline(null, now)).toEqual({ text: "", urgency: "none" });
+    expect(formatShortDeadline(sameYearTimed, now)).toEqual({
+      text: "12-21 14:30 (3d)",
+      urgency: "warning",
+    });
+    expect(formatShortDeadline(sameYearTimed, now, { compact: true })).toEqual({
+      text: "12-21 · 3d",
+      urgency: "warning",
+    });
+    expect(formatShortDeadline(sameYearDateOnly, now)).toEqual({
+      text: "12-23 (5d)",
+      urgency: "warning",
+    });
+    expect(formatShortDeadline(nextYearDateOnly, now)).toEqual({
+      text: "2027-01-28 (41d)",
+      urgency: "normal",
+    });
+    expect(formatShortDeadline(nextYearDateOnly, now, { compact: true })).toEqual({
+      text: "01-28 · 41d",
+      urgency: "normal",
+    });
   });
 
   test("advances recurrence rules with month-end and leap-year clamping", () => {

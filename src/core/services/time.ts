@@ -192,6 +192,36 @@ export function formatLocalDateTime(iso: string): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
+export function formatShortDeadline(
+  iso: string | null | undefined,
+  now: Date = new Date(),
+  options: { compact?: boolean } = {},
+): { text: string; urgency: CountdownInfo["urgency"] } {
+  if (!iso) {
+    return { text: "", urgency: "none" };
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { text: "", urgency: "none" };
+  }
+  const cd = formatCountdown(iso, now);
+  if (!cd.text) {
+    return { text: "", urgency: "none" };
+  }
+
+  const mmdd = `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  if (options.compact) {
+    return { text: `${mmdd} · ${cd.text}`, urgency: cd.urgency };
+  }
+
+  const datePart =
+    date.getFullYear() === now.getFullYear() ? mmdd : `${date.getFullYear()}-${mmdd}`;
+  const hh = date.getHours();
+  const mm = date.getMinutes();
+  const timePart = hh === 23 && mm === 59 ? "" : ` ${pad2(hh)}:${pad2(mm)}`;
+  return { text: `${datePart}${timePart} (${cd.text})`, urgency: cd.urgency };
+}
+
 function daysInUtcMonth(year: number, monthIndex: number): number {
   return new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
 }

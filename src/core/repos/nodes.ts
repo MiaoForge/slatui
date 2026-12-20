@@ -1162,13 +1162,72 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
         node_type: NodeType;
         slug: string | null;
         title: string;
+        sort_order: number;
       },
       []
     >(
-      "SELECT id, parent_id, node_type, slug, title FROM nodes WHERE node_type IN ('project', 'stage')",
+      "SELECT id, parent_id, node_type, slug, title, sort_order FROM nodes WHERE node_type IN ('project', 'stage')",
     )
     .all();
   const containerMap = new Map(containerRows.map((c) => [c.id, c]));
+
+  const resolveEnclosingProjectId = (parentId: string | null): string | null => {
+    let current = parentId;
+    const seen = new Set<string>();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const container = containerMap.get(current);
+      if (!container) return null;
+      if (container.node_type === "project") return container.id;
+      current = container.parent_id;
+    }
+    return null;
+  };
+
+  // Batch-load earliest upcoming milestone per project.
+  const milestoneRows = db
+    .query<
+      {
+        project_id: string;
+        venue: string;
+        label: string;
+        phase: string;
+        deadline_at: string;
+      },
+      []
+    >(
+      `SELECT project_id, venue, label, phase, deadline_at
+       FROM milestones
+       WHERE project_id IS NOT NULL AND status = 'upcoming'
+       ORDER BY deadline_at ASC`,
+    )
+    .all();
+  const projectMilestoneMap = new Map<string, { deadline_at: string; label: string }>();
+  for (const ms of milestoneRows) {
+    if (!projectMilestoneMap.has(ms.project_id)) {
+      projectMilestoneMap.set(ms.project_id, {
+        deadline_at: ms.deadline_at,
+        label: ms.venue.trim() || ms.label.trim() || ms.phase,
+      });
+    }
+  }
+
+  // Batch-compute total & done non-archived task counts per project so counts stay accurate
+  // even when done tasks are hidden or filtered out of the visible Board query.
+  const projectTaskRows = db
+    .query<{ parent_id: string | null; status: NodeStatus }, []>(
+      "SELECT parent_id, status FROM nodes WHERE node_type = 'task' AND archived_at IS NULL",
+    )
+    .all();
+  const projectProgressMap = new Map<string, { done: number; total: number }>();
+  for (const tr of projectTaskRows) {
+    const pid = resolveEnclosingProjectId(tr.parent_id);
+    if (!pid) continue;
+    const entry = projectProgressMap.get(pid) ?? { done: 0, total: 0 };
+    entry.total += 1;
+    if (tr.status === "done") entry.done += 1;
+    projectProgressMap.set(pid, entry);
+  }
 
   const checklistRows = db
     .query<{ node_id: string; total: number; done: number | null }, string[]>(
@@ -1202,6 +1261,7 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
     let projectTitle: string | null = null;
     let stageId: string | null = null;
     let stageTitle: string | null = null;
+    let stageSortOrder: number | null = null;
 
     let currentParentId = node.parent_id;
     const seen = new Set<string>();
@@ -1214,6 +1274,7 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
       if (container.node_type === "stage" && stageId === null) {
         stageId = container.id;
         stageTitle = container.title;
+        stageSortOrder = container.sort_order;
       } else if (container.node_type === "project" && projectId === null) {
         projectId = container.id;
         projectSlug = container.slug;
@@ -1222,6 +1283,8 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
       currentParentId = container.parent_id;
     }
 
+    const projMs = projectId ? projectMilestoneMap.get(projectId) : undefined;
+    const projProgress = projectId ? projectProgressMap.get(projectId) : undefined;
     const progress = checklistMap.get(node.id) ?? { done: 0, total: 0 };
     const blockerCount = blockerMap.get(node.id) ?? 0;
 
@@ -1232,6 +1295,11 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
       project_title: projectTitle,
       stage_id: stageId,
       stage_title: stageTitle,
+      stage_sort_order: stageSortOrder,
+      project_deadline_at: projMs?.deadline_at ?? null,
+      project_milestone_label: projMs?.label ?? null,
+      project_tasks_done: projProgress?.done ?? 0,
+      project_tasks_total: projProgress?.total ?? 0,
       checklist_done: progress.done,
       checklist_total: progress.total,
       blocker_count: blockerCount,

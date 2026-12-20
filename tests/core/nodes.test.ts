@@ -299,6 +299,66 @@ describe("core/repos/nodes", () => {
     }
   });
 
+  test("listBoardTasks populates project milestone deadline, task progress counts, and stage_sort_order", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const proj = createNode(db, {
+        area_key: "research",
+        node_type: "project",
+        slug: "icml-2027",
+        title: "ICML 2027",
+      });
+      const stageExp = createNode(db, {
+        node_type: "stage",
+        parent_id: proj.id,
+        title: "实验阶段",
+        sort_order: 10,
+      });
+      const stageWrite = createNode(db, {
+        node_type: "stage",
+        parent_id: proj.id,
+        title: "写作阶段",
+        sort_order: 20,
+      });
+      createNode(db, {
+        node_type: "task",
+        parent_id: stageExp.id,
+        title: "完成消融实验",
+        kind: "exp",
+        status: "done",
+      });
+      createNode(db, {
+        node_type: "task",
+        parent_id: stageWrite.id,
+        title: "完善 Method 章节",
+        kind: "paper",
+        status: "backlog",
+      });
+      db.prepare(
+        `INSERT INTO milestones (id, area_key, project_id, venue, phase, label, deadline_at, timezone, source, locked, status, created_at, updated_at)
+         VALUES
+           ('ms-early', 'research', ?1, 'ICML 2027', 'full', 'Full Paper', '2027-01-28T15:59:59.000Z', 'AoE', 'conference', 0, 'upcoming', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+           ('ms-late', 'research', ?1, 'ICML 2027', 'rebuttal', 'Rebuttal', '2027-03-20T15:59:59.000Z', 'AoE', 'conference', 0, 'upcoming', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z')`,
+      ).run(proj.id);
+
+      const backlogOnly = listBoardTasks(db, { status: "backlog" });
+      expect(backlogOnly).toHaveLength(1);
+      expect(backlogOnly[0]?.stage_sort_order).toBe(20);
+      expect(backlogOnly[0]?.project_deadline_at).toBe("2027-01-28T15:59:59.000Z");
+      expect(backlogOnly[0]?.project_milestone_label).toBe("ICML 2027");
+      expect(backlogOnly[0]?.project_tasks_done).toBe(1);
+      expect(backlogOnly[0]?.project_tasks_total).toBe(2);
+
+      const allTasks = listBoardTasks(db);
+      const expTask = allTasks.find((t) => t.title === "完成消融实验");
+      expect(expTask?.stage_sort_order).toBe(10);
+      expect(expTask?.project_tasks_done).toBe(1);
+      expect(expTask?.project_tasks_total).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
   test("resolveNodeRef and resolveProjectRef strip leading @ on slugs", () => {
     const db = openDatabase({ dbPath: ":memory:" });
     try {

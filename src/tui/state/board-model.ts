@@ -23,12 +23,42 @@ const PRIORITY_RANK: Record<NodePriority, number> = {
   low: 3,
 };
 
+export interface ProjectStageGroup {
+  stageId: string | null;
+  stageTitle: string | null;
+  stageSortOrder: number | null;
+  tasks: BoardTaskItem[];
+  doneCount: number;
+  totalCount: number;
+}
+
+export type AreaDisplayBlock =
+  | {
+      kind: "card";
+      card: BoardTaskItem;
+      startRowIndex: number;
+    }
+  | {
+      kind: "project";
+      projectId: string;
+      projectSlug: string | null;
+      projectTitle: string;
+      deadlineAt: string | null;
+      milestoneLabel: string | null;
+      tasksDone: number;
+      tasksTotal: number;
+      stages: ProjectStageGroup[];
+      cards: BoardTaskItem[];
+      startRowIndex: number;
+    };
+
 export interface BoardColumn {
   key: string;
   label: string;
   short: string;
   color: string;
   cards: BoardTaskItem[];
+  blocks?: AreaDisplayBlock[];
   activeCount: number;
   doneCount: number;
   deferredCount: number;
@@ -108,18 +138,159 @@ export function compareCardsCommon(a: BoardTaskItem, b: BoardTaskItem): number {
   return a.seq_id - b.seq_id;
 }
 
+function earliestTimestamp(values: ReadonlyArray<string | null | undefined>): string | null {
+  let best: string | null = null;
+  for (const val of values) {
+    if (!val) continue;
+    if (!best || val.localeCompare(best) < 0) {
+      best = val;
+    }
+  }
+  return best;
+}
+
+export function buildAreaDisplayBlocks(cards: readonly BoardTaskItem[]): AreaDisplayBlock[] {
+  const standalone: BoardTaskItem[] = [];
+  const byProject = new Map<string, BoardTaskItem[]>();
+
+  for (const card of cards) {
+    if (card.project_id === null) {
+      standalone.push(card);
+    } else {
+      const list = byProject.get(card.project_id) ?? [];
+      list.push(card);
+      byProject.set(card.project_id, list);
+    }
+  }
+
+  const rawBlocks: AreaDisplayBlock[] = [];
+
+  for (const card of standalone) {
+    rawBlocks.push({
+      kind: "card",
+      card,
+      startRowIndex: 0,
+    });
+  }
+
+  for (const [projectId, projectCards] of byProject.entries()) {
+    const first = projectCards[0];
+    if (!first) continue;
+
+    const byStage = new Map<string, BoardTaskItem[]>();
+    for (const card of projectCards) {
+      const key = card.stage_id ?? "__unstaged__";
+      const list = byStage.get(key) ?? [];
+      list.push(card);
+      byStage.set(key, list);
+    }
+
+    const stages: ProjectStageGroup[] = Array.from(byStage.entries())
+      .map(([key, stageTasks]) => {
+        const sortedTasks = [...stageTasks].sort(
+          (a, b) => a.sort_order - b.sort_order || a.seq_id - b.seq_id,
+        );
+        const sample = sortedTasks[0];
+        const doneCount = sortedTasks.filter((t) => t.status === "done").length;
+        return {
+          stageId: key === "__unstaged__" ? null : key,
+          stageTitle: key === "__unstaged__" ? null : (sample?.stage_title ?? null),
+          stageSortOrder: key === "__unstaged__" ? null : (sample?.stage_sort_order ?? null),
+          tasks: sortedTasks,
+          doneCount,
+          totalCount: sortedTasks.length,
+        };
+      })
+      .sort((a, b) => {
+        if (a.stageId === null && b.stageId !== null) return 1;
+        if (a.stageId !== null && b.stageId === null) return -1;
+        const orderA = a.stageSortOrder ?? Number.MAX_SAFE_INTEGER;
+        const orderB = b.stageSortOrder ?? Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderA - orderB;
+        return (a.stageTitle ?? "").localeCompare(b.stageTitle ?? "");
+      });
+
+    const orderedCards = stages.flatMap((s) => s.tasks);
+
+    rawBlocks.push({
+      kind: "project",
+      projectId,
+      projectSlug: first.project_slug,
+      projectTitle: first.project_title ?? first.project_slug ?? "Project",
+      deadlineAt: earliestTimestamp(projectCards.map((c) => c.project_deadline_at)),
+      milestoneLabel: first.project_milestone_label,
+      tasksDone: first.project_tasks_done,
+      tasksTotal: first.project_tasks_total,
+      stages,
+      cards: orderedCards,
+      startRowIndex: 0,
+    });
+  }
+
+  const blockStats = (block: AreaDisplayBlock) => {
+    const items = block.kind === "card" ? [block.card] : block.cards;
+    let bestStatus = Number.MAX_SAFE_INTEGER;
+    let bestPriority = Number.MAX_SAFE_INTEGER;
+    let earliestEffDeadline: string | null = null;
+    let earliestSeqId = Number.MAX_SAFE_INTEGER;
+
+    for (const item of items) {
+      bestStatus = Math.min(bestStatus, AREA_STATUS_RANK[item.status]);
+      bestPriority = Math.min(bestPriority, PRIORITY_RANK[item.priority]);
+      earliestSeqId = Math.min(earliestSeqId, item.seq_id);
+      const eff = item.due_at ?? item.scheduled_at ?? item.project_deadline_at;
+      if (eff && (!earliestEffDeadline || eff.localeCompare(earliestEffDeadline) < 0)) {
+        earliestEffDeadline = eff;
+      }
+    }
+
+    return { bestStatus, bestPriority, earliestEffDeadline, earliestSeqId };
+  };
+
+  rawBlocks.sort((a, b) => {
+    const sa = blockStats(a);
+    const sb = blockStats(b);
+    if (sa.bestStatus !== sb.bestStatus) return sa.bestStatus - sb.bestStatus;
+    if (sa.bestPriority !== sb.bestPriority) return sa.bestPriority - sb.bestPriority;
+    if (sa.earliestEffDeadline && sb.earliestEffDeadline) {
+      const diff = sa.earliestEffDeadline.localeCompare(sb.earliestEffDeadline);
+      if (diff !== 0) return diff;
+    } else if (sa.earliestEffDeadline && !sb.earliestEffDeadline) {
+      return -1;
+    } else if (!sa.earliestEffDeadline && sb.earliestEffDeadline) {
+      return 1;
+    }
+    return sa.earliestSeqId - sb.earliestSeqId;
+  });
+
+  let cursor = 0;
+  return rawBlocks.map((block) => {
+    const startRowIndex = cursor;
+    cursor += block.kind === "card" ? 1 : block.cards.length;
+    return { ...block, startRowIndex };
+  });
+}
+
 function summarizeAreaColumn(activeCards: readonly BoardTaskItem[], now: Date): string {
   let wip = 0;
   let waiting = 0;
   let urgent = 0;
-  let earliestDue: string | null = null;
+  let earliestTaskDate: string | null = null;
+  let earliestProjectDdl: string | null = null;
 
   for (const card of activeCards) {
     if (card.status === "in_progress") wip += 1;
     if (card.status === "waiting") waiting += 1;
     if (card.priority === "urgent") urgent += 1;
-    if (card.due_at && (!earliestDue || card.due_at.localeCompare(earliestDue) < 0)) {
-      earliestDue = card.due_at;
+    const taskDate = card.due_at ?? card.scheduled_at;
+    if (taskDate && (!earliestTaskDate || taskDate.localeCompare(earliestTaskDate) < 0)) {
+      earliestTaskDate = taskDate;
+    }
+    if (
+      card.project_deadline_at &&
+      (!earliestProjectDdl || card.project_deadline_at.localeCompare(earliestProjectDdl) < 0)
+    ) {
+      earliestProjectDdl = card.project_deadline_at;
     }
   }
 
@@ -127,12 +298,19 @@ function summarizeAreaColumn(activeCards: readonly BoardTaskItem[], now: Date): 
   if (wip > 0) parts.push(`${wip} WIP`);
   if (waiting > 0) parts.push(`${waiting} WAIT`);
   if (urgent > 0) parts.push(`${urgent} !!`);
-  if (earliestDue) {
-    const cd = formatCountdown(earliestDue, now);
+
+  if (earliestProjectDdl && (!earliestTaskDate || earliestProjectDdl < earliestTaskDate)) {
+    const cd = formatCountdown(earliestProjectDdl, now);
+    if (cd.text) {
+      parts.push(`DDL ${cd.text}`);
+    }
+  } else if (earliestTaskDate) {
+    const cd = formatCountdown(earliestTaskDate, now);
     if (cd.text) {
       parts.push(`due ${cd.text}`);
     }
   }
+
   return parts.length > 0 ? parts.join(" · ") : `${activeCards.length} active`;
 }
 
@@ -189,6 +367,10 @@ export function buildAreaBoardColumns(
       .sort(compareCardsForArea);
     const doneCards = groupCards.filter((card) => card.status === "done").sort(compareCardsCommon);
     const visibleCards = options.showDone ? [...activeCards, ...doneCards] : activeCards;
+    const blocks = buildAreaDisplayBlocks(visibleCards);
+    const orderedCards = blocks.flatMap((block) =>
+      block.kind === "card" ? [block.card] : block.cards,
+    );
     const deferredCount = options.deferredByArea[area.key] ?? 0;
 
     return {
@@ -196,7 +378,8 @@ export function buildAreaBoardColumns(
       label: area.label,
       short: area.short,
       color: area.color,
-      cards: visibleCards,
+      cards: orderedCards,
+      blocks,
       activeCount: activeCards.length,
       doneCount: doneCards.length,
       deferredCount,
