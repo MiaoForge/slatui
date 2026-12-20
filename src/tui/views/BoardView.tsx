@@ -47,12 +47,13 @@ export function BoardView({
   const visibleColumns = columns.slice(windowInfo.startIndex, windowInfo.endIndex);
   const sideRailCols =
     layoutMode === "medium"
-      ? (windowInfo.hiddenLeft > 0 ? 4 : 0) + (windowInfo.hiddenRight > 0 ? 4 : 0)
+      ? (windowInfo.hiddenLeft > 0 ? 5 : 0) + (windowInfo.hiddenRight > 0 ? 5 : 0)
       : 0;
   const usableWidth = Math.max(24, width - sideRailCols - 2);
-  // Deduct inter-column gaps, then each column's border and horizontal padding.
-  const count = Math.max(1, visibleColumns.length);
-  const perColWidth = Math.max(8, Math.floor((usableWidth - count + 1) / count) - 4);
+  const colGaps = Math.max(0, visibleColumns.length - 1);
+  const colOuterWidth = Math.floor((usableWidth - colGaps) / Math.max(1, visibleColumns.length));
+  // Each column box has border (2) + paddingLeft/Right (2) + scrollbox scrollbar (1) = 5 cols chrome.
+  const perColWidth = Math.max(12, colOuterWidth - 5);
   const intro = isFirstBoard && !captureOpen;
   const visibleTasks = columns.flatMap((col) => col.cards).filter((c) => c.status !== "done");
   const visibleIds = new Set(visibleTasks.map((t) => t.id));
@@ -112,7 +113,7 @@ export function BoardView({
       <box flexDirection="row" flexGrow={1} width="100%" gap={1}>
         {layoutMode === "medium" && windowInfo.hiddenLeft > 0 ? (
           <box
-            width={3}
+            width={4}
             border
             borderStyle="single"
             borderColor={surfaces.borderMuted}
@@ -198,7 +199,7 @@ export function BoardView({
 
         {layoutMode === "medium" && windowInfo.hiddenRight > 0 ? (
           <box
-            width={3}
+            width={4}
             border
             borderStyle="single"
             borderColor={surfaces.borderMuted}

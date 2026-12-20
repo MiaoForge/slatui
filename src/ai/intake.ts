@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LanguageModel } from "ai";
 import { z } from "zod";
 import type { IntakeSpec } from "../config/intake.ts";
-import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
+import type { SlatuiConfig } from "../config/schema.ts";
 import { getNodeBySlug, resolveProjectRef } from "../core/repos/nodes.ts";
 import { DraftChecklistItemSchema, normalizeDraftChecklistItem } from "../core/schemas/draft.ts";
 import { parseTimeInput } from "../core/services/time.ts";
@@ -13,6 +13,7 @@ import {
   type ClarificationQuestionItem,
   formatPreviewTime,
   type PromptLanguage,
+  resolveAreaConfigByAlias,
   type StagedMilestone,
   type StagedProject,
   type StagedTask,
@@ -101,11 +102,23 @@ export const IntakeChecklistWireItemSchema = z.object({
 export const IntakeItemWireSchema = z.object({
   archetype: z.enum(["event", "deliverable", "chore"]),
   stage_title: z.string().nullable().optional(),
-  kind: z.string().nullable().optional(),
+  kind: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Task kind matching the area: research='paper'|'exp'|'read'|'meet'|'review'|'code'|'doc'; oss='code'|'pr'|'bug'|'review'|'release'|'doc'|'meet'; life='errand'|'finance'|'health'|'trip'|'meet'.",
+    ),
   priority: z.enum(["low", "med", "high", "urgent"]).nullable().optional(),
   status: z.enum(["backlog", "in_progress", "waiting"]).nullable().optional(),
   title: z.string().nullable().optional(),
-  area: z.string().nullable().optional(),
+  area: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Area key: 'research' (科研) | 'oss' (开源) | 'life' (生活), or null if unmentioned.",
+    ),
   date: z.string().nullable().optional(),
   time_window: z.string().nullable().optional(),
   location_or_format: z.string().nullable().optional(),
@@ -129,7 +142,13 @@ export const IntakeProjectWireSchema = z.object({
       "Short meaningful lowercase ASCII kebab-case slug like 'cvpr-2027' or 'zephyr-collab' whenever creating a project.",
     ),
   title: z.string().nullable().optional(),
-  area: z.string().nullable().optional(),
+  area: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Area key: 'research' (科研) | 'oss' (开源) | 'life' (生活), or null if unmentioned.",
+    ),
   existing_ref: z.string().nullable().optional(),
   deadline: z.string().nullable().optional(),
   deadline_venue: z.string().nullable().optional(),
@@ -334,7 +353,7 @@ function getItemSlotBySpecName(item: IntakeItem, slotName: string): SlotValue | 
 }
 
 function formatAreaHuman(config: SlatuiConfig, areaKey: string, lang: PromptLanguage): string {
-  const matched = getAreaConfig(config, areaKey);
+  const matched = resolveAreaConfigByAlias(config, areaKey);
   if (lang === "zh") {
     return AREA_LABEL_ZH[(matched?.key ?? areaKey).toLowerCase()] ?? matched?.label ?? areaKey;
   }
@@ -625,7 +644,89 @@ export function resolveSkippedIntakeState(
 function normalizeAreaKey(config: SlatuiConfig, raw?: string | null): string {
   const trimmed = raw?.trim();
   if (!trimmed) return config.general.default_area;
-  return getAreaConfig(config, trimmed)?.key ?? config.general.default_area;
+  return resolveAreaConfigByAlias(config, trimmed)?.key ?? config.general.default_area;
+}
+
+const KIND_KEYWORD_RULES: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
+  { kind: "pr", pattern: /\bpr\s*#?\d+\b|合入\s*pr|合并\s*pr|提交\s*pr/i },
+  { kind: "release", pattern: /发版|\brelease\b|\btag\b|\bchangelog\b/i },
+  { kind: "doc", pattern: /\breleasenote\b|\breadme\b|文档/i },
+  {
+    kind: "bug",
+    pattern: /\bissue\s*#?\d*\b|内存泄漏|报错|截断|超时|\bbug\b|ci\s*挂|ci\s*失败|修一下/i,
+  },
+  { kind: "health", pattern: /洗牙|体检|医院|口腔|看病/i },
+  { kind: "finance", pattern: /房租|电费|水费|账单|报销/i },
+  { kind: "trip", pattern: /高铁|机票|出差|回老家|行程/i },
+  { kind: "paper", pattern: /写作|\bmethod\b|论文|架构图|\brebuttal\b|摘要|终稿/i },
+  { kind: "read", pattern: /调研|精读|文献|\bpaper\s+reading\b/i },
+];
+
+const STRONG_NON_MEET_KINDS = new Set(["health", "finance", "trip"]);
+
+function inferKindFromText(haystack: string): string | null {
+  for (const rule of KIND_KEYWORD_RULES) {
+    if (rule.pattern.test(haystack)) return rule.kind;
+  }
+  return null;
+}
+
+function resolveDefaultKindForArea(
+  archetype: IntakeItem["archetype"],
+  resolvedArea: string,
+  spec: IntakeSpec,
+): string {
+  if (archetype === "event") return "meet";
+  if (archetype === "chore") return "errand";
+  if (archetype === "deliverable") {
+    if (resolvedArea === "oss") return "code";
+    if (resolvedArea === "life") return "errand";
+    return "exp";
+  }
+  return spec.archetypes[archetype]?.default_kind ?? "misc";
+}
+
+export function resolveItemKind(
+  item: Pick<IntakeItem, "archetype" | "kind" | "stage_title" | "slots">,
+  resolvedArea: string,
+  spec: IntakeSpec,
+): string {
+  const rawKind = item.kind.trim().toLowerCase();
+  const haystack = [
+    item.slots.title.value ?? "",
+    item.stage_title ?? "",
+    item.slots.external_ref.value ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const keywordKind = haystack ? inferKindFromText(haystack) : null;
+
+  if (!rawKind || rawKind === "misc") {
+    return keywordKind ?? resolveDefaultKindForArea(item.archetype, resolvedArea, spec);
+  }
+
+  if (rawKind === "exp") {
+    if (keywordKind) return keywordKind;
+    if (resolvedArea === "oss" || resolvedArea === "life") {
+      return resolveDefaultKindForArea(item.archetype, resolvedArea, spec);
+    }
+    return rawKind;
+  }
+
+  if (rawKind === "meet" && keywordKind && STRONG_NON_MEET_KINDS.has(keywordKind)) {
+    return keywordKind;
+  }
+
+  return rawKind;
+}
+
+export function stripRedundantStagePrefix(title: string, stageTitle: string | null): string {
+  const cleanTitle = title.trim();
+  const cleanStage = stageTitle?.trim();
+  if (!cleanTitle || !cleanStage) return cleanTitle;
+  const escaped = cleanStage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const stripped = cleanTitle.replace(new RegExp(`^${escaped}[:：\\-—\\s]+`, "i"), "").trim();
+  return stripped.length > 0 ? stripped : cleanTitle;
 }
 
 function buildAsciiSlug(raw: string): string {
@@ -743,9 +844,6 @@ function compileItemToStagedTask(
   forcedAreaKey: string | null,
   allowStageTitle: boolean,
 ): StagedTask {
-  const archDefaultKind = spec.archetypes[item.archetype]?.default_kind ?? "misc";
-  const kind = item.kind.trim() && item.kind !== "misc" ? item.kind.trim() : archDefaultKind;
-
   let targetProjectRef: string | null = forcedProjectRef;
   const archetypeDefaultArea =
     spec.archetypes[item.archetype]?.default_area ?? config.general.default_area;
@@ -762,6 +860,8 @@ function compileItemToStagedTask(
       resolvedArea = proj.area_key;
     }
   }
+
+  const kind = resolveItemKind(item, resolvedArea, spec);
 
   const { iso, extraNotes } = resolveDateAndNotes(item, now, lang);
   const isEvent = item.archetype === "event" || kind === "meet";
@@ -788,17 +888,19 @@ function compileItemToStagedTask(
       ? item.slots.external_ref.value.trim()
       : null;
 
-  const title = hasKnownValue(item.slots.title)
+  const targetStageTitle = allowStageTitle ? item.stage_title?.trim() || null : null;
+  const rawTitle = hasKnownValue(item.slots.title)
     ? (item.slots.title.value?.trim() ?? "")
     : lang === "zh"
       ? "未命名任务"
       : "Untitled task";
+  const title = stripRedundantStagePrefix(rawTitle, targetStageTitle);
 
   return {
     title,
     area_key: resolvedArea,
     target_project_ref: targetProjectRef,
-    target_stage_title: allowStageTitle ? item.stage_title?.trim() || null : null,
+    target_stage_title: targetStageTitle,
     kind,
     priority: item.priority as NodePriority,
     status,
@@ -965,7 +1067,15 @@ export function buildIntakeSchemaPrompt(spec: IntakeSpec, lang: PromptLanguage):
     "Flat Wire 3-State Slot rules (STRICT — put all slot fields directly on each item, NO nested `slots` object):",
     "- Set each field to: a concrete string if explicitly stated by the user (`known`), `'tbd'` if the user explicitly says uncertain / TBD / none (`tbd`), or `null` if unmentioned (`missing` — NEVER guess or fabricate!).",
     "- `date` is strictly `YYYY-MM-DD` (DATE ONLY, never clock time). Put exact `HH:mm` or human window (`上午`/`下午`/`morning`/`afternoon`) in `time_window`.",
-    "- Shape selection: `single_card` for 1 event / 1 deliverable / 1 chore (all prep/review steps go inside `checklist`, with `done: true` for finished steps and `blocker` for waiting); `tree` for >=2 distinct subtasks sharing one project/goal (populate `project` with a short meaningful lowercase ASCII kebab-case `slug` like `'cvpr-2027'`, and optional `stage_title` per subtask); `standalone_list` for >=2 genuinely unrelated items.",
+    "- Area selection: GitHub / PR / Issue / 开源项目 / Open Source belong to `oss`; papers / experiments / group meetings belong to `research`; bills / medical / errands / travel belong to `life`. Use exact key `'research' | 'oss' | 'life'`.",
+    "- Valid `kind` values by area:",
+    "  - `research`: `paper` (写作/论文/画图/Rebuttal/投稿), `exp` (实验/消融/复现/基准), `read` (调研/文献/精读), `meet` (会议/组会/答辩/验收), `review` (审稿/评审), `code`, `doc`",
+    "  - `oss`: `code` (开发/单测/重构), `pr` (PR 合入/提交), `bug` (修复/报错/内存泄漏/CI 失败/Issue), `review` (PR review), `release` (发版/tag/CHANGELOG), `doc` (README/文档/releasenote), `meet` (社区会议)",
+    "  - `life`: `errand` (日常事务/快递/换证), `finance` (房租/电费/账单), `health` (洗牙/体检/医院/看病), `trip` (出行/车票/回老家), `meet` (聚餐/约会)",
+    "- Shape & Stage granularity rules:",
+    "  - Single event / single deliverable (no stages) -> `shape = 'single_card'` + micro-steps inside `checklist` (with `done: true` for finished steps and `blocker` for waiting).",
+    "  - Multi-stage project (`shape = 'tree'` with `stage_title`) -> populate `project` with a short meaningful lowercase ASCII kebab-case `slug` like `'cvpr-2027'`. Each concrete deliverable listed inside a stage (e.g. `实验阶段（A、B）`) MUST be its own separate Task item under that `stage_title` — NEVER collapse an entire stage into 1 redundant summary card! NEVER prefix a task `title` with its `stage_title` (like `'实验阶段：'` or `'写作阶段：'`).",
+    "  - >=2 genuinely unrelated items -> `shape = 'standalone_list'`.",
     "- Do NOT repeat slot info (`area`, `date`, `time_window`, `location_or_format`, `blocker`) inside `notes` — keep `notes` strictly for extra context not captured by slots.",
     isZh
       ? "- 在中文模式下，`note` 和 `notes` 中严禁出现英文领域键名（`research` / `oss` / `life`），请使用「科研 / 开源 / 生活」。"
@@ -1225,7 +1335,8 @@ export async function mergeIntakeReply(params: {
     "- Use flat 3-state slot encoding on each item: concrete string if known, `'tbd'` if user explicitly says unknown/TBD/skip/none, `null` if still unmentioned.",
     "- Keep `date` strictly `YYYY-MM-DD` (date-only). Put explicit `HH:mm` or human window (`下午`/`morning`) in `time_window`.",
     "- Do NOT repeat slot info (`area`, `date`, `time_window`, `location_or_format`, `blocker`) inside `notes` — keep `notes` strictly for extra context.",
-    "- If the user asks to expand into a project tree (e.g. '展开成项目树' / 'split into a tree'), set `shape = 'tree'`, populate `project` (with a short lowercase ASCII kebab-case `slug`) and optional `stage_title` on items.",
+    "- If the user asks to expand into a project tree (e.g. '展开成项目树' / 'split into a tree'), set `shape = 'tree'`, populate `project` (with a short lowercase ASCII kebab-case `slug`) and optional `stage_title` on items. Keep each concrete deliverable inside a stage as its own separate item (never collapse a stage into 1 summary card, and never prefix `title` with `stage_title`).",
+    "- Pick exact `area` (`'research' | 'oss' | 'life'`; GitHub/PR/Issue/开源项目 -> `'oss'`) and area-appropriate `kind` (`research`: paper/exp/read/meet/review/code/doc; `oss`: code/pr/bug/review/release/doc/meet; `life`: errand/finance/health/trip/meet).",
     "- If the user asks to merge into a single card (e.g. '合并成一张卡' / 'merge into one card'), set `shape = 'single_card'` and combine steps into `checklist`.",
     "- Keep completed prep steps marked `{ title, done: true }` in `checklist`.",
     isZh

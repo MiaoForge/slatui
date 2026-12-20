@@ -156,6 +156,7 @@ function renderInspector(item: TreeItem | undefined, innerWidth: number, config:
   }
 
   const statusMeta = STATUS_META[node.status];
+  const scheduledCd = formatCountdown(node.scheduled_at);
   const dueCd = formatCountdown(node.due_at);
   return (
     <box flexDirection="column" gap={1}>
@@ -173,9 +174,22 @@ function renderInspector(item: TreeItem | undefined, innerWidth: number, config:
           {truncateDisplay(`Ref: ${node.external_ref}`, innerWidth)}
         </text>
       ) : null}
+      {node.scheduled_at ? (
+        <text fg={urgencyColor(scheduledCd.urgency)}>
+          {truncateDisplay(
+            `At: ${formatLocalDateTime(node.scheduled_at)} (${scheduledCd.text})`,
+            innerWidth,
+          )}
+        </text>
+      ) : null}
       {node.due_at ? (
         <text fg={urgencyColor(dueCd.urgency)}>
           {truncateDisplay(`Due: ${formatLocalDateTime(node.due_at)} (${dueCd.text})`, innerWidth)}
+        </text>
+      ) : null}
+      {node.recurrence ? (
+        <text fg={PALETTE.subtext1}>
+          {truncateDisplay(`Repeat: +${node.recurrence}`, innerWidth)}
         </text>
       ) : null}
       {node.defer_until ? (
@@ -219,7 +233,8 @@ export function TreeView({
   const usableWidth = Math.max(30, width - 4);
   const treePanelWidth = showInspector ? Math.floor(usableWidth * 0.65) : usableWidth;
   const inspectorWidth = showInspector ? usableWidth - treePanelWidth - 1 : 0;
-  const treeInnerWidth = Math.max(20, treePanelWidth - 4);
+  // Border (2) + padding (2) + scrollbox scrollbar (1) + CJK boundary margin (1) = 6 cols.
+  const treeInnerWidth = Math.max(18, treePanelWidth - 6);
   const inspectorInnerWidth = Math.max(16, inspectorWidth - 4);
   const selectedRow = rows[selectedIndex];
 

@@ -90,13 +90,39 @@ export function TaskCard({
   if (card.blocker_count > 0) thirdParts.push(`blk:${card.blocker_count}`);
   if (card.blocker_note) thirdParts.push(`Blocked: ${card.blocker_note}`);
 
-  const titlePrefix = `${badgeText} #${card.seq_id} `;
-  const titleText = truncateDisplay(
-    card.title,
-    Math.max(1, cardInnerWidth - Bun.stringWidth(titlePrefix)),
-  );
-  const metaLine = [truncateDisplay(label, detailsWidth), progress].filter(Boolean).join(" ");
-  const thirdLine = truncateDisplay(thirdParts.join(" · "), cardInnerWidth);
+  const titlePrefixWidth = Bun.stringWidth(badgeText) + 1 + Bun.stringWidth(`#${card.seq_id}`) + 1;
+  // Reserve 1 extra col on CJK titles so double-width boundaries never wrap onto a second/blank row.
+  const titleText = truncateDisplay(card.title, Math.max(4, cardInnerWidth - titlePrefixWidth - 1));
+  const prioWidth = prio.label ? Bun.stringWidth(prio.label) + 1 : 0;
+  const metaMaxWidth = Math.max(4, cardInnerWidth - prioWidth);
+  const rawMetaFull = metaParts.join(" · ");
+  const compactChecklistLabel =
+    card.checklist_total > 0 ? `${card.checklist_done}/${card.checklist_total}` : "";
+  const buildMetaParts = (slugOverride: string | null, checklistOverride: string): string[] => {
+    const parts = [`[${card.kind}]`];
+    if (slugOverride) parts.push(`@${slugOverride}`);
+    if (waitingAge) parts.push(`wait:${waitingAge}`);
+    else if (timeInfo.text) parts.push(timeInfo.text);
+    if (checklistOverride) parts.push(checklistOverride);
+    return parts;
+  };
+  let rawMeta = rawMetaFull;
+  if (Bun.stringWidth(rawMeta) > metaMaxWidth) {
+    rawMeta = buildMetaParts(card.project_slug, compactChecklistLabel).join(" · ");
+  }
+  if (Bun.stringWidth(rawMeta) > metaMaxWidth && card.project_slug) {
+    const overflow = Bun.stringWidth(rawMeta) - metaMaxWidth;
+    const maxSlugWidth = Bun.stringWidth(card.project_slug) - overflow;
+    if (maxSlugWidth >= 6) {
+      const shortSlug = truncateDisplay(card.project_slug, maxSlugWidth);
+      const shortened = buildMetaParts(shortSlug, compactChecklistLabel).join(" · ");
+      if (Bun.stringWidth(shortened) <= metaMaxWidth) {
+        rawMeta = shortened;
+      }
+    }
+  }
+  const metaLine = truncateDisplay(rawMeta, metaMaxWidth);
+  const thirdLine = truncateDisplay(thirdParts.join(" · "), Math.max(4, cardInnerWidth - 1));
 
   return (
     <box
@@ -111,15 +137,24 @@ export function TaskCard({
       paddingRight={1}
     >
       <box flexDirection="row" justifyContent="space-between" width="100%">
-        <box flexDirection="row" gap={1}>
-          <text fg={badgeFg}>{badgeText}</text>
-          <text fg={PALETTE.overlay1}>{`#${card.seq_id}`}</text>
-          <text fg={card.status === "done" ? PALETTE.overlay1 : PALETTE.text}>{titleText}</text>
+        <box flexDirection="row" gap={1} flexGrow={1}>
+          <text fg={badgeFg} flexShrink={0}>
+            {badgeText}
+          </text>
+          <text fg={PALETTE.overlay1} flexShrink={0}>{`#${card.seq_id}`}</text>
+          <text fg={card.status === "done" ? PALETTE.overlay1 : PALETTE.text} flexShrink={1}>
+            {titleText}
+          </text>
         </box>
       </box>
       <box flexDirection="row" justifyContent="space-between" width="100%">
-        <text fg={kindColor(config, card.kind)}>{metaLine}</text>
-        <text fg={timeInfo.urgency !== "none" ? urgencyColor(timeInfo.urgency) : prio.color}>
+        <text fg={kindColor(config, card.kind)} flexShrink={1}>
+          {metaLine}
+        </text>
+        <text
+          fg={timeInfo.urgency !== "none" ? urgencyColor(timeInfo.urgency) : prio.color}
+          flexShrink={0}
+        >
           {prio.label}
         </text>
       </box>

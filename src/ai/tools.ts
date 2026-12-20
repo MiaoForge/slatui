@@ -166,10 +166,39 @@ export function mergeStagedPlans(
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const AREA_ALIAS_MAP: Record<string, string> = {
+  research: "research",
+  res: "research",
+  科研: "research",
+  学术: "research",
+  论文: "research",
+  科研项目: "research",
+  oss: "oss",
+  "open source": "oss",
+  opensource: "oss",
+  开源: "oss",
+  开源项目: "oss",
+  开源工程: "oss",
+  life: "life",
+  personal: "life",
+  生活: "life",
+  日常: "life",
+  个人: "life",
+};
+
+export function resolveAreaAliasKey(raw: string): string {
+  const normalized = raw.trim().toLowerCase();
+  return AREA_ALIAS_MAP[normalized] ?? raw.trim();
+}
+
+export function resolveAreaConfigByAlias(config: SlatuiConfig, raw: string) {
+  return getAreaConfig(config, raw) ?? getAreaConfig(config, resolveAreaAliasKey(raw));
+}
+
 function normalizeAreaKey(config: SlatuiConfig, raw?: string | null): string {
   const trimmed = raw?.trim();
   if (!trimmed) return config.general.default_area;
-  return getAreaConfig(config, trimmed)?.key ?? trimmed;
+  return resolveAreaConfigByAlias(config, trimmed)?.key ?? resolveAreaAliasKey(trimmed);
 }
 
 function page<T>(rows: T[], input: { offset?: number; limit?: number }) {
@@ -1164,7 +1193,8 @@ export function buildReadTools(
           scopeNodeId = proj.id;
         }
         const areaKey = input.area_key?.trim()
-          ? (getAreaConfig(config, input.area_key.trim())?.key ?? input.area_key.trim())
+          ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
+            resolveAreaAliasKey(input.area_key.trim()))
           : undefined;
         const rows = listBoardTasks(db, {
           areaKey,
@@ -1296,7 +1326,8 @@ export function buildReadTools(
       }),
       execute: async (input) => {
         const areaKey = input.area_key?.trim()
-          ? (getAreaConfig(config, input.area_key.trim())?.key ?? input.area_key.trim())
+          ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
+            resolveAreaAliasKey(input.area_key.trim()))
           : undefined;
         const maxMs =
           input.within_days !== undefined ? now.getTime() + input.within_days * DAY_MS : null;
@@ -1411,7 +1442,8 @@ export function buildReadTools(
         const days = input.days ?? 7;
         const horizonMs = now.getTime() + days * DAY_MS;
         const areaKey = input.area_key?.trim()
-          ? (getAreaConfig(config, input.area_key.trim())?.key ?? input.area_key.trim())
+          ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
+            resolveAreaAliasKey(input.area_key.trim()))
           : undefined;
         const tasks = listBoardTasks(db, { areaKey, includeDeferred: true, nowIso })
           .filter(scope.node)

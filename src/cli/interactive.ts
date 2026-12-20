@@ -763,6 +763,17 @@ function formatExcludedLine(indent: string, isFocused: boolean, body: string): s
     : `${indent}  ${styleExcluded(body)}`;
 }
 
+function formatTreeLine(isFocused: boolean, treePrefix: string, body: string): string {
+  return isFocused
+    ? `${ANSI.bold}${ANSI.cyan}❯ ${ANSI.reset}${treePrefix}${ANSI.bold}${body}${ANSI.reset}`
+    : `  ${treePrefix}${body}`;
+}
+
+function formatTreeExcludedLine(isFocused: boolean, treePrefix: string, body: string): string {
+  const gutter = isFocused ? `${ANSI.cyan}❯ ${ANSI.reset}` : "  ";
+  return `${gutter}${treePrefix}${styleExcluded(body)}`;
+}
+
 export function renderReviewLines(
   state: ReviewState,
   config: SlatuiConfig,
@@ -855,17 +866,19 @@ export function renderReviewLines(
       );
     }
     if (meta.length > 0) {
-      lines.push(`${ANSI.dim}${indent}${meta.join(" · ")}${ANSI.reset}`);
+      lines.push(`${ANSI.dim}${useTree ? "  " : ""}${indent}${meta.join(" · ")}${ANSI.reset}`);
     }
     if (t.blocker_note?.trim()) {
       lines.push(
-        `${ANSI.dim}${indent}${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}${ANSI.reset}`,
+        `${ANSI.dim}${useTree ? "  " : ""}${indent}${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}${ANSI.reset}`,
       );
     }
     if (t.notes.trim()) {
       const compact = t.notes.replace(/\s+/g, " ").trim();
       const short = compact.length > 100 ? `${compact.slice(0, 99)}…` : compact;
-      lines.push(`${ANSI.dim}${indent}${isZh ? "备注" : "notes"}: ${short}${ANSI.reset}`);
+      lines.push(
+        `${ANSI.dim}${useTree ? "  " : ""}${indent}${isZh ? "备注" : "notes"}: ${short}${ANSI.reset}`,
+      );
     }
     t.checklist.forEach((step, ci) => {
       const cKey = `cc:${taskIdx}:${ci}`;
@@ -873,11 +886,22 @@ export function renderReviewLines(
       const isExcluded = excludedKeys.has(cKey) || parentExcluded;
       if (isExcluded) {
         const suffix = excludedKeys.has(cKey) ? (isZh ? " (已剔除)" : " (excluded)") : "";
-        lines.push(formatExcludedLine(indent, isFocused, `[-] ${step.title}${suffix}`));
+        const body = `[-] ${step.title}${suffix}`;
+        lines.push(
+          useTree
+            ? formatTreeExcludedLine(isFocused, indent, body)
+            : formatExcludedLine(indent, isFocused, body),
+        );
       } else {
         const mark = step.done ? `${ANSI.green}[x]${ANSI.reset}` : "[ ]";
         const body = `${mark} ${step.title}`;
-        lines.push(isFocused ? styleFocused(`${indent}❯ `, body) : `${indent}  ${body}`);
+        lines.push(
+          useTree
+            ? formatTreeLine(isFocused, indent, body)
+            : isFocused
+              ? styleFocused(`${indent}❯ `, body)
+              : `${indent}  ${body}`,
+        );
       }
     });
   };
@@ -923,21 +947,20 @@ export function renderReviewLines(
             const isFocused = tKey === focusedKey;
             const isExcluded = excludedKeys.has(tKey);
             const kindDisp = formatKindDisplay(e.task.kind, lang);
-            const indent = `  ${cont}`;
             if (isExcluded) {
               const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
               lines.push(
-                formatExcludedLine(
-                  indent,
+                formatTreeExcludedLine(
                   isFocused,
+                  cont,
                   `${tBranch} [×] [${kindDisp}] ${e.task.title}${exclSuffix}`,
                 ),
               );
             } else {
               const body = `${tBranch} [+] [${kindDisp}] ${e.task.title}`;
-              lines.push(isFocused ? styleFocused(`${indent}❯ `, body) : `${indent}  ${body}`);
+              lines.push(formatTreeLine(isFocused, cont, body));
             }
-            renderTaskDetails(e.task, e.taskIdx, `  ${cont}${tCont}  `, isExcluded);
+            renderTaskDetails(e.task, e.taskIdx, `${cont}${tCont}  `, isExcluded);
           });
         } else if (b.kind === "task") {
           const tKey = `ct:${b.taskIdx}`;
@@ -947,17 +970,17 @@ export function renderReviewLines(
           if (isExcluded) {
             const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
             lines.push(
-              formatExcludedLine(
-                "  ",
+              formatTreeExcludedLine(
                 isFocused,
+                "",
                 `${branch} [×] [${kindDisp}] ${b.task.title}${exclSuffix}`,
               ),
             );
           } else {
             const body = `${branch} [+] [${kindDisp}] ${b.task.title}`;
-            lines.push(isFocused ? styleFocused("  ❯ ", body) : `    ${body}`);
+            lines.push(formatTreeLine(isFocused, "", body));
           }
-          renderTaskDetails(b.task, b.taskIdx, `  ${cont}  `, isExcluded);
+          renderTaskDetails(b.task, b.taskIdx, `${cont}  `, isExcluded);
         } else {
           const mKey = `ms:${b.msIdx}`;
           const isFocused = mKey === focusedKey;
@@ -968,10 +991,11 @@ export function renderReviewLines(
             : `◆ Milestone "${b.ms.venue}" (${phaseDisp}) due ${formatPreviewTime(b.ms.deadline_at, "en")}`;
           if (isExcluded) {
             const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
-            lines.push(formatExcludedLine("  ", isFocused, `${branch} [×] ${label}${exclSuffix}`));
+            lines.push(
+              formatTreeExcludedLine(isFocused, "", `${branch} [×] ${label}${exclSuffix}`),
+            );
           } else {
-            const body = `${branch} ${label}`;
-            lines.push(isFocused ? styleFocused("  ❯ ", body) : `    ${body}`);
+            lines.push(formatTreeLine(isFocused, "", `${branch} ${label}`));
           }
         }
       });
@@ -986,17 +1010,18 @@ export function renderReviewLines(
       if (isExcluded) {
         const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
         lines.push(
-          formatExcludedLine(
-            "",
+          formatTreeExcludedLine(
             isFocused,
+            "",
             `[×] [${areaDisp} · ${kindDisp}] ${e.task.title}${exclSuffix}`,
           ),
         );
       } else {
-        const body = `[+] [${areaDisp} · ${kindDisp}] ${e.task.title}`;
-        lines.push(isFocused ? styleFocused("❯ ", body) : `  ${body}`);
+        lines.push(
+          formatTreeLine(isFocused, "", `[+] [${areaDisp} · ${kindDisp}] ${e.task.title}`),
+        );
       }
-      renderTaskDetails(e.task, e.taskIdx, "      ", isExcluded);
+      renderTaskDetails(e.task, e.taskIdx, "    ", isExcluded);
     }
 
     for (const e of layout.standaloneMs) {

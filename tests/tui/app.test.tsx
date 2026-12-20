@@ -431,10 +431,111 @@ describe("tui/App headless rendering & interactions", () => {
       await wide.renderOnce();
       const wideFrame = wide.captureCharFrame();
       expect(wideFrame).toContain("2d");
-      expect(wideFrame).toContain("1/");
+      expect(wideFrame).toContain("1/2");
       expect(wideFrame).not.toMatch(/\/!H/);
     } finally {
       await wide.dispose();
+      db.close();
+    }
+  });
+
+  test("DetailOverlay keeps Due, At, and Waiting unclipped on a 30-row terminal", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const task = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "合并 PR #142：SQLite WAL 竞态修复",
+      kind: "pr",
+      priority: "high",
+      status: "waiting",
+      blocker_note: "等待 maintainer review",
+      due_at: new Date("2026-12-23T15:59:59.000Z").toISOString(),
+      scheduled_at: new Date("2026-12-21T07:00:00.000Z").toISOString(),
+      privacy: "public",
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      addChecklistItem(db, task.id, `Step ${i}`, i === 1);
+    }
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 120, height: 30, kittyKeyboard: true },
+    );
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await setup.renderOnce();
+      };
+      await setup.renderOnce();
+      // Navigate to OSS column and open DetailOverlay
+      await step(() => setup.mockInput.pressKey("l"));
+      await step(() => setup.mockInput.pressEnter());
+      const frame = setup.captureCharFrame();
+      expect(frame).toContain("At:");
+      expect(frame).toContain("Due:");
+      expect(frame).toContain("Waiting");
+      expect(frame).toContain("等待 maintainer review");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+
+  test("scrollable BoardView never wraps long CJK TaskCard titles and renders medium overflow rail 1> on one line", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    for (let i = 1; i <= 10; i += 1) {
+      createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        title: `补充延迟与显存对比消融实验报告第${i}轮详细分析数据`,
+        kind: "exp",
+        priority: "med",
+        status: i <= 6 ? "backlog" : i <= 8 ? "in_progress" : "waiting",
+      });
+    }
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Fix done issue",
+      kind: "bug",
+      status: "done",
+      privacy: "public",
+    });
+
+    // Scrollable wide BoardView (10 cards exceed height 26)
+    const wide = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 120, height: 26, kittyKeyboard: true },
+    );
+    try {
+      await wide.renderOnce();
+      const lines = wide.captureCharFrame().split("\n");
+      // No line should start a wrapped orphan ellipsis inside a card
+      const orphanEllipsis = lines.filter((l) => /[│┃]\s+…/.test(l));
+      expect(orphanEllipsis).toHaveLength(0);
+    } finally {
+      await wide.dispose();
+    }
+
+    // Medium 112-col Status Group shows 3 columns + right overflow rail "1>" on one line
+    const medium = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 112, height: 30, kittyKeyboard: true },
+    );
+    try {
+      await medium.renderOnce();
+      await act(async () => {
+        medium.mockInput.pressKey("g");
+      });
+      await medium.renderOnce();
+      const frame = medium.captureCharFrame();
+      expect(frame).toContain("1>");
+    } finally {
+      await medium.dispose();
       db.close();
     }
   });

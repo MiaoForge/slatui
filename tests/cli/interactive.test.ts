@@ -287,6 +287,34 @@ describe("cli/interactive inline navigation & review state", () => {
     expect(posDirectTask).toBeGreaterThan(posStageTask);
     expect(posMilestone).toBeGreaterThan(posDirectTask);
     expect(posStandalone).toBeGreaterThan(posMilestone);
+
+    // Column-0 gutter alignment: `├─ 阶段：` and `└─ ◆ 里程碑` start at the exact same column.
+    const renderedLines = rendered.split("\n");
+    const stageLine = renderedLines.find((line) => line.includes("├─ 阶段："));
+    const milestoneLine = renderedLines.find((line) => line.includes("└─ ◆ 里程碑"));
+    const pipeLine = renderedLines.find((line) => line.includes("阶段 A 任务"));
+    expect(stageLine).toBeDefined();
+    expect(milestoneLine).toBeDefined();
+    expect(pipeLine).toBeDefined();
+    expect(stageLine?.indexOf("├─ 阶段：")).toBe(2);
+    expect(milestoneLine?.indexOf("└─ ◆ 里程碑")).toBe(2);
+    expect(pipeLine?.indexOf("│")).toBe(2);
+
+    // Check focused milestone also keeps `└─ ◆ 里程碑` at column 2 with `❯ ` at column 0.
+    const focusedMilestoneState = { ...createReviewState(interleavedPlan), cursor: 2 };
+    const focusedLines = renderReviewLines(focusedMilestoneState, config, now, "zh").map(stripAnsi);
+    const focusedMsLine = focusedLines.find((line) => line.includes("└─ ◆ 里程碑"));
+    expect(focusedMsLine?.startsWith("❯ └─ ◆ 里程碑")).toBe(true);
+    expect(focusedMsLine?.indexOf("└─ ◆ 里程碑")).toBe(2);
+    expect(focusedMsLine).not.toMatch(/❯\s+❯/);
+
+    const staticLines = renderReviewLines(focusedMilestoneState, config, now, "zh", {
+      finalStatic: true,
+    }).map(stripAnsi);
+    expect(staticLines.find((line) => line.includes("├─ 阶段："))?.indexOf("├─ 阶段：")).toBe(2);
+    expect(staticLines.find((line) => line.includes("└─ ◆ 里程碑"))?.indexOf("└─ ◆ 里程碑")).toBe(
+      2,
+    );
   });
 
   test("renderReviewLines finalStatic omits cursor, warning, and shortcut hint line", () => {

@@ -510,4 +510,55 @@ describe("tui/Tree & Radar headless interactions", () => {
       db.close();
     }
   });
+
+  test("TreeView truncates long CJK project rows cleanly and shows At/Repeat in Scope Inspector", async () => {
+    const config = ConfigSchema.parse({});
+    const db = openDatabase({ dbPath: ":memory:" });
+    const proj = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "icml-2027-long-project-slug",
+      title: "ICML 2027 超大规模多模态视觉语言模型投稿冲刺计划与实验验证",
+    });
+    createNode(db, {
+      area_key: "research",
+      parent_id: proj.id,
+      node_type: "task",
+      title: "每周组会同步进度",
+      kind: "meet",
+      scheduled_at: new Date("2026-12-22T07:00:00.000Z").toISOString(),
+      recurrence: "weekly",
+    });
+
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={config} onQuit={() => {}} />,
+      { width: 120, height: 30, kittyKeyboard: true },
+    );
+    try {
+      const step = async (fn: () => void) => {
+        await act(async () => {
+          fn();
+        });
+        await setup.renderOnce();
+      };
+      await setup.renderOnce();
+      await step(() => setup.mockInput.pressKey("2"));
+
+      const treeLines = setup.captureCharFrame().split("\n");
+      // Long CJK project row must not wrap an orphan ellipsis onto column 0 / border start
+      expect(treeLines.some((line) => line.includes("…"))).toBe(true);
+      expect(treeLines.filter((line) => /^│\s*…/.test(line))).toHaveLength(0);
+      expect(treeLines.filter((line) => /^│\s*202/.test(line))).toHaveLength(0);
+
+      // Navigate down: Area (0) -> Project (1) -> Task (2)
+      await step(() => setup.mockInput.pressKey("k"));
+      await step(() => setup.mockInput.pressKey("k"));
+      const inspectorFrame = setup.captureCharFrame();
+      expect(inspectorFrame).toContain("At:");
+      expect(inspectorFrame).toContain("Repeat: +weekly");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
 });

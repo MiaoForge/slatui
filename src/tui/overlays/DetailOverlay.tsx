@@ -115,7 +115,7 @@ export function DetailOverlay({
         padding={1}
         gap={1}
       >
-        <box flexDirection="column">
+        <box flexDirection="column" flexShrink={0}>
           <text fg={PALETTE.lavender}>
             {truncateDisplay(`Path: ${pathParts.join(" / ")}`, innerWidth)}
           </text>
@@ -274,6 +274,7 @@ export function DetailOverlay({
         {editField ? (
           <box
             height={3}
+            flexShrink={0}
             border
             borderStyle="rounded"
             borderColor={PALETTE.green}
@@ -292,7 +293,7 @@ export function DetailOverlay({
             />
           </box>
         ) : (
-          <text fg={PALETTE.overlay1}>
+          <text fg={PALETTE.overlay1} flexShrink={0}>
             {truncateDisplay(
               `${formatKeyLabel(keymap.edit)}:title s:status p:prio b:blocker t:due T:at f:defer r:ref c:check C:ai-split L:link n:notes o:open ${formatKeyLabel(keymap.delete)}:archive Esc:close`,
               innerWidth,

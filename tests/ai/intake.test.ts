@@ -7,10 +7,17 @@ import {
   type IntakeStateWire,
   normalizeIntakeWireState,
   normalizeWireSlot,
+  resolveItemKind,
   resolveSkippedIntakeState,
+  stripRedundantStagePrefix,
   toWireIntakeState,
 } from "../../src/ai/intake.ts";
-import { buildStagingTool, commitStagedPlan, formatStagedPlanPreview } from "../../src/ai/tools.ts";
+import {
+  buildStagingTool,
+  commitStagedPlan,
+  formatStagedPlanPreview,
+  resolveAreaConfigByAlias,
+} from "../../src/ai/tools.ts";
 import { runNaturalLanguageCli } from "../../src/ai/workflows.ts";
 import { DEFAULT_INTAKE_YAML, parseIntakeYaml } from "../../src/config/intake.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
@@ -689,6 +696,135 @@ describe("Declarative Intake Paradigm Engine", () => {
       expect(savedChecklist.map((c) => ({ title: c.title, done: c.done }))).toEqual([
         { title: "整理进度文档", done: true },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("normalizes Chinese/English area aliases, infers area-aware kinds, and strips redundant stage prefixes", () => {
+    expect(resolveAreaConfigByAlias(config, "开源")?.key).toBe("oss");
+    expect(resolveAreaConfigByAlias(config, "开源项目")?.key).toBe("oss");
+    expect(resolveAreaConfigByAlias(config, "生活")?.key).toBe("life");
+    expect(resolveAreaConfigByAlias(config, "科研")?.key).toBe("research");
+
+    const mkItem = (overrides: {
+      archetype?: "event" | "deliverable" | "chore";
+      kind?: string;
+      title: string;
+      stage_title?: string | null;
+      external_ref?: string | null;
+    }) => ({
+      archetype: overrides.archetype ?? "deliverable",
+      kind: overrides.kind ?? "exp",
+      stage_title: overrides.stage_title ?? null,
+      slots: {
+        title: { state: "known" as const, value: overrides.title },
+        area: { state: "missing" as const, value: null },
+        date: { state: "missing" as const, value: null },
+        time_window: { state: "missing" as const, value: null },
+        location_or_format: { state: "missing" as const, value: null },
+        scope: { state: "missing" as const, value: null },
+        prep_steps: { state: "missing" as const, value: null },
+        blocker: { state: "missing" as const, value: null },
+        project_ref: { state: "missing" as const, value: null },
+        recurrence: { state: "missing" as const, value: null },
+        external_ref: overrides.external_ref
+          ? { state: "known" as const, value: overrides.external_ref }
+          : { state: "missing" as const, value: null },
+      },
+    });
+
+    expect(resolveItemKind(mkItem({ title: "完善 Method 章节" }), "research", spec)).toBe("paper");
+    expect(resolveItemKind(mkItem({ title: "重绘系统架构图" }), "research", spec)).toBe("paper");
+    expect(resolveItemKind(mkItem({ title: "更新 CHANGELOG" }), "oss", spec)).toBe("release");
+    expect(resolveItemKind(mkItem({ title: "打 tag 发版" }), "oss", spec)).toBe("release");
+    expect(resolveItemKind(mkItem({ title: "Issue #89 内存泄漏" }), "oss", spec)).toBe("bug");
+    expect(resolveItemKind(mkItem({ title: "修复窄屏卡片截断" }), "oss", spec)).toBe("bug");
+    expect(resolveItemKind(mkItem({ title: "补完 Waybar 单测" }), "oss", spec)).toBe("code");
+    expect(
+      resolveItemKind(
+        mkItem({ archetype: "event", kind: "meet", title: "市一医院口腔科洗牙" }),
+        "life",
+        spec,
+      ),
+    ).toBe("health");
+    expect(
+      resolveItemKind(
+        mkItem({ kind: "misc", title: "合入开源项目 PR #142", external_ref: "PR #142" }),
+        "oss",
+        spec,
+      ),
+    ).toBe("pr");
+
+    expect(stripRedundantStagePrefix("实验阶段：跑消融", "实验阶段")).toBe("跑消融");
+    expect(stripRedundantStagePrefix("实验阶段", "实验阶段")).toBe("实验阶段");
+
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const compiled = compileIntakeToStagedPlan(
+        normalizeIntakeWireState({
+          shape: "tree",
+          archetype: "plan",
+          project: { slug: "icml-2027", title: "ICML 2027", area: "科研" },
+          items: [
+            {
+              archetype: "deliverable",
+              stage_title: "实验阶段",
+              kind: "exp",
+              title: "实验阶段：跑消融实验",
+              area: "科研",
+            },
+            {
+              archetype: "deliverable",
+              stage_title: "写作阶段",
+              kind: "exp",
+              title: "写作阶段：完善 Method 章节",
+              area: "科研",
+            },
+          ],
+        }),
+        spec,
+        db,
+        config,
+        now,
+        "zh",
+      );
+      expect(compiled.create_project?.area_key).toBe("research");
+      expect(compiled.create_tasks[0]?.title).toBe("跑消融实验");
+      expect(compiled.create_tasks[0]?.target_stage_title).toBe("实验阶段");
+      expect(compiled.create_tasks[1]?.title).toBe("完善 Method 章节");
+      expect(compiled.create_tasks[1]?.kind).toBe("paper");
+
+      const standalone = compileIntakeToStagedPlan(
+        normalizeIntakeWireState({
+          shape: "standalone_list",
+          archetype: "deliverable",
+          project: null,
+          items: [
+            {
+              archetype: "deliverable",
+              kind: "misc",
+              title: "周三前合入 PR #142",
+              area: "开源",
+            },
+            {
+              archetype: "deliverable",
+              kind: "misc",
+              title: "补完 Waybar 单测",
+              area: "开源项目",
+            },
+          ],
+        }),
+        spec,
+        db,
+        config,
+        now,
+        "zh",
+      );
+      expect(standalone.create_tasks[0]?.area_key).toBe("oss");
+      expect(standalone.create_tasks[0]?.kind).toBe("pr");
+      expect(standalone.create_tasks[1]?.area_key).toBe("oss");
+      expect(standalone.create_tasks[1]?.kind).toBe("code");
     } finally {
       db.close();
     }
