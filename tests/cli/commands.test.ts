@@ -24,6 +24,19 @@ function runCli(args: string[], dir: string) {
 }
 
 describe("cli/commands", () => {
+  test("free text only selects a profile via a separate explicit argument", () => {
+    const dir = mkdtempSync(join(tmpdir(), "slatui-free-text-"));
+    try {
+      const explicit = runCli(["记下修复导出", "--profile", "missing"], dir);
+      expect(explicit.exitCode).toBe(1);
+      expect(explicit.stderr).toContain('AI profile "missing" not found');
+      expect(runCli(["记下修复导出 --profile missing"], dir).stderr).toContain("No private AI");
+      expect(runCli(["doctro", "--profile", "missing"], dir).stderr).toContain("Did you mean");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("supports add, ls, show, mv, done, undo, and doctor end-to-end", () => {
     const dir = mkdtempSync(join(tmpdir(), "slatui-cli-e2e-"));
     try {
@@ -184,4 +197,20 @@ describe("cli/commands", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("command help works without a database or model", () => {
+  const dir = mkdtempSync(join(tmpdir(), "slt-help-"));
+  try {
+    for (const command of ["add", "ask", "do", "ingest", "triage", "config"]) {
+      const out = runCli([command, "--help"], dir);
+      expect(out.exitCode).toBe(0);
+      expect(out.stdout).toContain(`slt ${command} `);
+      expect(out.stdout).toContain("Example");
+      if (["ask", "do", "ingest", "triage"].includes(command))
+        expect(out.stdout).toContain("--profile <name>");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

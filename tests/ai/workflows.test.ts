@@ -9,6 +9,7 @@ import {
 } from "../../src/ai/workflows.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
 import { openDatabase } from "../../src/core/db.ts";
+import { addDependency } from "../../src/core/repos/deps.ts";
 import { listInboxDrafts } from "../../src/core/repos/inbox.ts";
 import { createNode, listBoardTasks, undoLastActivity } from "../../src/core/repos/nodes.ts";
 import { buildReport } from "../../src/core/services/report.ts";
@@ -229,7 +230,34 @@ describe("AI workflows", () => {
 
     const now = new Date("2026-12-19T08:00:00.000Z");
     try {
+      createNode(db, {
+        node_type: "task",
+        area_key: "research",
+        title: "Due soon backlog",
+        due_at: "2026-12-19T09:00:00.000Z",
+      });
+      createNode(db, {
+        node_type: "task",
+        area_key: "research",
+        title: "Overdue backlog",
+        due_at: "2026-12-18T00:00:00Z",
+      });
+      createNode(db, {
+        node_type: "task",
+        area_key: "research",
+        title: "Scheduled call",
+        scheduled_at: "2026-12-19T10:00:00Z",
+      });
+      createNode(db, {
+        node_type: "task",
+        area_key: "research",
+        title: "Blocked work",
+        blocker_note: "Waiting for review",
+      });
       const first = await runDailyTriage(db, config, { now, modelFactory: () => model });
+      expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain("Due soon backlog");
+      for (const title of ["Overdue backlog", "Scheduled call", "Blocked work"])
+        expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain(title);
       expect(first.cached).toBe(false);
       expect(first.triage.top_focus[0]?.reason).toBe("run-1");
 
@@ -486,4 +514,222 @@ describe("AI workflows", () => {
       db.close();
     }
   });
+});
+
+test("cloud prompts and subsequent tool results stay within public area", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const project = createNode(db, {
+      area_key: "oss",
+      node_type: "project",
+      privacy: "private",
+      title: "SECRET project",
+      slug: "secret",
+    });
+    const secret = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      parent_id: project.id,
+      title: "SECRET task",
+      privacy: "private",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "SECRET other",
+      privacy: "private",
+    });
+    const visible = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Visible card",
+      privacy: "public",
+    });
+    addDependency(db, visible.id, secret.id);
+    const prompts: string[] = [];
+    const model = new MockLanguageModelV4({
+      doStream: async (o) => {
+        prompts.push(JSON.stringify(o.prompt));
+        return {
+          stream:
+            prompts.length === 1
+              ? simulateReadableStream({
+                  chunks: [
+                    { type: "tool-call", toolCallId: "t", toolName: "query_tasks", input: "{}" },
+                    {
+                      type: "tool-call",
+                      toolCallId: "d",
+                      toolName: "get_task_detail",
+                      input: JSON.stringify({ ref: `#${visible.seq_id}` }),
+                    },
+                    {
+                      type: "tool-call",
+                      toolCallId: "hidden",
+                      toolName: "get_task_detail",
+                      input: JSON.stringify({ ref: `#${secret.seq_id}` }),
+                    },
+                    {
+                      type: "tool-call",
+                      toolCallId: "outside",
+                      toolName: "query_tasks",
+                      input: JSON.stringify({ area_key: "research" }),
+                    },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                })
+              : simulateReadableStream({
+                  chunks: [
+                    { type: "text-start", id: "answer" },
+                    { type: "text-delta", id: "answer", delta: "One visible task" },
+                    { type: "text-end", id: "answer" },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "stop" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                }),
+        };
+      },
+    });
+    await runNaturalLanguageCli(db, config, "list", {
+      areaKey: "oss",
+      readOnly: true,
+      modelFactory: () => model,
+    });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Visible card");
+    expect(prompts.join("")).not.toContain("SECRET");
+    const ingest = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              summary: "Work",
+              suggested_area: "oss",
+              tasks: [],
+              milestones: [],
+            }),
+          },
+        ],
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: makeUsage(),
+        warnings: [],
+      }),
+    });
+    const out = await runIngest(db, config, "plan", { areaKey: "oss", modelFactory: () => ingest });
+    expect(out.route?.trust).toBe("cloud");
+    expect(ingest.doGenerateCalls.length).toBeGreaterThan(0);
+    expect(JSON.stringify(ingest.doGenerateCalls)).not.toContain("SECRET");
+    await expect(
+      runNaturalLanguageCli(db, config, "Inspect @secret", {
+        areaKey: "oss",
+        readOnly: true,
+        modelFactory: () => model,
+      }),
+    ).rejects.toThrow(/Scope unavailable/);
+    expect(prompts).toHaveLength(2);
+    await expect(
+      runChecklistSplit(db, config, secret.id, {
+        explicitRoute: "cloud",
+        modelFactory: () => ingest,
+      }),
+    ).rejects.toThrow(/private profile/);
+  } finally {
+    db.close();
+  }
+});
+
+test("cloud tool proposals cannot write to private projects or disclose colliding slugs", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const project = createNode(db, {
+      node_type: "project",
+      area_key: "oss",
+      slug: "reserved",
+      title: "Hidden name",
+      privacy: "private",
+    });
+    const task = createNode(db, {
+      node_type: "task",
+      parent_id: project.id,
+      area_key: "oss",
+      title: "Hidden task",
+      privacy: "private",
+    });
+    const calls = [
+      {
+        toolName: "propose_create_tasks",
+        input: { tasks: [{ title: "Intruder", target_project_ref: "@reserved" }] },
+      },
+      { toolName: "propose_update_task", input: { ref: `#${task.seq_id}`, priority: "urgent" } },
+      {
+        toolName: "propose_create_project",
+        input: { slug: "reserved", title: "Collision", area_key: "oss" },
+      },
+      {
+        toolName: "propose_create_milestone",
+        input: { venue: "Intruder", target_project_ref: "reserved", deadline_at: "2030-01-01" },
+      },
+    ];
+    const prompts: string[] = [];
+    const model = new MockLanguageModelV4({
+      doStream: async (o) => {
+        prompts.push(JSON.stringify(o.prompt));
+        return {
+          stream:
+            prompts.length === 1
+              ? simulateReadableStream({
+                  chunks: [
+                    ...calls.map((c, i) => ({
+                      type: "tool-call" as const,
+                      toolCallId: String(i),
+                      toolName: c.toolName,
+                      input: JSON.stringify(c.input),
+                    })),
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                })
+              : simulateReadableStream({
+                  chunks: [
+                    { type: "text-start", id: "answer" },
+                    { type: "text-delta", id: "answer", delta: "Target unavailable" },
+                    { type: "text-end", id: "answer" },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "stop" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                }),
+        };
+      },
+    });
+    await runNaturalLanguageCli(db, config, "Plan public work", {
+      areaKey: "oss",
+      modelFactory: () => model,
+      writeMode: "smart",
+      isTTY: true,
+      confirmWrite: async () => "yes",
+    });
+    expect(prompts).toHaveLength(2);
+    expect(prompts.join("")).not.toContain("Hidden");
+    expect(prompts[1]).toContain("Target unavailable");
+    expect(listBoardTasks(db).map((t) => t.priority)).toEqual(["med"]);
+    expect(listInboxDrafts(db)).toHaveLength(0);
+    expect(db.query("SELECT count(*) AS n FROM milestones").get()).toEqual({ n: 0 });
+  } finally {
+    db.close();
+  }
 });

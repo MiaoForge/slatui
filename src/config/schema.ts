@@ -56,17 +56,35 @@ export const DEFAULT_KINDS: Record<string, KindConfig> = {
   misc: { color: "#a6adc8" },
 };
 
-export const AiProfileSchema = z.object({
-  protocol: z
-    .enum(["openai-compatible", "anthropic", "openai", "google"])
-    .default("openai-compatible"),
-  trust: z.enum(["private", "cloud"]).default("private"),
-  base_url: z.string().optional(),
-  model: z.string().min(1),
-  api_key_env: z.string().optional(),
-  api_key_cmd: z.string().optional(),
-  temperature: z.number().min(0).max(2).optional(),
-});
+export const AiProfileSchema = z
+  .object({
+    protocol: z
+      .enum(["openai-compatible", "anthropic", "openai", "google"])
+      .default("openai-compatible"),
+    trust: z.enum(["private", "cloud"]).default("private"),
+    base_url: z.string().optional(),
+    model: z.string().min(1),
+    api_key_env: z.string().optional(),
+    api_key_cmd: z.string().optional(),
+    temperature: z.number().min(0).max(2).optional(),
+  })
+  .refine(
+    (p) =>
+      p.api_key_cmd !== "omp token opencode-go" ||
+      (p.trust === "cloud" &&
+        p.protocol === "openai-compatible" &&
+        p.base_url === "https://opencode.ai/inference/go/v1"),
+    "OMP OpenCode Go credentials require the OpenCode Go cloud endpoint",
+  )
+  .refine(
+    (p) =>
+      p.api_key_cmd !== "omp token kimi-code" ||
+      (p.trust === "cloud" &&
+        p.protocol === "openai-compatible" &&
+        p.base_url === "https://api.kimi.com/coding/v1" &&
+        !p.api_key_env),
+    "OMP Kimi Code credentials require the Kimi Code cloud endpoint",
+  );
 
 export const AiRoutesSchema = z.object({
   cli_nl: z.string().optional(),

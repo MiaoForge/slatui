@@ -164,3 +164,43 @@ describe("cli/config end-to-end", () => {
     }
   });
 });
+
+test("OMP Kimi preset is opt-in, cloud-only and stores no credential", async () => {
+  const tmp = makeTempEnv();
+  const env = {
+    SLATUI_CONFIG: tmp.configFile,
+    SLATUI_DATA_DIR: tmp.dataDir,
+    SLATUI_CACHE_DIR: tmp.cacheDir,
+  };
+  try {
+    const add = await runCli(["config", "ai", "add", "--preset", "omp-kimi"], env);
+    expect(add.exitCode).toBe(0);
+    const raw = Bun.TOML.parse(readFileSync(tmp.configFile, "utf8"));
+    expect(raw).toMatchObject({
+      ai: {
+        profiles: {
+          "omp-kimi": {
+            model: "k3.2-flash",
+            trust: "cloud",
+            base_url: "https://api.kimi.com/coding/v1",
+            api_key_cmd: "omp token kimi-code",
+          },
+        },
+      },
+    });
+    const invalid = await runCli(
+      ["config", "ai", "add", "--preset", "omp-kimi", "--trust", "private"],
+      env,
+    );
+    expect(invalid.exitCode).not.toBe(0);
+    const edit = await runCli(["config", "set", "ai.profiles.omp-kimi.trust", "private"], env);
+    expect(edit.exitCode).not.toBe(0);
+    const redirect = await runCli(
+      ["config", "set", "ai.profiles.omp-kimi.base_url", "https://example.invalid/v1"],
+      env,
+    );
+    expect(redirect.exitCode).not.toBe(0);
+  } finally {
+    rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});

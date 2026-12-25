@@ -22,31 +22,64 @@ const HELP_TEXT = `slatui (slt) v${pkg.version} — Board-first TUI task kanban 
 
 Usage:
   slt                        Launch interactive TUI (Board-first)
+
+Capture and organize
   slt add "<text>" [flags]   Create a task, project, or stage (quick-capture syntax)
   slt ls [flags]             List tasks, projects, or stages
   slt show <#id|slug>        Show full details for a node
   slt mv <#id> <status>      Move node status (backlog|wip|waiting|done)
   slt done <#id>             Mark node done (rolls recurring tasks automatically)
   slt undo                   Undo the last reversible action
+
+Deadlines and reminders
   slt sync [--force] [--notify] Sync ccf-ddl and custom conferences
   slt conf <cmd>             Manage conferences (list|watch|unwatch|bind|retarget|changes)
   slt milestone <add|ls>     Manage cross-area hard deadlines & milestones
   slt notify [--dry-run]     Dispatch pending desktop notifications
   slt waybar [--area <keys>] Output Waybar custom module JSON
+
+Reports and setup
   slt report [--ai] [flags]  Generate Markdown/JSON progress report (optional AI polish)
   slt export [flags]         Export full workspace snapshot (md|json)
   slt init-desktop [flags]   Generate systemd/Waybar/Hyprland integration configs
   slt config <cmd>           Manage config.toml and AI profiles (show|path|init|get|set|edit|ai)
+
+AI workflows
   slt ask "<question>"       Read-only natural-language query (zero write tools)
   slt do "<instruction>"     Natural-language action with smart/confirm/inbox write guard
   slt ingest [text] [flags]  Parse clipboard/piped text into Inbox draft (fail-closed)
   slt triage [--refresh]     Generate cached daily top-3 focus & stale-waiting triage
-  slt "<natural language>"   Free-text AI command (defaults to private local profile)
+  slt "<natural language>" [--profile <name>]   Free text (private by default)
+
+Diagnostics
   slt doctor [--ai]          Verify paths, config, SQLite WAL health (and AI endpoints)
   slt --version, -v          Show version
   slt --help, -h             Show this help message
 `;
 
+const aiOptions = "[--profile <name>] [--route local|cloud]";
+const examples: Record<string, string> = {
+  add: 'slt add "Write notes !high due:3d"  [--area <key>] [--project <slug>]',
+  ls: "slt ls",
+  show: "slt show '#1'",
+  mv: "slt mv '#1' wip",
+  done: "slt done '#1'",
+  undo: "slt undo",
+  sync: "slt sync --force",
+  conf: "slt conf list",
+  milestone: "slt milestone ls",
+  notify: "slt notify --dry-run",
+  waybar: "slt waybar",
+  report: "slt report",
+  export: "slt export --format json",
+  "init-desktop": "slt init-desktop --print",
+  config: "slt config path",
+  ask: `slt ask "What is due today?"  [--area <key>] ${aiOptions}`,
+  do: `slt do "Create a reading task" --mode inbox  [--mode smart|confirm|inbox] [--area <key>] ${aiOptions}`,
+  ingest: `slt ingest "Review the draft tomorrow"  [--area <key>] ${aiOptions} [--source <source>] [--json]`,
+  triage: `slt triage --refresh  [--refresh] ${aiOptions} [--json]`,
+  doctor: "slt doctor",
+};
 async function runDoctor(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -95,6 +128,31 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     return;
   }
 
+  if (
+    command === "config" &&
+    rest[0] === "ai" &&
+    rest[1] === "add" &&
+    ["-h", "--help"].includes(rest[2] ?? "")
+  ) {
+    console.log(
+      "slt config ai add <name> --protocol <protocol> --trust <private|cloud> --model <id> [--base-url <url>] [--api-key-env <name>] [--set-default]\nExample: slt config ai add --preset omp-kimi",
+    );
+    return;
+  }
+  const topic =
+    command === "help" ? rest[0] : rest[0] === "--help" || rest[0] === "-h" ? command : undefined;
+  if (topic && Object.hasOwn(examples, topic)) {
+    const usage = HELP_TEXT.split("\n").find((line) =>
+      line.trimStart().startsWith(`slt ${topic} `),
+    );
+    const [example, flags] = examples[topic]?.split("  ") ?? [];
+    console.log(
+      [usage?.trim(), flags && `Options: ${flags}`, `Example: ${example}`]
+        .filter(Boolean)
+        .join("\n"),
+    );
+    return;
+  }
   try {
     switch (command) {
       case "-h":
@@ -205,7 +263,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           process.exitCode = 1;
           return;
         }
-        if (argv.length === 1) {
+        // Leave pasted text intact. Only a separate, trailing flag opts into a profile.
+        const hasProfile = argv.length >= 3 && argv.at(-2) === "--profile";
+        const words = hasProfile ? argv.slice(0, -2) : argv;
+        const profile = hasProfile ? argv.at(-1)?.trim() : undefined;
+        if ((hasProfile && !profile) || argv.at(-1) === "--profile")
+          throw new Error("Expected a profile name after --profile.");
+        if (words.length === 1) {
           const suggestion = suggestReservedCommand(command);
           if (suggestion) {
             console.error(`Unknown command: ${command}\nDid you mean \`slt ${suggestion}\`?`);
@@ -214,7 +278,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           }
         }
         const { runFreeTextAiCommand } = await import("./commands/ai.ts");
-        await runFreeTextAiCommand(argv);
+        await runFreeTextAiCommand(words, profile);
       }
     }
   } catch (error) {

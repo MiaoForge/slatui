@@ -243,6 +243,7 @@ async function runConfigAiAdd(argv: string[]): Promise<void> {
     args: argv,
     allowPositionals: true,
     options: {
+      preset: { type: "string" },
       protocol: { type: "string" },
       trust: { type: "string" },
       "base-url": { type: "string" },
@@ -269,7 +270,20 @@ async function runConfigAiAdd(argv: string[]): Promise<void> {
   let baseUrl = values["base-url"]?.trim() || undefined;
   let model = values.model?.trim() || undefined;
   let apiKeyEnv = values["api-key-env"]?.trim() || undefined;
-  const apiKeyCmd = values["api-key-cmd"]?.trim() || undefined;
+  let apiKeyCmd = values["api-key-cmd"]?.trim() || undefined;
+  if (values.preset !== undefined) {
+    if (values.preset !== "omp-kimi") throw new Error("Unknown AI preset. Available: omp-kimi");
+    if (protocolRaw || trustRaw || baseUrl || model || apiKeyEnv || apiKeyCmd)
+      throw new Error(
+        "The omp-kimi preset fixes the cloud endpoint, trust, model and credential source.",
+      );
+    name ||= "omp-kimi";
+    protocolRaw = "openai-compatible";
+    trustRaw = "cloud";
+    baseUrl = "https://api.kimi.com/coding/v1";
+    model = "k3.2-flash";
+    apiKeyCmd = "omp token kimi-code";
+  }
   let temperature: number | undefined;
   let setDefault = values["set-default"];
 

@@ -113,6 +113,10 @@ async function executeNaturalLanguage(
       writeMode: options.writeMode,
       isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
       confirmWrite: promptWriteConfirmation,
+      onToolCall:
+        process.env.SLATUI_TRACE_TOOLS === "1"
+          ? (name) => process.stderr.write(`[tool] ${name}\n`)
+          : undefined,
       abortSignal: controller.signal,
       onStartRoute: indicator.onStartRoute,
       onTextDelta: indicator.onTextDelta,
@@ -181,13 +185,17 @@ export async function runDoCommand(argv: string[]): Promise<void> {
   });
 }
 
-export async function runFreeTextAiCommand(argv: string[]): Promise<void> {
+export async function runFreeTextAiCommand(
+  argv: string[],
+  explicitProfile?: string,
+): Promise<void> {
   const prompt = argv.join(" ").trim();
   if (!prompt) {
     throw new Error("Prompt cannot be empty.");
   }
   await executeNaturalLanguage(prompt, {
     readOnly: false,
+    explicitProfile,
   });
 }
 

@@ -5,6 +5,8 @@ import { listMilestones } from "../core/repos/milestones.ts";
 import { listNodes } from "../core/repos/nodes.ts";
 import { formatCountdown } from "../core/services/time.ts";
 
+import { workspaceScope } from "./scope.ts";
+
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 function formatNowHeader(now: Date): string {
@@ -28,9 +30,10 @@ export function buildWorkspaceContextSkeleton(
   db: Database,
   config: SlatuiConfig,
   now: Date = new Date(),
+  scope = workspaceScope(db, config),
 ): string {
   const nowIso = now.toISOString();
-  const allNodes = listNodes(db);
+  const allNodes = listNodes(db).filter(scope.node);
   const projects = allNodes.filter((n) => n.node_type === "project").slice(0, 20);
   const stagesByProject = new Map<string, string[]>();
   for (const node of allNodes) {
@@ -44,13 +47,16 @@ export function buildWorkspaceContextSkeleton(
   const upcomingMs = listMilestones(db, { upcomingOnly: true });
   const nextDdlByProject = new Map<string, string>();
   for (const ms of upcomingMs) {
-    if (ms.project_id && !nextDdlByProject.has(ms.project_id)) {
+    if (scope.milestone(ms) && ms.project_id && !nextDdlByProject.has(ms.project_id)) {
       const cd = formatCountdown(ms.deadline_at, now).text;
       nextDdlByProject.set(ms.project_id, `${ms.venue || ms.phase} (${cd})`);
     }
   }
 
-  const areasLine = config.areas.map((a) => `${a.key} (${a.default_privacy})`).join(" | ");
+  const areasLine = config.areas
+    .filter((a) => scope.area(a.key))
+    .map((a) => `${a.key} (${a.default_privacy})`)
+    .join(" | ");
   const kindsLine = Object.keys(config.kinds).join(", ");
 
   const projectLines = projects.map((proj) => {
@@ -63,7 +69,7 @@ export function buildWorkspaceContextSkeleton(
     return parts.join(" · ");
   });
 
-  const watched = listWatchedConferences(db, nowIso).slice(0, 12);
+  const watched = scope.restricted ? [] : listWatchedConferences(db, nowIso).slice(0, 12);
   const confLine =
     watched.length > 0
       ? watched

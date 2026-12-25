@@ -55,6 +55,8 @@ export async function runReportCommand(argv: string[]): Promise<void> {
 
     const { runReportPolish } = await import("../../ai/workflows.ts");
     await runReportPolish(config, report, {
+      db,
+      projectRef: values.project,
       areaKey: values.area,
       lang: parseLang(values.lang),
       explicitRoute: parseExplicitRoute(values.route),
