@@ -18,7 +18,7 @@ const TIME_ONLY_RE = /^(\d{1,2}):(\d{2})$/;
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_TIME_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/;
 const ISO_WITH_TZ_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|([+-])(\d{2}):?(\d{2}))$/;
 
 function isValidLocalDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1 || day > 31) {
@@ -38,6 +38,29 @@ function isValidClock(hour: number, minute: number, second = 0): boolean {
 
 function pad2(value: number): string {
   return String(value).padStart(2, "0");
+}
+
+function parseIsoWithTz(input: string): string | null {
+  const isoMatch = ISO_WITH_TZ_RE.exec(input);
+  if (!isoMatch) return null;
+  const year = Number(isoMatch[1]);
+  const month = Number(isoMatch[2]);
+  const day = Number(isoMatch[3]);
+  const hour = Number(isoMatch[4]);
+  const minute = Number(isoMatch[5]);
+  const second = isoMatch[6] ? Number(isoMatch[6]) : 0;
+  const tzHour = isoMatch[8] ? Number(isoMatch[8]) : 0;
+  const tzMin = isoMatch[9] ? Number(isoMatch[9]) : 0;
+  if (
+    !isValidLocalDate(year, month, day) ||
+    !isValidClock(hour, minute, second) ||
+    tzHour > 23 ||
+    tzMin > 59
+  ) {
+    return null;
+  }
+  const parsed = new Date(input);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 export function parseTimeInput(raw: string, now: Date = new Date()): string {
@@ -113,11 +136,11 @@ export function parseTimeInput(raw: string, now: Date = new Date()): string {
   }
 
   if (ISO_WITH_TZ_RE.test(input)) {
-    const parsed = new Date(input);
-    if (Number.isNaN(parsed.getTime())) {
+    const parsed = parseIsoWithTz(input);
+    if (!parsed) {
       throw new Error(`Invalid ISO8601 timestamp "${raw}".`);
     }
-    return parsed.toISOString();
+    return parsed;
   }
 
   throw new Error(
@@ -263,7 +286,7 @@ export function advanceByRecurrence(iso: string, recurrence: RecurrenceRule): st
   }
 }
 
-const CONF_TZ_ABBR_OFFSETS: Record<string, number> = {
+export const CONF_TZ_ABBR_OFFSETS: Record<string, number> = {
   AOE: -12 * 60,
   UTC: 0,
   GMT: 0,
@@ -320,8 +343,7 @@ export function parseConferenceDeadline(
   }
 
   if (ISO_WITH_TZ_RE.test(input)) {
-    const parsed = new Date(input);
-    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+    return parseIsoWithTz(input);
   }
 
   const match = CONF_DATETIME_RE.exec(input);

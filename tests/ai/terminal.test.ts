@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
+import { buildStagingTool, formatPreviewTime } from "../../src/ai/tools.ts";
 import { runNaturalLanguageCli } from "../../src/ai/workflows.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
 import { openDatabase } from "../../src/core/db.ts";
@@ -78,7 +79,7 @@ test("the last tool step gets a final answer without another round of tools", as
   }
 });
 
-test("provider errors surface even when streaming fails after a committed write", async () => {
+test("provider errors surface and staged plans never commit partial writes mid-stream", async () => {
   const db = openDatabase({ dbPath: ":memory:" });
   try {
     const failed = turn([], new Error("Provider unavailable"));
@@ -88,14 +89,36 @@ test("provider errors surface even when streaming fails after a committed write"
     await expect(runNaturalLanguageCli(db, config, "What's next?", failed.opts)).rejects.toThrow(
       "Provider unavailable",
     );
-    const partial = turn(
-      [["propose_create_tasks", { tasks: [{ area_key: "oss", title: "Review PR" }] }]],
-      new Error("Connection lost"),
+    const midTurnFail = turn([["query_tasks", {}]], new Error("Connection lost"));
+    await expect(runNaturalLanguageCli(db, config, "Review PR", midTurnFail.opts)).rejects.toThrow(
+      "Connection lost",
     );
-    await expect(runNaturalLanguageCli(db, config, "Review PR", partial.opts)).rejects.toThrow(
-      "Created #1",
-    );
-    expect(listBoardTasks(db)).toHaveLength(1);
+    const streamErrorAfterStage = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call" as const,
+              toolCallId: "call-0",
+              toolName: "propose_changes",
+              input: JSON.stringify({ create_tasks: [{ area_key: "oss", title: "Review PR" }] }),
+            },
+            { type: "error" as const, error: new Error("Connection lost") },
+          ],
+        }),
+      }),
+    });
+    await expect(
+      runNaturalLanguageCli(db, config, "Review PR", {
+        now,
+        isTTY: true,
+        writeMode: "smart",
+        explicitRoute: "cloud",
+        modelFactory: () => streamErrorAfterStage,
+      }),
+    ).rejects.toThrow("Connection lost");
+    // Atomic staged plans never commit partial rows when streaming fails mid-turn.
+    expect(listBoardTasks(db)).toHaveLength(0);
   } finally {
     db.close();
   }
@@ -105,7 +128,7 @@ test("an Inbox review tomorrow preserves today's original schedule and deadline"
   const db = openDatabase({ dbPath: ":memory:" });
   try {
     const task = { area_key: "oss", title: "Release meeting", scheduled_at: "2h", due_at: "3h" };
-    const { opts } = turn([["propose_create_tasks", { tasks: [task] }]]);
+    const { opts } = turn([["propose_changes", { create_tasks: [task] }]]);
     await runNaturalLanguageCli(db, config, "Meeting in two hours", { ...opts, isTTY: false });
     const draft = listInboxDrafts(db)[0];
     if (!draft) throw new Error("Expected a pending proposal");
@@ -130,8 +153,12 @@ test("day-only suggestions keep the date in notes without a late-night appointme
       due_at: "2026-12-28",
     };
     for (const isTTY of [true, false]) {
-      const { opts } = turn([["propose_create_tasks", { tasks: [item] }]]);
-      await runNaturalLanguageCli(db, config, "Pottery tomorrow afternoon", { ...opts, isTTY });
+      const { opts } = turn([["propose_changes", { create_tasks: [item] }]]);
+      await runNaturalLanguageCli(db, config, "Pottery tomorrow afternoon", {
+        ...opts,
+        isTTY,
+        reviewPlan: async () => ({ action: "yes" }),
+      });
       const draft = listInboxDrafts(db)[0];
       const card = isTTY
         ? listBoardTasks(db)[0]
@@ -151,10 +178,20 @@ test("a recurring task without a start time does not promise a scheduled reminde
   const db = openDatabase({ dbPath: ":memory:" });
   try {
     const task = { title: "Water plants", area_key: "oss", recurrence: "weekly", notes: "Fridays" };
-    const { opts, results } = turn([["propose_create_tasks", { tasks: [task] }]]);
-    const result = await runNaturalLanguageCli(db, config, "Water plants on Fridays", opts);
+    const tools = buildStagingTool(db, config, { now, onStagePlan: () => {} });
+    const exec = (
+      tools.propose_changes as unknown as {
+        execute: (input: unknown) => Promise<{ status: string; warnings?: string[] }>;
+      }
+    ).execute;
+    const toolResult = await exec({ create_tasks: [task] });
+    expect(JSON.stringify(toolResult)).toContain("no scheduled reminder");
+    const { opts } = turn([["propose_changes", { create_tasks: [task] }]]);
+    const result = await runNaturalLanguageCli(db, config, "Water plants on Fridays", {
+      ...opts,
+      reviewPlan: async () => ({ action: "yes" }),
+    });
     expect(result.writeEffects.join(" ")).toContain("no scheduled reminder");
-    expect(JSON.stringify(results)).toContain("no scheduled reminder");
     expect(listBoardTasks(db)[0]).toMatchObject({ scheduled_at: null, recurrence: "weekly" });
   } finally {
     db.close();
@@ -168,7 +205,7 @@ test("invalid times never silently turn a batch into unscheduled tasks", async (
       { title: "Draft", area_key: "oss" },
       { title: "Release", area_key: "oss", due_at: "2027-02-30" },
     ];
-    const { opts, results } = turn([["propose_create_tasks", { tasks }]]);
+    const { opts, results } = turn([["propose_changes", { create_tasks: tasks }]]);
     await runNaturalLanguageCli(db, config, "Draft and release", opts);
     expect(listBoardTasks(db)).toHaveLength(0);
     expect(JSON.stringify(results)).toContain("2027-02-30");
@@ -188,28 +225,31 @@ test("smart mode asks before overwriting a card inferred from a vague instructio
       due_at: "2026-12-26T12:00:00Z",
     });
     const calls: [string, unknown][] = [
-      ["propose_update_task", { ref: "#1", due_at: "2026-12-27T02:00:00Z" }],
+      ["propose_changes", { update_tasks: [{ ref: "#1", due_at: "2026-12-27T02:00:00Z" }] }],
     ];
     const prompts: string[] = [];
-    const confirmWrite = async (summary: string) => {
+    const reviewPlan = async (_plan: unknown, summary: string) => {
       prompts.push(summary);
-      return "no" as const;
+      return { action: "no" as const };
     };
     const refused = await runNaturalLanguageCli(db, config, "Send it to him tomorrow at ten", {
       ...turn(calls).opts,
-      confirmWrite,
+      reviewPlan,
     });
-    expect(prompts[0]).toContain('#1 "Send resume"');
+    expect(prompts[0]).toContain("#1");
     expect(refused.writeEffects).toEqual([]);
     expect(listBoardTasks(db)[0]?.due_at).toBe("2026-12-26T12:00:00Z");
     await runNaturalLanguageCli(db, config, "把#1推迟到明天上午十点", {
       ...turn(calls).opts,
-      confirmWrite,
+      reviewPlan,
     });
-    expect(prompts).toHaveLength(1);
-    expect(listBoardTasks(db)[0]?.due_at).toBe("2026-12-27T02:00:00.000Z");
+    expect(prompts).toHaveLength(2);
+    expect(listBoardTasks(db)[0]?.due_at).toBe("2026-12-26T12:00:00Z");
     const dateOnly = turn([
-      ["propose_update_task", { ref: "#1", scheduled_at: "tomorrow", priority: "low" }],
+      [
+        "propose_changes",
+        { update_tasks: [{ ref: "#1", scheduled_at: "tomorrow", priority: "low" }] },
+      ],
     ]);
     await runNaturalLanguageCli(db, config, "明天改#1的预约", dateOnly.opts);
     expect(JSON.stringify(dateOnly.results)).toContain("Specify a time");
@@ -222,20 +262,21 @@ test("smart mode asks before overwriting a card inferred from a vague instructio
 test("parallel task proposals cannot bypass the smart confirmation threshold", async () => {
   const db = openDatabase({ dbPath: ":memory:" });
   try {
-    const calls: [string, unknown][] = ["One", "Two", "Three"].map((title) => [
-      "propose_create_tasks",
-      { tasks: [{ title, area_key: "oss" }] },
+    const parallelCalls: [string, unknown][] = ["One", "Two", "Three"].map((title) => [
+      "propose_changes",
+      { create_tasks: [{ title, area_key: "oss" }] },
     ]);
     const prompts: string[] = [];
     await runNaturalLanguageCli(db, config, "Create three tasks", {
-      ...turn(calls).opts,
-      confirmWrite: async (s) => {
+      ...turn(parallelCalls).opts,
+      writeMode: "smart",
+      reviewPlan: async (_plan, s) => {
         prompts.push(s);
-        return "no";
+        return { action: "no" };
       },
     });
     expect(prompts).toHaveLength(1);
-    expect(listBoardTasks(db)).toHaveLength(2);
+    expect(listBoardTasks(db)).toHaveLength(0);
   } finally {
     db.close();
   }
@@ -289,13 +330,85 @@ test("cloud queries filter, order and paginate before returning visible cards", 
     expect(results[0]).toMatchObject({ total: 3, tasks: [{ title: "Card 53" }], next_offset: 2 });
     expect(results[1]).toMatchObject({
       total: 1,
-      tasks: [{ title: "Card 54", recurrence: "weekly", scheduled_at: "2026-12-26T02:00:00Z" }],
+      tasks: [
+        {
+          title: "Card 54",
+          recurrence: "weekly",
+          scheduled_at: formatPreviewTime("2026-12-26T02:00:00Z"),
+        },
+      ],
     });
     expect(results[2]).toMatchObject({
       items: [{ event_type: "scheduled" }, { event_type: "due" }],
     });
     expect(results[3]).toMatchObject({ total: 54, area_counts: { oss: 54 } });
     expect(JSON.stringify(results)).not.toContain("Card 52");
+  } finally {
+    db.close();
+  }
+});
+
+test("query_agenda uses half-open local calendar days [today 00:00, day N+1 00:00)", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const morning = new Date(2026, 11, 26, 6, 0, 0);
+    const addTask = (title: string, fields: Partial<Parameters<typeof createNode>[1]>) =>
+      createNode(db, {
+        title,
+        node_type: "task",
+        area_key: "oss",
+        privacy: "public",
+        ...fields,
+      });
+
+    addTask("Last year schedule", { scheduled_at: new Date(2025, 11, 26, 9, 0, 0).toISOString() });
+    addTask("Yesterday late", { due_at: new Date(2026, 11, 25, 23, 59, 59).toISOString() });
+    addTask("Earlier today", { scheduled_at: new Date(2026, 11, 26, 1, 0, 0).toISOString() });
+    addTask("Past defer today", { defer_until: new Date(2026, 11, 26, 1, 0, 0).toISOString() });
+    addTask("Day 6 evening", { scheduled_at: new Date(2027, 0, 1, 23, 59, 59).toISOString() });
+    addTask("Day 6 defer", { defer_until: new Date(2027, 0, 1, 23, 0, 0).toISOString() });
+    addTask("Day 7 midnight", { scheduled_at: new Date(2027, 0, 2, 0, 0, 0).toISOString() });
+
+    const { opts, results } = turn([["query_agenda", { days: 6 }]]);
+    await runNaturalLanguageCli(db, config, "Show agenda through Jan 1", {
+      ...opts,
+      now: morning,
+      readOnly: true,
+    });
+    const titles = (results[0] as { items: Array<{ title: string }> }).items.map((it) => it.title);
+    expect(titles).toEqual(["Earlier today", "Day 6 defer", "Day 6 evening"]);
+
+    // Verify calendar-day end boundary across DST spring-forward when run in America/New_York.
+    const dstDb = openDatabase({ dbPath: ":memory:" });
+    try {
+      const dstMorning = new Date(2026, 2, 8, 6, 0, 0);
+      createNode(dstDb, {
+        title: "DST end-of-day",
+        node_type: "task",
+        area_key: "oss",
+        privacy: "public",
+        scheduled_at: new Date(2026, 2, 9, 23, 59, 59).toISOString(),
+      });
+      createNode(dstDb, {
+        title: "DST excluded midnight",
+        node_type: "task",
+        area_key: "oss",
+        privacy: "public",
+        scheduled_at: new Date(2026, 2, 10, 0, 0, 0).toISOString(),
+      });
+      const dstTurn = turn([["query_agenda", { days: 1 }]]);
+      await runNaturalLanguageCli(dstDb, config, "Show next-day agenda", {
+        ...dstTurn.opts,
+        now: dstMorning,
+        readOnly: true,
+      });
+      const dstTitles = (dstTurn.results[0] as { items: Array<{ title: string }> }).items.map(
+        (it) => it.title,
+      );
+      expect(dstTitles).toEqual(["DST end-of-day"]);
+    } finally {
+      dstDb.close();
+    }
   } finally {
     db.close();
   }

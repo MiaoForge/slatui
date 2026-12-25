@@ -10,8 +10,8 @@ import {
 import { formatLocalDateTime, parseConferenceDeadline, parseTimeInput } from "../services/time.ts";
 import type { InboxParseState, MilestoneRecord, NodeRecord } from "../types.ts";
 import { addChecklistItem } from "./checklists.ts";
-import { beginDraftBatch } from "./draft-batch.ts";
 import { addDependency, DependencyCycleError } from "./deps.ts";
+import { beginDraftBatch } from "./draft-batch.ts";
 import { createMilestone } from "./milestones.ts";
 import {
   createNode,

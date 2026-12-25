@@ -47,6 +47,7 @@ import {
   type ExplicitRouteChoice,
 } from "./schemas.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
+import { composeSkillPrompt } from "./skills.ts";
 import { createThinkStreamFilter, generateStructuredObject, stripThinkTags } from "./structured.ts";
 import {
   buildReadTools,
@@ -159,33 +160,6 @@ const MAX_PLAN_REVISIONS = 10;
 const MAX_CLARIFICATION_ROUNDS = 2;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function buildGroomingRules(lang: PromptLanguage): string {
-  if (lang === "zh") {
-    return [
-      "任务专业化整理（严格忠实于用户陈述的事实，严禁编造未提及的技术细节或多余卡片）：",
-      "- **卡片粒度（最高优先级规则）：默认 1 件事 / 1 个目标 / 1 个交付物 = 1 张看板卡片。** 该事件所属的全部准备步骤、材料制作、审阅跟进与收尾动作，一律放进**同一张卡片的 `checklist`**（已完成的步骤设为 `{ title: '...', done: true }`，未完成的设为 `{ title: '...', done: false }`），**严禁拆成多张散落的看板卡片**！",
-      "- 如果该卡片目前在等待他人确认/审核（如等老师看 slides），直接在这**同一张卡片**上设置 `status: 'waiting'` + `blocker_note`（不要另建一张「等待…」卡片）。",
-      "- **仅在以下两种情况才创建多张卡片**：(1) 用户明确提到彼此**完全独立**的多个事件/任务（如「周三交电费，下个月1号交房租」或「明天跟张老师开会，晚上买猫粮，后天审 PR」）；(2) 用户**明确要求**单独建卡追踪某个前置任务（如「单独建一张调研卡」「分开记两个任务」）。",
-      "- 示例：「下周二下午 ZTE 验收，slides 已准备好待老师审核，还需写项目介绍」→ **只建 1 张卡** `ZTE 第一期验收`（kind: 'meet'，scheduled_at: '2026-12-22'（只写日期，绝不编造时刻！），status: 'waiting'，blocker_note: '等待老师审核验收 slides'，notes: '下午，具体时段待定'，checklist: [{ title: '准备验收 slides', done: true }, { title: '跟进老师审核验收 slides', done: false }, { title: '准备项目介绍材料', done: false }]）。",
-      "- **时间规则**：用户未确定具体钟点（如「不确定时间」「时间待定」「下午」未说几点）时，只传**日期字符串**（如 `'2026-12-22'`），**严禁编造 `'14:00'` 或 `'09:00'` 等时刻**，并在 `notes` 注明「具体时段待定」。会议/日程时间放入 `scheduled_at`；**不要**把同一天复制填进 `due_at`（只有存在独立截止日期时才填 `due_at`）。",
-      "- 将口语化表述整理为简洁、专业、可直接执行的动宾或名词短语标题（去掉「我要」「顺便」「一下」「目前还不知道」等口语词，保留关键名词和专有名词）。前置依赖（仅当确实是多张独立卡片时）使用 `blocked_by_refs`；按紧迫度设置合理优先级（如 3 天内临近会议/截止设 `high`）。",
-      "- 宽泛任务（调研、准备、实验等）可附 2-3 条简短、有依据、非臆造的 checklist 步骤；严禁虚构用户未提及的框架、构建或交付物。",
-      "- 所有标题、备注、清单、说明、反问原因与问题、以及回答均必须使用自然简洁的中文；提及领域请用「科研 / 开源 / 生活」，不要暴露 research / oss / life 等内部键名。",
-    ].join("\n");
-  }
-  return [
-    "Task grooming (stay 100% faithful to stated facts — NEVER invent unmentioned technical specifics or extra cards):",
-    "- **Card granularity (#1 rule): DEFAULT is 1 event / 1 goal / 1 deliverable = 1 single Board card.** Put all preparation steps, materials, review follow-ups, and sub-steps for that same event inside **that single card's `checklist`** (mark already-finished items as `{ title: '...', done: true }`, remaining items as `{ title: '...', done: false }`). Do NOT split one event into multiple scattered Board cards!",
-    "- If that card is currently waiting on someone (e.g., advisor reviewing slides), reflect it on the **same card** via `status: 'waiting'` + `blocker_note` — never create a separate 'Wait for...' card.",
-    "- **ONLY create multiple cards** when (1) the user mentions **genuinely independent** events/tasks (e.g., 'pay electric bill Wednesday, pay rent on the 1st'), OR (2) the user **explicitly asks** to track a prerequisite as its own separate card (e.g., 'make a separate research card').",
-    "- Example: 'ZTE phase-1 review next Tuesday afternoon, slides ready and awaiting advisor review, still need project intro' -> **1 single card** `ZTE phase-1 review` (kind: 'meet', scheduled_at: '2026-12-22' (date-only — never invent a clock time!), status: 'waiting', blocker_note: 'Waiting for advisor to review slides', notes: 'Afternoon, exact time TBD', checklist: [{ title: 'Prepare review slides', done: true }, { title: 'Follow up on advisor slide review', done: false }, { title: 'Prepare project intro material', done: false }]).",
-    "- **Time rules**: When the exact clock time is unspecified or uncertain ('afternoon', 'time TBD'), pass **date-only** (e.g., `'2026-12-22'`) — NEVER fabricate `'14:00'` or `'09:00'` — and note `'time TBD'` in `notes`. Put meeting/event dates in `scheduled_at`; do NOT copy the same date into `due_at` unless there is a distinct deadline.",
-    "- Turn casual colloquial phrasing into crisp, professional, action-oriented noun/verb-object titles (strip filler like 'I need to', 'just', 'maybe'; preserve key names and terms accurately). Only use `blocked_by_refs` when two genuinely separate cards have a dependency. Assign realistic priority (e.g., `high` for imminent <3d deadlines/meetings).",
-    "- For broad tasks (research, preparation, experiments), optionally include 2-3 brief, grounded, non-speculative checklist steps; never hallucinate unmentioned frameworks, builds, or deliverables.",
-    "- CRITICAL: Write ALL titles, notes, checklists, explanations, clarification reasons/questions, and answers strictly in English (even if existing workspace tasks are in another language).",
-  ].join("\n");
-}
-
 function combineSignal(abortSignal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
   if (abortSignal && timeoutMs) {
     return AbortSignal.any([abortSignal, AbortSignal.timeout(timeoutMs)]);
@@ -200,6 +174,29 @@ function dateKey(now: Date): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+// Guard against models claiming a write succeeded when zero tools wrote or staged anything.
+// Avoid matching status summaries ("已完成"), negations ("未记录"), or offers ("需要我帮你记录吗").
+const ZH_WRITE_CLAIM_RE =
+  /(?:^|[，,。！!；;\n]\s*)(?:好的[，,、！!\s]*)?(?:我|任务|待办|卡片)?(?:已|已经)(?:帮你|为你|为您)?(?:记录|记下|添加|创建|新建|写入|保存|更新|修改|挂上|入库)(?!的)(?:了|好|「|『|“|"|#|到|至|进|入|任务|待办|卡片|$)/;
+const ZH_WRITE_NEG_RE =
+  /(?:未|没|没有|不|尚未|无法|未能|如果|若|是否)(?:帮你|为你|为您)?(?:已|已经)?(?:记录|记下|添加|创建|新建|写入|保存|更新|修改|挂上|入库)/;
+const EN_WRITE_CLAIM_RE =
+  /(?:^|[.!;\n]\s*)(?:ok(?:ay)?[.,!\s]+|done[.,!\s]+|got it[.,!\s]+)?(?:i(?:'ve| have)\s+|i\s+)?(?:added|created|recorded|saved|updated|logged|captured|scheduled)\s+(?:the\s+|this\s+|a\s+|an\s+|your\s+|it\b|task\b|card\b|#\d+|["“「])/i;
+const EN_WRITE_NEG_RE =
+  /\b(?:not|never|haven't|didn't|don't|cannot|can't|unable to|if|whether)\s+(?:yet\s+)?(?:added|created|recorded|saved|updated|logged|captured|scheduled)\b/i;
+
+function claimsUnwrittenMutation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  for (const clause of trimmed.split(/[。！？!?;\n]+/)) {
+    const c = clause.trim();
+    if (!c) continue;
+    if (ZH_WRITE_CLAIM_RE.test(c) && !ZH_WRITE_NEG_RE.test(c)) return true;
+    if (EN_WRITE_CLAIM_RE.test(c) && !EN_WRITE_NEG_RE.test(c)) return true;
+  }
+  return false;
 }
 
 function formatStreamError(error: unknown): string {
@@ -311,38 +308,20 @@ export async function runNaturalLanguageCli(
   const isTTY = options.isTTY ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const canClarify = !options.readOnly && isTTY && Boolean(options.askUser);
 
-  const modeNote = options.readOnly
-    ? "You are in READ-ONLY mode (`slt ask`). Answer strictly using the workspace snapshot and read tools. Do not claim to have modified any tasks. In Q&A or help replies, conclude cleanly without tacking on a conversational follow-up offer like '需要我帮你排一下顺序吗？' or 'Would you like me to...?'."
-    : [
-        "For ANY brand-new capture or planning request, call `submit_intake` with NO preamble prose (NEVER call `propose_changes` directly for brand-new captures). For updating existing `#seq_id` tasks, call `propose_changes` (`update_tasks`) directly in ONE batch with NO preamble prose.",
-        canClarify
-          ? "Clarification decision: For brand-new captures, `submit_intake` lets the deterministic slot engine ask any missing questions from `intake.yaml` — just report every slot honestly as `known`, `tbd`, or `missing`. For updating existing `#seq_id` tasks, call `ask_user` if the target `#seq_id` or update value is ambiguous. Never output raw prose questions without `submit_intake` or `ask_user`."
-          : "Do NOT ask follow-up questions or tell the user to reply — this is a non-interactive one-shot command.",
-        buildIntakeSchemaPrompt(intakeSpec, lang),
-        "Keep `propose_changes.note` / `submit_intake.note` ultra-short (at most 1 short sentence, only when genuinely helpful; omit when obvious).",
-        "NEVER mention internal field, tool, or schema names (`blocked_by_refs`, `propose_changes`, `submit_intake`, `ask_user`, `scheduled_at`, `due_at`, `backlog`, `in_progress`, `target_project_ref`, `notes`) in `note`, `notes`, `ask_user` questions, or user-facing answers. Speak plain, natural everyday language.",
-        "When updating a previously TBD meeting time to a specific time, remove stale '具体时段待定' / 'time TBD' wording from `notes` if present.",
-        "Do NOT invent new projects unless explicitly requested or clearly launching a multi-stage initiative.",
-        "Do NOT split a single event/goal into multiple scattered cards — keep its prep, review, and follow-up steps inside ONE card's `checklist` (mark completed ones `done: true`), and put waiting state on that same card.",
-        "AI never deletes data directly for safety; if a user asks how to remove/undo items, tell them they can run `slt undo` for recent changes or archive/remove items in the interactive board (`slt`). Never tell beginners 'this tool has no delete feature'.",
-        "In Q&A or help replies, conclude cleanly without tacking on a conversational follow-up offer like '需要我帮你排一下顺序吗？' or 'Would you like me to...?'."
-      ].join("\n");
-
-  const system = [
-    "You are slatui's concise terminal assistant for multi-area personal work (research, OSS, life).",
-    "This is a terminal task helper, NOT a rambling chatbot:",
-    "- NEVER narrate tool calls (e.g. '我先查一下工作区…', 'Let me check…').",
-    "- Check the `Active Tasks` and `Projects` snapshot below first to avoid unnecessary read-tool calls.",
-    modeNote,
-    "Answer board questions from tool results. Use get_workspace_overview for counts, query_tasks filters for lists, query_agenda for appointments, and get_task_detail only for specific missing details. Check totals before assuming a page is complete.",
-    "A card number (卡号) means #seq_id. For a schedule (日程), filter event_type=scheduled. Filter 高优先级 / 优先级高 by priority=high only. For the highest priority (优先级最高) sort by priority instead. For recommendations use status, blockers and dates. Label guesses about feasibility or effort.",
-    "Task totals exclude the Inbox. You cannot check the Inbox here. If a keyword search and a broader search both miss, say no matching card was found in the visible scope.",
-    buildGroomingRules(lang),
-    "Always cite #seq_id when mentioning existing tasks.",
-    "",
-    "Workspace snapshot:",
-    skeleton,
-  ].join("\n");
+  const intakeSchemaPrompt = options.readOnly
+    ? undefined
+    : buildIntakeSchemaPrompt(intakeSpec, lang);
+  const buildTurnSystem = (allowClarification: boolean): string =>
+    [
+      composeSkillPrompt(options.readOnly ? "read_query" : "capture_and_revise", {
+        lang,
+        allowClarification,
+        intakeSchemaPrompt,
+      }),
+      "",
+      "Workspace snapshot:",
+      skeleton,
+    ].join("\n");
 
   const runTurn = async (
     messages: ModelMessage[],
@@ -357,6 +336,7 @@ export async function runNaturalLanguageCli(
     let stagedPlan: StagedWritePlan | null = null;
     let stagedIntake: IntakeState | null = null;
     let pendingClarification: ClarificationRequest | null = null;
+    const system = buildTurnSystem(allowClarification);
     const tools = options.readOnly
       ? readTools
       : {
@@ -364,6 +344,7 @@ export async function runNaturalLanguageCli(
           ...buildStagingTool(db, config, {
             now,
             scope,
+            intakeSpec,
             allowClarification,
             onStagePlan: (plan) => {
               stagedPlan = mergeStagedPlans(stagedPlan, plan);
@@ -476,11 +457,19 @@ export async function runNaturalLanguageCli(
   let savedToInbox = false;
   let cancelled = false;
 
-  if (!options.readOnly && currentIntake) {
+  const resolveIntake = async (
+    initialIntake: IntakeState,
+    allowIntakeClarify: boolean,
+  ): Promise<{
+    intake: IntakeState;
+    plan: StagedWritePlan | null;
+    wasCancelled: boolean;
+  }> => {
+    let working = initialIntake;
     const askedSlotKeys = new Set<string>();
-    for (let round = 0; round <= intakeSpec.max_clarify_rounds; round += 1) {
+    for (let round = 0; ; round += 1) {
       const evaluation = evaluateIntakeState(
-        currentIntake,
+        working,
         intakeSpec,
         config,
         lang,
@@ -490,15 +479,19 @@ export async function runNaturalLanguageCli(
 
       if (
         evaluation.ready ||
+        !allowIntakeClarify ||
         !isTTY ||
         !options.askUser ||
-        round === intakeSpec.max_clarify_rounds
+        round >= intakeSpec.max_clarify_rounds
       ) {
         if (!evaluation.ready) {
-          currentIntake = resolveSkippedIntakeState(currentIntake, intakeSpec, config);
+          working = resolveSkippedIntakeState(working, intakeSpec, config, scope);
         }
-        activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
-        break;
+        return {
+          intake: working,
+          plan: compileIntakeToStagedPlan(working, intakeSpec, db, config, now, lang, scope),
+          wasCancelled: false,
+        };
       }
 
       for (const q of evaluation.questions) {
@@ -507,28 +500,34 @@ export async function runNaturalLanguageCli(
       const reply = await options.askUser({
         reason: evaluation.capturedSummary,
         questions: evaluation.questions.map((q) => q.text),
-        items: buildClarificationItems(evaluation.questions, config, now, lang),
+        items: buildClarificationItems(evaluation.questions, config, now, lang, scope),
       });
       if (reply.action === "cancel") {
-        cancelled = true;
-        break;
+        return { intake: working, plan: null, wasCancelled: true };
       }
       if (reply.action === "skip") {
-        currentIntake = resolveSkippedIntakeState(currentIntake, intakeSpec, config);
-        activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
-        break;
+        working = resolveSkippedIntakeState(working, intakeSpec, config, scope);
+        return {
+          intake: working,
+          plan: compileIntakeToStagedPlan(working, intakeSpec, db, config, now, lang, scope),
+          wasCancelled: false,
+        };
       }
 
       if (reply.deterministicOnly && reply.slotAnswers) {
-        currentIntake = applyDeterministicSlotAnswers(currentIntake, reply.slotAnswers, intakeSpec);
+        working = applyDeterministicSlotAnswers(working, reply.slotAnswers, intakeSpec);
         continue;
+      }
+
+      if (!scope.permitsReferences(reply.text)) {
+        throw new PrivacyRouteError("Scope unavailable for this model. Choose a private profile.");
       }
 
       options.onClarifyResume?.(false);
       const mergeStart = Date.now();
-      currentIntake = await mergeIntakeReply({
+      working = await mergeIntakeReply({
         model,
-        currentIntake,
+        currentIntake: working,
         askedQuestions: evaluation.questions.map((q) => q.text),
         userReply: reply.text,
         spec: intakeSpec,
@@ -542,10 +541,18 @@ export async function runNaturalLanguageCli(
       });
       options.onTurnComplete?.({ elapsedMs: Date.now() - mergeStart, kind: "plan" });
     }
+  };
+
+  if (!options.readOnly && currentIntake) {
+    const resolved = await resolveIntake(currentIntake, canClarify);
+    currentIntake = resolved.intake;
+    activePlan = resolved.plan;
+    cancelled = resolved.wasCancelled;
   } else {
     while (
       canClarify &&
       !hasStagedMutations(activePlan) &&
+      !lastResult.stagedIntake &&
       lastResult.clarification &&
       options.askUser &&
       clarificationRounds < MAX_CLARIFICATION_ROUNDS
@@ -567,20 +574,39 @@ export async function runNaturalLanguageCli(
         history.push({
           role: "user",
           content:
-            "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information via propose_changes (do not ask again).",
+            "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; do not ask again).",
         });
         options.onClarifyResume?.(true);
         lastResult = await runTurn(history, false);
+        if (lastResult.stagedIntake) {
+          const resolved = await resolveIntake(lastResult.stagedIntake, false);
+          currentIntake = resolved.intake;
+          activePlan = resolved.plan;
+          cancelled = resolved.wasCancelled;
+          break;
+        }
       } else {
+        if (!scope.permitsReferences(reply.text)) {
+          throw new PrivacyRouteError(
+            "Scope unavailable for this model. Choose a private profile.",
+          );
+        }
         const stillAllow = clarificationRounds < MAX_CLARIFICATION_ROUNDS;
         history.push({
           role: "user",
           content: stillAllow
-            ? `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (or ask_user only if a critical ambiguity still remains).`
-            : `User clarification: ${reply.text}\nNow call propose_changes with the complete structured plan (do not ask again).`,
+            ? `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; call ask_user only if a critical ambiguity still remains).`
+            : `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; do not ask again).`,
         });
         options.onClarifyResume?.(false);
         lastResult = await runTurn(history, stillAllow);
+        if (lastResult.stagedIntake) {
+          const resolved = await resolveIntake(lastResult.stagedIntake, stillAllow);
+          currentIntake = resolved.intake;
+          activePlan = resolved.plan;
+          cancelled = resolved.wasCancelled;
+          break;
+        }
       }
       activePlan = lastResult.stagedPlan;
     }
@@ -599,23 +625,35 @@ export async function runNaturalLanguageCli(
   if (!cancelled && !options.readOnly && hasStagedMutations(activePlan) && activePlan) {
     if (!isTTY || writeMode === "inbox") {
       recordOutcome(
-        saveStagedPlanToInbox(db, config, activePlan, {
-          routeUsed: route.trust,
-          modelUsed: route.profile.model,
-          rawInput: trimmed,
-          lang,
-        }),
+        saveStagedPlanToInbox(
+          db,
+          config,
+          activePlan,
+          {
+            routeUsed: route.trust,
+            modelUsed: route.profile.model,
+            rawInput: trimmed,
+            lang,
+          },
+          scope,
+        ),
       );
     } else if (writeMode === "smart" && isSimpleSmartAutoCommit(activePlan)) {
-      recordOutcome(commitStagedPlan(db, config, activePlan, now, lang));
+      recordOutcome(commitStagedPlan(db, config, activePlan, now, lang, scope));
     } else if (!options.reviewPlan) {
       recordOutcome(
-        saveStagedPlanToInbox(db, config, activePlan, {
-          routeUsed: route.trust,
-          modelUsed: route.profile.model,
-          rawInput: trimmed,
-          lang,
-        }),
+        saveStagedPlanToInbox(
+          db,
+          config,
+          activePlan,
+          {
+            routeUsed: route.trust,
+            modelUsed: route.profile.model,
+            rawInput: trimmed,
+            lang,
+          },
+          scope,
+        ),
       );
     } else {
       for (let round = 0; round <= MAX_PLAN_REVISIONS; round += 1) {
@@ -630,7 +668,7 @@ export async function runNaturalLanguageCli(
             break;
           }
           activePlan = planToCommit;
-          recordOutcome(commitStagedPlan(db, config, activePlan, now, lang));
+          recordOutcome(commitStagedPlan(db, config, activePlan, now, lang, scope));
           break;
         }
         if (decision.action === "inbox") {
@@ -641,12 +679,18 @@ export async function runNaturalLanguageCli(
           }
           activePlan = planToSave;
           recordOutcome(
-            saveStagedPlanToInbox(db, config, activePlan, {
-              routeUsed: route.trust,
-              modelUsed: route.profile.model,
-              rawInput: trimmed,
-              lang,
-            }),
+            saveStagedPlanToInbox(
+              db,
+              config,
+              activePlan,
+              {
+                routeUsed: route.trust,
+                modelUsed: route.profile.model,
+                rawInput: trimmed,
+                lang,
+              },
+              scope,
+            ),
           );
           break;
         }
@@ -662,6 +706,12 @@ export async function runNaturalLanguageCli(
 
         if (decision.plan) {
           activePlan = decision.plan;
+        }
+
+        if (!scope.permitsReferences(decision.feedback)) {
+          throw new PrivacyRouteError(
+            "Scope unavailable for this model. Choose a private profile.",
+          );
         }
 
         if (currentIntake) {
@@ -685,18 +735,51 @@ export async function runNaturalLanguageCli(
             abortSignal: options.abortSignal,
           });
           options.onTurnComplete?.({ elapsedMs: Date.now() - reviseStart, kind: "plan" });
-          activePlan = compileIntakeToStagedPlan(currentIntake, intakeSpec, db, config, now, lang);
+          activePlan = compileIntakeToStagedPlan(
+            currentIntake,
+            intakeSpec,
+            db,
+            config,
+            now,
+            lang,
+            scope,
+          );
         } else {
           history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });
           history.push({
             role: "user",
-            content: `Revise the plan based on feedback: ${decision.feedback}. Call propose_changes with the complete updated plan.`,
+            content: `Revise the plan based on feedback: ${decision.feedback}. Submit the complete updated plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks).`,
           });
           options.onReviseStart?.(round + 1);
           lastResult = await runTurn(history, false);
-          activePlan = lastResult.stagedPlan;
+          if (lastResult.stagedIntake) {
+            const resolved = await resolveIntake(lastResult.stagedIntake, false);
+            currentIntake = resolved.intake;
+            activePlan = resolved.plan;
+            cancelled = resolved.wasCancelled;
+            if (cancelled) break;
+          } else {
+            activePlan = lastResult.stagedPlan;
+          }
         }
       }
+    }
+  }
+
+  if (
+    !cancelled &&
+    !hasStagedMutations(activePlan) &&
+    !currentIntake &&
+    !lastResult.clarification &&
+    writeEffects.length === 0
+  ) {
+    if (!lastResult.text.trim()) {
+      throw new Error("AI returned no answer. No changes made.");
+    }
+    if (!options.readOnly && claimsUnwrittenMutation(lastResult.text)) {
+      throw new Error(
+        "AI claimed changes were saved, but no changes were applied. Please retry or use `slt add` / `slt do`.",
+      );
     }
   }
 
@@ -749,12 +832,7 @@ export async function runDecompose(
   const skeleton = buildWorkspaceContextSkeleton(db, config, now, scope);
 
   const system = [
-    "You convert unstructured notes, emails, or messages into structured slatui tasks, optional project creation, and optional hard milestones.",
-    "Reuse an existing project slug in `target_project_ref` (e.g. `@cvpr-paper`) whenever applicable instead of inventing a new project.",
-    "Only fill `create_project` if the text clearly starts a brand-new multi-stage project not listed below.",
-    "Default to 1 event / 1 goal = 1 card with its preparation/review steps inside `checklist` (mark completed ones `done: true`).",
-    "Convert relative dates using the current local time shown below.",
-    buildGroomingRules(lang),
+    composeSkillPrompt("decompose_ingest", { lang }),
     "",
     "Workspace snapshot:",
     skeleton,
@@ -905,10 +983,7 @@ export async function runDailyTriage(
   const report = buildSummaryForTriage(db, config, areaKey, now, scope);
 
   const system = [
-    "You are a concise daily planner. Pick at most 3 `top_focus` tasks for today (each with `seq_id`, `reason`, and concrete `next_action`), and add up to 5 deadline/stale-waiting/conflict items in `warnings` (each with `severity`, `area_key`, `message`, optional `seq_id`).",
-    "Always reference existing task `seq_id` integers from the workspace data below. Do not invent seq_ids.",
-    "Write `reason`, `next_action`, and `warnings[].message` in the SAME primary language as the user's tasks (e.g. Simplified Chinese if tasks are mostly Chinese).",
-    "NEVER start `warnings[].message` with `#seq_id` because the UI already displays `#seq_id` beside the message.",
+    composeSkillPrompt("daily_triage", { lang: "en" }),
     "",
     "Workspace snapshot:",
     skeleton,
@@ -1057,10 +1132,9 @@ export async function runChecklistSplit(
   const existingSteps =
     detail?.checklists.map((c) => `- [${c.done ? "x" : " "}] ${c.title}`).join("\n") || "(none)";
 
-  const system = [
-    "Break the task below into 1 to 8 concrete, ordered, actionable checklist sub-steps.",
-    "Avoid duplicating steps already present.",
-  ].join("\n");
+  const system = composeSkillPrompt("checklist_split", {
+    lang: detectPromptLanguage(target.title),
+  });
 
   const prompt = [
     `Task #${target.seq_id} [${target.area_key}] (${target.kind}): ${target.title}`,
@@ -1114,10 +1188,7 @@ export async function runReportPolish(
   }
   const deterministicMd = formatReportMarkdown(reportData, config);
 
-  const system =
-    lang === "zh"
-      ? "你是一名简洁准确的周报编辑。请基于以下确定性数据润色为结构清晰的中文 Markdown 周报（已完成、进行中、阻塞与风险、近期里程碑、下周建议）。严禁捏造未出现的任务编号、进度或日期。"
-      : "You are a concise progress-report editor. Polish the deterministic report below into a crisp English Markdown update (Completed, In Progress, Waiting/Risks, Upcoming Milestones, Next Week Focus). Never invent task IDs, metrics, or dates.";
+  const system = composeSkillPrompt("report_polish", { lang });
 
   const stream = streamText({
     model,

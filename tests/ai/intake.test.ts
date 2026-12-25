@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import {
+  buildIntakeSchemaPrompt,
   compileIntakeToStagedPlan,
   evaluateIntakeState,
   IntakeStateSchema,
   type IntakeStateWire,
+  IntakeStateWireSchema,
+  mergeIntakeReply,
   normalizeIntakeWireState,
   normalizeWireSlot,
   resolveItemKind,
@@ -297,7 +300,10 @@ describe("Declarative Intake Paradigm Engine", () => {
         ],
       });
       const dupPlan = compileIntakeToStagedPlan(dupEvent, spec, db, config, now, "zh");
-      expect(dupPlan.create_tasks[0]?.notes).toBe("下午时段待定，线上/线下待定");
+      // Date-only event keeps date in notes with no fabricated 23:59:59 appointment,
+      // while TBD wording already present in notes is not duplicated.
+      expect(dupPlan.create_tasks[0]?.scheduled_at).toBeNull();
+      expect(dupPlan.create_tasks[0]?.notes).toBe("下午时段待定，线上/线下待定\n2026-12-22");
     } finally {
       db.close();
     }
@@ -825,6 +831,301 @@ describe("Declarative Intake Paradigm Engine", () => {
       expect(standalone.create_tasks[0]?.kind).toBe("pr");
       expect(standalone.create_tasks[1]?.area_key).toBe("oss");
       expect(standalone.create_tasks[1]?.kind).toBe("code");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("strict wire schema rejects unknown/legacy time keys (due_at, due_date) in submit_intake and mergeIntakeReply instead of silently dropping deadlines", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      // Prompt maps spec slots to real wire keys so models aren't misled by YAML names.
+      const promptEn = buildIntakeSchemaPrompt(spec, "en");
+      expect(promptEn).toContain("required=[title, area, scope, date]");
+      expect(promptEn).not.toContain("required=[title, area, scope, due_date]");
+      expect(promptEn).toContain(
+        "required=[project.title, project.area, items], ask_if_missing=[project.deadline]",
+      );
+      expect(promptEn).not.toContain("project_title");
+
+      // Direct Zod check rejects wrong key, legacy key, and conflicting keys.
+      for (const extra of [
+        { due_at: "2026-12-26T23:50" },
+        { due_date: "2026-12-26" },
+        { date: "2026-12-26", due_at: "2026-12-27T10:00" },
+      ]) {
+        const res = IntakeStateWireSchema.safeParse({
+          shape: "single_card",
+          archetype: "deliverable",
+          items: [{ archetype: "deliverable", title: "Submit form", area: "life", ...extra }],
+        });
+        expect(res.success).toBe(false);
+      }
+
+      // Real runNaturalLanguageCli: wrong `due_at` -> SDK rejects -> model retries with `date` + `time_window`.
+      let step = 0;
+      const prompts: string[] = [];
+      const selfCorrectModel = new MockLanguageModelV4({
+        doStream: async (o) => {
+          prompts.push(JSON.stringify(o.prompt));
+          step += 1;
+          if (step === 1) {
+            return submitIntakeStream({
+              shape: "single_card",
+              archetype: "deliverable",
+              items: [
+                {
+                  archetype: "deliverable",
+                  title: "Submit dorm transfer",
+                  area: "life",
+                  scope: "application",
+                  due_at: "2026-12-26T23:50",
+                } as unknown as IntakeStateWire["items"][number],
+              ],
+            });
+          }
+          return submitIntakeStream({
+            shape: "single_card",
+            archetype: "deliverable",
+            items: [
+              {
+                archetype: "deliverable",
+                title: "Submit dorm transfer",
+                area: "life",
+                scope: "application",
+                date: "2026-12-26",
+                time_window: "23:50",
+              },
+            ],
+          });
+        },
+      });
+      await runNaturalLanguageCli(db, config, "Submit dorm transfer by 23:50 today", {
+        now,
+        explicitRoute: "local",
+        writeMode: "confirm",
+        isTTY: true,
+        reviewPlan: async () => ({ action: "yes" }),
+        modelFactory: () => selfCorrectModel,
+      });
+      expect(prompts[1]).toContain("due_at");
+      expect(listBoardTasks(db)[0]?.due_at).toBe(new Date(2026, 11, 26, 23, 50, 0).toISOString());
+
+      // Without retry, legacy `due_date` writes zero cards instead of silently dropping the date.
+      let legacyStep = 0;
+      const legacyNoRetry = new MockLanguageModelV4({
+        doStream: async () => {
+          legacyStep += 1;
+          if (legacyStep === 1) {
+            return submitIntakeStream({
+              shape: "single_card",
+              archetype: "deliverable",
+              items: [
+                {
+                  archetype: "deliverable",
+                  title: "Send report",
+                  area: "research",
+                  scope: "draft",
+                  due_date: "2026-12-26",
+                } as unknown as IntakeStateWire["items"][number],
+              ],
+            });
+          }
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                { type: "text-start", id: "r" },
+                { type: "text-delta", id: "r", delta: "Missing valid date field; nothing saved." },
+                { type: "text-end", id: "r" },
+                {
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "stop" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        },
+      });
+      await runNaturalLanguageCli(db, config, "Send report today", {
+        now,
+        explicitRoute: "local",
+        writeMode: "confirm",
+        isTTY: true,
+        reviewPlan: async () => ({ action: "yes" }),
+        modelFactory: () => legacyNoRetry,
+      });
+      expect(listBoardTasks(db)).toHaveLength(1);
+
+      // mergeIntakeReply rejects `due_at` and recovers via corrective retry with `date` + `time_window`.
+      const initial = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "deliverable",
+        items: [{ archetype: "deliverable", title: "Submit form", area: "life", scope: "form" }],
+      });
+      let mergeCall = 0;
+      const mergePrompts: string[] = [];
+      const mergeModel = new MockLanguageModelV4({
+        doGenerate: async (o) => {
+          mergePrompts.push(JSON.stringify(o.prompt));
+          mergeCall += 1;
+          const payload =
+            mergeCall === 1
+              ? {
+                  shape: "single_card",
+                  archetype: "deliverable",
+                  items: [
+                    {
+                      archetype: "deliverable",
+                      title: "Submit form",
+                      area: "life",
+                      scope: "form",
+                      due_at: "2026-12-26T23:50",
+                    },
+                  ],
+                }
+              : {
+                  shape: "single_card",
+                  archetype: "deliverable",
+                  items: [
+                    {
+                      archetype: "deliverable",
+                      title: "Submit form",
+                      area: "life",
+                      scope: "form",
+                      date: "2026-12-26",
+                      time_window: "23:50",
+                    },
+                  ],
+                };
+          return {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: makeUsage(),
+            warnings: [],
+          };
+        },
+      });
+      const merged = await mergeIntakeReply({
+        model: mergeModel,
+        currentIntake: initial,
+        askedQuestions: ["When is it due?"],
+        userReply: "Today 23:50",
+        spec,
+        config,
+        now,
+        lang: "en",
+        skeleton: "",
+      });
+      expect(mergeCall).toBeGreaterThanOrEqual(2);
+      expect(merged.items[0]?.slots.date).toEqual(KNOWN("2026-12-26"));
+      expect(merged.items[0]?.slots.time_window).toEqual(KNOWN("23:50"));
+    } finally {
+      db.close();
+    }
+  });
+
+  test("preserves time ranges, compound windows, dateless clocks, and explicit UTC/offset timezones", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const compileEvent = (date: string | null, time_window: string | null, notes = "") =>
+        compileIntakeToStagedPlan(
+          normalizeIntakeWireState({
+            shape: "single_card",
+            archetype: "event",
+            items: [{ archetype: "event", title: "Event", area: "life", date, time_window, notes }],
+          }),
+          spec,
+          db,
+          config,
+          now,
+          "zh",
+        ).create_tasks[0];
+
+      // 1. Exact single clock consumes cleanly with empty notes.
+      const exact = compileEvent("2026-12-30", "09:00");
+      expect(exact?.scheduled_at).toBe(new Date(2026, 11, 30, 9, 0, 0).toISOString());
+      expect(exact?.notes).toBe("");
+
+      // 2. Time range keeps start time and preserves range in notes (and is never misread as UTC-12).
+      const range = compileEvent("2026-12-30", "14:00-15:00");
+      expect(range?.scheduled_at).toBe(new Date(2026, 11, 30, 14, 0, 0).toISOString());
+      expect(range?.notes).toContain("14:00-15:00");
+
+      const negLikeRange = compileEvent("2026-12-30", "09:00-12:00");
+      expect(negLikeRange?.scheduled_at).toBe(new Date(2026, 11, 30, 9, 0, 0).toISOString());
+      expect(negLikeRange?.notes).toContain("09:00-12:00");
+
+      // 3. Compound multi-time text preserves the full text in notes.
+      const compound = compileEvent("2026-12-31", "上午 9:00 送去，下午 5:00 接回");
+      expect(compound?.scheduled_at).toBe(new Date(2026, 11, 31, 9, 0, 0).toISOString());
+      expect(compound?.notes).toContain("上午 9:00 送去，下午 5:00 接回");
+
+      // 4. Symmetric prefix/suffix UTC, GMT, Z, offsets, and ranges with timezone.
+      expect(compileEvent("2026-12-30", "09:00 UTC")?.scheduled_at).toBe(
+        "2026-12-30T09:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "UTC 09:00")?.scheduled_at).toBe(
+        "2026-12-30T09:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "UTC+05:30 10:15")?.scheduled_at).toBe(
+        "2026-12-30T04:45:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "13:00-14:30 UTC")?.scheduled_at).toBe(
+        "2026-12-30T13:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "UTC 01:00–02:00")?.scheduled_at).toBe(
+        "2026-12-30T01:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "09:00 GMT+0")?.scheduled_at).toBe(
+        "2026-12-30T09:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "09:00Z")?.scheduled_at).toBe("2026-12-30T09:00:00.000Z");
+      expect(compileEvent("2026-12-30", "09:00 UTC+2")?.scheduled_at).toBe(
+        "2026-12-30T07:00:00.000Z",
+      );
+      expect(compileEvent("2026-12-30", "13:00 -14:30")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 13, 0, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "09:00 PM")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 21, 0, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "下午 3:00")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 15, 0, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "by 23:50")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 23, 50, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "from 14:00 to 15:00")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 14, 0, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "at 8:30 AM")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 8, 30, 0).toISOString(),
+      );
+      expect(compileEvent("2026-12-30", "9:00 sharp")?.scheduled_at).toBe(
+        new Date(2026, 11, 30, 9, 0, 0).toISOString(),
+      );
+      const enSpan = compileEvent("2026-12-30", "9:00 to 11:00 AM");
+      expect(enSpan?.scheduled_at).toBe(new Date(2026, 11, 30, 9, 0, 0).toISOString());
+      expect(enSpan?.notes).toContain("9:00 to 11:00 AM");
+      const enCompound = compileEvent("2026-12-30", "8:00 drop off, 4:30 PM pick up");
+      expect(enCompound?.scheduled_at).toBe(new Date(2026, 11, 30, 8, 0, 0).toISOString());
+      expect(enCompound?.notes).toContain("8:00 drop off, 4:30 PM pick up");
+
+      // 5. Ambiguous/invalid timezone abbreviations & ranges are rejected.
+      for (const bad of ["09:00 CST", "CST 09:00", "10:00-11:00 PST", "13:00 UTC+29:59"]) {
+        expect(() => compileEvent("2026-12-30", bad)).toThrow(/timezone/i);
+      }
+
+      // 6. Clock time without a known date never invents a date and stays in notes.
+      const dateless = compileEvent(null, "15:30");
+      expect(dateless?.scheduled_at).toBeNull();
+      expect(dateless?.notes).toContain("15:30");
+
+      // 7. Deadline qualifier like "23:50前" keeps both clock and qualifier text.
+      const qualified = compileEvent("2026-12-26", "23:50前");
+      expect(qualified?.scheduled_at).toBe(new Date(2026, 11, 26, 23, 50, 0).toISOString());
+      expect(qualified?.notes).toContain("23:50前");
     } finally {
       db.close();
     }

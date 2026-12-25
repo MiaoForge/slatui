@@ -214,7 +214,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
-| `query_agenda` | 查询今日及未来 N 天日程、周期事项与延后浮现项 | `days?`, `area_key?` |
+| `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询今日及未来 N 天日程、截止与未来延后项（避免 DST 按 24h 偏移及漏掉末日傍晚，排除昨天及更早旧项） | `days?`, `event_type?`, `area_key?` |
 | `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
 
 ### 5.2 统一暂存写工具（Staging Write Tool，仅写意图可用）
@@ -223,7 +223,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 
 | 工具名 | 职责 | 事务与审计 |
 | :--- | :--- | :--- |
-| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交扁平三态槽位（具体值=`known` / `"tbd"`=`tbd` / `null`=`missing`）与形状（`single_card` / `tree` / `standalone_list`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（TTY 下支持内联 `↑/↓ + Space + Enter` 选项快选，`deterministicOnly` 0ms 跳过合并 LLM 调用），跳过则按范式作用域置 `tbd` 并编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划 |
+| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交严格校验的扁平三态槽位（`.strict()` 拒收未知/混用键如 `due_at`/`due_date` 防止静默丢时间；提示词将配置键 `due_date` 映射为 wire 键 `date`，项目 `deadline` 保持独立）与形状（`single_card` / `tree` / `standalone_list`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（TTY 下支持内联 `↑/↓ + Space + Enter` 选项快选，`deterministicOnly` 0ms 跳过合并 LLM 调用），跳过则按范式作用域置 `tbd` 并编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划 |
 | `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `target_stage_title`/`scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | TTY 内联预览支持 `↑/↓` 移动、`Space` 勾选 `[ ]`↔`[x]`、`d`/`Backspace` 剔除/恢复条目（自动更新计数并清理空项目）、`Enter` 原子提交（支持 `slt undo`）、`i` 存 Inbox、`r` 或直接输入反馈重新修订/重编译、`n`/`Esc` 零落盘取消 |
 | `ask_user` | 仅在交互式 TTY 且请求确实过于模糊/缺关键信息时提出 1–3 个简短平实问题（最多 2 轮；非 TTY / 只读模式不注册） | 回车跳过并直接生成最小方案；输入回答后继续暂存；`q`/`取消`/EOF 零写入退出 |
 
@@ -296,7 +296,14 @@ export const ChecklistSplitSchema = z.object({
 
 ---
 
-## 7. 上下文骨架注入与 Token 预算
+## 7. 内置 Skill 规则与上下文骨架预算
+
+`src/ai/skills.ts` 以静态编译的 TypeScript 模块按入口/能力组合中英文规则（零磁盘读取、零额外 LLM 路由调用、不按题目做正则分流），替代原先散落在多处且含硬编码示例的重复提示词：
+
+- **`read_query`（`slt ask` / 只读查询）**：仅注入事实核验、全局排序（`query_tasks(sort="priority")` 同级按 `#seq_id` 升序，仅在明示按截止排序时用 `priority_due`）与候选推荐规则；**绝不**注入建卡规则或 `submit_intake` / `propose_changes` / `ask_user` 等写工具说明。
+- **`capture_and_revise`（可写 `slt <text>` / `slt do`）**：按 `allowClarification` 开关切换澄清规则（非 TTY 与续轮/修订轮不指令调用 `ask_user`），与动态 `intake.yaml` 槽位说明拼装；无指定时区用本地 `YYYY-MM-DD` + 明确 `HH:mm`，明确 UTC/GMT 或固定偏移时保留原区日期与 `HH:mm UTC` / `HH:mm GMT±HH:mm` 由程序换算，模糊时段/时长留 `notes`，回执由程序生成。
+- **`decompose_ingest` / `checklist_split` / `daily_triage` / `report_polish`**：各自使用最小必要规则集合与安全边界，不暴露不可用工具。
+- **`composeIntakeMergePrompt`**：供澄清/修订 JSON 合并专用，复用共享排版/领域/时间规则且不提及任何工具名。
 
 每次调用 AI 前，由 `src/ai/context.ts` 构造一份控制在 **~350–500 tokens** 的轻量工作区骨架注入 System Prompt（包含当前本机日期与时区，确保“下周三 / 明天”时间换算精准）：
 

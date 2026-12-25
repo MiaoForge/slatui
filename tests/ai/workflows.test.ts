@@ -2,13 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { buildWorkspaceContextSkeleton } from "../../src/ai/context.ts";
+import { workspaceScope } from "../../src/ai/scope.ts";
 import {
   buildReadTools,
   buildStagingTool,
   commitStagedPlan,
+  formatPreviewTime,
   formatStagedPlanPreview,
   mergeStagedPlans,
   type StagedWritePlan,
+  saveStagedPlanToInbox,
 } from "../../src/ai/tools.ts";
 import {
   runChecklistSplit,
@@ -30,7 +33,7 @@ import {
   listBoardTasks,
   listProjects,
   moveNodeStatus,
-  undoLastActivity,
+  updateNode,
 } from "../../src/core/repos/nodes.ts";
 import { buildReport } from "../../src/core/services/report.ts";
 
@@ -85,14 +88,18 @@ function textStreamModel(chunks: string[]) {
   });
 }
 
-function stageToolStream(input: Record<string, unknown>, callId = "tc-1") {
+function stageToolStream(
+  input: Record<string, unknown>,
+  callId = "tc-1",
+  toolName = "propose_changes",
+) {
   return {
     stream: simulateReadableStream({
       chunks: [
         {
           type: "tool-call" as const,
           toolCallId: callId,
-          toolName: "propose_changes",
+          toolName,
           input: JSON.stringify(input),
         },
         {
@@ -939,6 +946,15 @@ describe("AI workflows & staged write plan", () => {
       expect(preview).toContain("sched:2026-12-21 (Mon)");
       expect(preview).not.toContain("23:59");
       expect(preview).toContain("sched:2026-12-21 (Mon) 15:00");
+      expect(formatPreviewTime(new Date(2026, 11, 21, 23, 59, 59, 0).toISOString())).toBe(
+        "2026-12-21 (Mon)",
+      );
+      expect(formatPreviewTime(new Date(2026, 11, 21, 23, 59, 0, 0).toISOString())).toBe(
+        "2026-12-21 (Mon) 23:59",
+      );
+      expect(formatPreviewTime(new Date(2026, 11, 21, 23, 58, 0, 0).toISOString())).toBe(
+        "2026-12-21 (Mon) 23:58",
+      );
 
       const committed = commitStagedPlan(db, config, plan, new Date("2026-12-19T00:00:00.000Z"));
       expect(committed.effects.some((e) => e.startsWith("Spawned next recurrence #"))).toBe(true);
@@ -1254,8 +1270,8 @@ describe("AI workflows & staged write plan", () => {
       await runDailyTriage(db, config, { now, modelFactory: () => model });
       expect(seenSystem).toContain("upcoming_backlog");
       expect(seenSystem).toContain("2026-12-21 (Mon) 15:00");
-      expect(seenSystem).toContain("SAME primary language");
-      expect(seenSystem).toContain("NEVER start `warnings[].message` with `#seq_id`");
+      expect(seenSystem).toContain("same primary language");
+      expect(seenSystem).toContain("never start `warnings[].message` with `#seq_id`");
     } finally {
       db.close();
     }
@@ -1563,8 +1579,11 @@ describe("AI workflows & staged write plan", () => {
 
       expect(systems[0]).not.toContain("Zephyr");
       expect(systems[0]).toContain("submit_intake");
-      expect(systems[0]).toContain("只建 1 张卡");
-      expect(systems[0]).toContain("绝不编造时刻");
+      expect(systems[0]).toContain("同一张卡");
+      expect(systems[0]).toContain("不补钟点");
+      // Continuation turn with clarification still allowed preserves the same skill rules.
+      expect(systems[1]).toContain("同一张卡");
+      expect(systems[1]).toContain("不补钟点");
       expect(receivedRequests).toEqual([
         {
           reason: null,
@@ -1795,17 +1814,19 @@ test("cloud tool proposals cannot write to private projects or disclose collidin
     });
     const calls = [
       {
-        toolName: "propose_create_tasks",
-        input: { tasks: [{ title: "Intruder", target_project_ref: "@reserved" }] },
-      },
-      { toolName: "propose_update_task", input: { ref: `#${task.seq_id}`, priority: "urgent" } },
-      {
-        toolName: "propose_create_project",
-        input: { slug: "reserved", title: "Collision", area_key: "oss" },
-      },
-      {
-        toolName: "propose_create_milestone",
-        input: { venue: "Intruder", target_project_ref: "reserved", deadline_at: "2030-01-01" },
+        toolName: "propose_changes",
+        input: {
+          create_tasks: [
+            { title: "Intruder", target_project_ref: "@reserved" },
+            { title: "DepIntruder", area_key: "oss", blocked_by_refs: [`#${task.seq_id}`] },
+          ],
+          update_tasks: [{ ref: `#${task.seq_id}`, priority: "urgent" }],
+          create_project: { slug: "reserved", title: "Collision", area_key: "oss" },
+          create_milestones: [
+            { venue: "Intruder", target_project_ref: "reserved", deadline_at: "2030-01-01" },
+            { venue: "CrossArea", area_key: "research", deadline_at: "2030-01-01" },
+          ],
+        },
       },
     ];
     const prompts: string[] = [];
@@ -1850,7 +1871,7 @@ test("cloud tool proposals cannot write to private projects or disclose collidin
       modelFactory: () => model,
       writeMode: "smart",
       isTTY: true,
-      confirmWrite: async () => "yes",
+      reviewPlan: async () => ({ action: "yes" }),
     });
     expect(prompts).toHaveLength(2);
     expect(prompts.join("")).not.toContain("Hidden");
@@ -1858,6 +1879,488 @@ test("cloud tool proposals cannot write to private projects or disclose collidin
     expect(listBoardTasks(db).map((t) => t.priority)).toEqual(["med"]);
     expect(listInboxDrafts(db)).toHaveLength(0);
     expect(db.query("SELECT count(*) AS n FROM milestones").get()).toEqual({ n: 0 });
+  } finally {
+    db.close();
+  }
+});
+
+const BASE_STAGED_TASK = {
+  title: "New",
+  area_key: "oss",
+  target_project_ref: null,
+  target_stage_title: null,
+  kind: "code",
+  priority: "med" as const,
+  status: "backlog" as const,
+  due_at: null,
+  scheduled_at: null,
+  defer_until: null,
+  external_ref: null,
+  blocker_note: null,
+  recurrence: null,
+  notes: "",
+  checklist: [],
+  blocked_by_refs: [],
+};
+
+function makeToolThenTextModel(
+  toolName: string,
+  input: Record<string, unknown>,
+  reply = "Target unavailable",
+) {
+  const prompts: string[] = [];
+  const model = new MockLanguageModelV4({
+    doStream: async (o) => {
+      prompts.push(JSON.stringify(o.prompt));
+      if (prompts.length === 1) return stageToolStream(input, "tc-1", toolName);
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "a" },
+            { type: "text-delta", id: "a", delta: reply },
+            { type: "text-end", id: "a" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: makeUsage() },
+          ],
+        }),
+      };
+    },
+  });
+  return { model, prompts };
+}
+
+test("private stage inside public project is refused on staging and TOCTOU commit", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const pubProj = createNode(db, {
+      node_type: "project",
+      area_key: "oss",
+      slug: "public-proj",
+      title: "Public",
+      privacy: "public",
+    });
+    const privStage = createNode(db, {
+      node_type: "stage",
+      parent_id: pubProj.id,
+      area_key: "oss",
+      title: "Internal",
+      privacy: "private",
+    });
+    const { model, prompts } = makeToolThenTextModel("propose_changes", {
+      create_tasks: [
+        {
+          title: "Task",
+          area_key: "oss",
+          target_project_ref: "@public-proj",
+          target_stage_title: "Internal",
+        },
+      ],
+    });
+    await runNaturalLanguageCli(db, config, "Add task to public project", {
+      areaKey: "oss",
+      modelFactory: () => model,
+      writeMode: "confirm",
+      isTTY: true,
+      reviewPlan: async () => ({ action: "yes" }),
+    });
+    expect(prompts[1]).toContain("Target unavailable");
+    expect(listBoardTasks(db)).toHaveLength(0);
+
+    const scope = workspaceScope(db, config, "oss", true);
+    const exec = (
+      buildStagingTool(db, config, { scope, onStagePlan: () => {} }).propose_changes as unknown as {
+        execute: (input: unknown) => Promise<{ status: string; errors?: string[] }>;
+      }
+    ).execute;
+    const implicitRes = await exec({
+      create_project: { area_key: "oss", slug: "public-proj", title: "Public" },
+      create_tasks: [{ title: "Feature", target_stage_title: "Internal" }],
+    });
+    expect(implicitRes.status).toBe("error");
+    expect(implicitRes.errors).toContain("Target unavailable in the requested scope.");
+
+    expect(() =>
+      commitStagedPlan(
+        db,
+        config,
+        {
+          note: null,
+          create_project: null,
+          create_tasks: [
+            {
+              ...BASE_STAGED_TASK,
+              title: "Late",
+              target_project_ref: "@public-proj",
+              target_stage_title: privStage.title,
+            },
+          ],
+          update_tasks: [],
+          create_milestones: [],
+        },
+        new Date("2026-12-26T00:00:00Z"),
+        "en",
+        scope,
+      ),
+    ).toThrow(/Target unavailable/);
+    expect(listBoardTasks(db)).toHaveLength(0);
+  } finally {
+    db.close();
+  }
+});
+
+test("submit_intake enforces scope, rejects missing projects & invalid dates, and resolves relative date + clock time", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    createNode(db, {
+      node_type: "project",
+      area_key: "oss",
+      slug: "reserved",
+      title: "Secret",
+      privacy: "private",
+    });
+    const now = new Date("2026-12-26T01:00:00Z");
+
+    const runIntake = async (input: Record<string, unknown>, areaKey?: string) => {
+      const { model, prompts } = makeToolThenTextModel("submit_intake", input, "Rejected");
+      await runNaturalLanguageCli(db, config, "Plan item", {
+        now,
+        areaKey,
+        explicitRoute: areaKey ? undefined : "local",
+        writeMode: "confirm",
+        isTTY: true,
+        reviewPlan: async () => ({ action: "yes" }),
+        modelFactory: () => model,
+      });
+      return prompts;
+    };
+
+    expect(
+      (
+        await runIntake(
+          {
+            shape: "single_card",
+            archetype: "deliverable",
+            items: [
+              { archetype: "deliverable", title: "Leak", area: "oss", project_ref: "@reserved" },
+            ],
+          },
+          "oss",
+        )
+      )[1],
+    ).toContain("Target unavailable");
+    expect(
+      (
+        await runIntake({
+          shape: "single_card",
+          archetype: "deliverable",
+          items: [{ archetype: "deliverable", title: "Fix", area: "oss", project_ref: "@ember" }],
+        })
+      )[1],
+    ).toContain("@ember");
+    for (const badDate of ["2027-02-30", "2027-02-30T15:20:00Z"]) {
+      expect(
+        (
+          await runIntake({
+            shape: "single_card",
+            archetype: "chore",
+            items: [{ archetype: "chore", title: "Bad", area: "oss", date: badDate }],
+          })
+        )[1],
+      ).toContain(badDate);
+    }
+    expect(
+      (
+        await runIntake({
+          shape: "standalone_list",
+          archetype: "chore",
+          items: [
+            { archetype: "chore", title: null, area: "life" },
+            { archetype: "chore", title: null, area: "life" },
+          ],
+        })
+      )[1],
+    ).toContain("concrete `title`");
+    expect(listBoardTasks(db)).toHaveLength(0);
+
+    await runIntake(
+      {
+        shape: "single_card",
+        archetype: "deliverable",
+        items: [
+          {
+            archetype: "deliverable",
+            title: "Better docs",
+            scope: "docs",
+            date: "tbd",
+            area: null,
+          },
+        ],
+      },
+      "oss",
+    );
+    expect(listBoardTasks(db).find((t) => t.title === "Better docs")?.area_key).toBe("oss");
+
+    await runIntake({
+      shape: "single_card",
+      archetype: "event",
+      items: [
+        {
+          archetype: "event",
+          title: "Exact meeting",
+          area: "oss",
+          date: "tomorrow",
+          time_window: "15:30",
+        },
+      ],
+    });
+    expect(listBoardTasks(db).find((t) => t.title === "Exact meeting")?.scheduled_at).toBe(
+      new Date(2026, 11, 27, 15, 30, 0).toISOString(),
+    );
+
+    await runIntake({
+      shape: "single_card",
+      archetype: "event",
+      items: [
+        {
+          archetype: "event",
+          title: "Afternoon meeting",
+          area: "oss",
+          date: "tomorrow",
+          time_window: "afternoon",
+        },
+      ],
+    });
+    const dayOnlyCard = listBoardTasks(db).find((t) => t.title === "Afternoon meeting");
+    expect(dayOnlyCard?.scheduled_at).toBeNull();
+    expect(dayOnlyCard?.notes).toContain("2026-12-27");
+  } finally {
+    db.close();
+  }
+});
+
+test("ask_user skip followed by submit_intake compiles & commits without re-asking", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    let step = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () =>
+        ++step === 1
+          ? stageToolStream({ questions: ["Which area?"] }, "q1", "ask_user")
+          : stageToolStream(
+              {
+                shape: "single_card",
+                archetype: "event",
+                items: [
+                  {
+                    archetype: "event",
+                    title: "New Year livestream",
+                    area: null,
+                    date: "2026-12-31",
+                    time_window: "23:50",
+                  },
+                ],
+              },
+              "i1",
+              "submit_intake",
+            ),
+    });
+    let asked = 0;
+    const result = await runNaturalLanguageCli(db, config, "Live stream on Dec 31 23:50", {
+      now: new Date("2026-12-26T01:00:00Z"),
+      writeMode: "confirm",
+      isTTY: true,
+      askUser: async () => {
+        asked += 1;
+        return { action: "skip" };
+      },
+      reviewPlan: async () => ({ action: "yes" }),
+      modelFactory: () => model,
+    });
+    expect(asked).toBe(1);
+    expect(result.cancelled).toBe(false);
+    expect(listBoardTasks(db)).toHaveLength(1);
+    expect(listBoardTasks(db)[0]?.scheduled_at).toBe(
+      new Date(2026, 11, 31, 23, 50, 0).toISOString(),
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("clarification reply with private reference is blocked on cloud, and unwritten success claim throws", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    createNode(db, {
+      node_type: "project",
+      area_key: "oss",
+      slug: "reserved",
+      title: "Secret",
+      privacy: "private",
+    });
+    let step = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        step += 1;
+        return stageToolStream({ questions: ["Which project?"] }, "q1", "ask_user");
+      },
+    });
+    await expect(
+      runNaturalLanguageCli(db, config, "Add public task", {
+        areaKey: "oss",
+        isTTY: true,
+        askUser: async () => ({ action: "answer", text: "@reserved" }),
+        modelFactory: () => model,
+      }),
+    ).rejects.toThrow(/Scope unavailable/);
+    expect(step).toBe(1);
+
+    for (const phrase of [
+      "好的，已记录「洗羽绒服」。请问有具体日期或截止时间吗？",
+      "已记录。",
+      "任务已保存。",
+    ]) {
+      await expect(
+        runNaturalLanguageCli(db, config, "洗羽绒服。", {
+          explicitRoute: "local",
+          isTTY: true,
+          modelFactory: () => textStreamModel([phrase]),
+        }),
+      ).rejects.toThrow(/no changes were applied/i);
+    }
+
+    const okReply = await runNaturalLanguageCli(db, config, "洗羽绒服。", {
+      explicitRoute: "local",
+      isTTY: true,
+      modelFactory: () => textStreamModel(["请问有具体日期或截止时间吗？"]),
+    });
+    expect(okReply.text).toBe("请问有具体日期或截止时间吗？");
+  } finally {
+    db.close();
+  }
+});
+
+test("commitStagedPlan and saveStagedPlanToInbox reject stale renamed projects and privatized blockers", () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const pubProj = createNode(db, {
+      node_type: "project",
+      area_key: "oss",
+      slug: "public-a",
+      title: "Public A",
+      privacy: "public",
+    });
+    const blocker = createNode(db, {
+      node_type: "task",
+      area_key: "oss",
+      title: "Blocker",
+      privacy: "public",
+    });
+    const scope = workspaceScope(db, config, "oss", true);
+    const meta = {
+      routeUsed: "cloud",
+      modelUsed: "cloud_fast",
+      rawInput: "Plan",
+      lang: "en" as const,
+    };
+    const now = new Date("2026-12-26T00:00:00Z");
+    const basePlan: StagedWritePlan = {
+      note: null,
+      create_project: null,
+      create_tasks: [],
+      update_tasks: [],
+      create_milestones: [],
+    };
+    const applyActions: Array<(plan: StagedWritePlan) => unknown> = [
+      (plan) => commitStagedPlan(db, config, plan, now, "en", scope),
+      (plan) => saveStagedPlanToInbox(db, config, plan, meta, scope),
+    ];
+
+    updateNode(db, pubProj.id, { slug: "moved" });
+    updateNode(db, blocker.id, { privacy: "private" });
+    for (const apply of applyActions) {
+      expect(() =>
+        apply({
+          ...basePlan,
+          create_tasks: [{ ...BASE_STAGED_TASK, target_project_ref: "@public-a" }],
+        }),
+      ).toThrow(/Project not found/);
+      expect(() =>
+        apply({
+          ...basePlan,
+          create_milestones: [
+            {
+              area_key: "oss",
+              target_project_ref: "@public-a",
+              venue: "v1",
+              phase: "release",
+              deadline_at: "2027-01-10T00:00:00Z",
+              timezone: "local",
+            },
+          ],
+        }),
+      ).toThrow(/Project not found/);
+      expect(() =>
+        apply({
+          ...basePlan,
+          create_tasks: [{ ...BASE_STAGED_TASK, blocked_by_refs: [`#${blocker.seq_id}`] }],
+        }),
+      ).toThrow(/Target unavailable/);
+    }
+
+    updateNode(db, pubProj.id, { privacy: "private" });
+    for (const apply of applyActions) {
+      expect(() =>
+        apply({
+          ...basePlan,
+          create_tasks: [{ ...BASE_STAGED_TASK, target_project_ref: "@moved" }],
+        }),
+      ).toThrow(/Target unavailable/);
+    }
+
+    expect(listBoardTasks(db)).toHaveLength(1);
+    expect(listInboxDrafts(db)).toHaveLength(0);
+
+    const ok = commitStagedPlan(
+      db,
+      config,
+      {
+        ...basePlan,
+        create_project: {
+          slug: "fresh-pub",
+          title: "Fresh",
+          area_key: "oss",
+          notes: "",
+          existing_seq_id: null,
+        },
+        create_tasks: [
+          { ...BASE_STAGED_TASK, title: "First", target_stage_title: "Build" },
+          {
+            ...BASE_STAGED_TASK,
+            title: "Second",
+            target_stage_title: "Build",
+            blocked_by_refs: ["First"],
+          },
+        ],
+        create_milestones: [
+          {
+            area_key: "oss",
+            target_project_ref: "@fresh-pub",
+            venue: "Release",
+            phase: "release",
+            deadline_at: "2027-02-01T00:00:00Z",
+            timezone: "local",
+          },
+        ],
+      },
+      now,
+      "en",
+      scope,
+    );
+    expect(ok.undoableCount).toBe(4);
   } finally {
     db.close();
   }

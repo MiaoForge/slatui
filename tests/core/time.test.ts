@@ -19,6 +19,11 @@ describe("core/services/time", () => {
     expect(parseTimeInput("2w", now)).toBe("2027-01-02T02:00:00.000Z");
   });
 
+  test("rejects invalid calendar dates and out-of-range clock times in ISO8601", () => {
+    expect(() => parseTimeInput("2027-02-30T15:20:00Z")).toThrow(/Invalid ISO8601/);
+    expect(() => parseTimeInput("2027-02-28T26:00:00Z")).toThrow(/Invalid ISO8601/);
+  });
+
   test("parses today, tomorrow, HH:mm rollover, dates, and ISO8601", () => {
     const now = new Date(2026, 11, 19, 14, 0, 0, 0);
 

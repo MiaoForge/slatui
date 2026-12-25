@@ -52,6 +52,8 @@
     （`known` | `tbd` | `missing`），由确定性状态机驱动追问（绝不重复追问已确认/待定槽位，直接
     回车一键跳过并标记为待定），并确定性编译为 **单张卡片 + `[x]`/`[ ]` 清单** 或带 ASCII 树形
     预览的 **Project → Stage → Task 项目树**（支持 `target_stage_title` 无损入库与 Inbox）。
+  - 内置按能力选择的精简 Skill 规则（`src/ai/skills.ts`，静态编译、零额外 LLM 路由调用）：`slt ask`
+    仅注入只读核验与推荐规则、零写工具；可写 CLI 仅在实际注册 `ask_user` 时提示澄清。
   - 既有任务更新走 `propose_changes` 统一暂存；TTY 下支持内联 ANSI 交互澄清选项与方案预览
     （`↑/↓` 移动、`Space` 勾选 `[ ]`↔`[x]` 或单选、`d`/`Backspace` 剔除/恢复条目、`Enter` 确认、
     `r` 或直接打字修订如「展开成树」/「合并成一张卡」、`i` 存收件箱、`n`/`Esc` 取消，无全屏切屏、

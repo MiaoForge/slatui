@@ -58,6 +58,9 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
     re-asking known/TBD slots, single Enter skips remaining optional slots), and deterministic
     compilation into either a **single Board card + `[x]`/`[ ]` checklist** or an ASCII-previewed
     **Project → Stage → Task tree** (`target_stage_title` supported in Board commit and Inbox).
+  - Built-in capability-gated AI skill rules (`src/ai/skills.ts`, statically compiled with zero
+    extra LLM router calls): `slt ask` receives only read/grounding/recommendation rules and zero
+    write tools; writable CLI turns gate `ask_user` guidance strictly on actual tool availability.
   - Unified staged write plan (`propose_changes`) for task updates, inline ANSI interactive
     clarification quick-picks and plan preview (`↑/↓` navigate, `Space` toggle `[ ]`↔`[x]` /
     single-select, `d`/`Backspace` exclude or restore items with dimmed strikethrough, `Enter`

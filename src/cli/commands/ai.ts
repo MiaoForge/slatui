@@ -411,6 +411,9 @@ async function executeNaturalLanguage(
         );
       }
     }
+  } catch (error) {
+    indicator.finish();
+    throw error;
   } finally {
     process.removeListener("SIGINT", onSigInt);
     db.close();

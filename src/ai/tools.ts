@@ -1,13 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { type ToolSet, tool } from "ai";
 import { z } from "zod";
+import { DEFAULT_INTAKE_YAML, type IntakeSpec, parseIntakeYaml } from "../config/intake.ts";
 import { getAreaConfig, resolveAreaPrivacy, type SlatuiConfig } from "../config/schema.ts";
 import { listRecentActivity } from "../core/repos/activity.ts";
 import { addChecklistItem } from "../core/repos/checklists.ts";
 import { listCatalog, listWatchedConferences } from "../core/repos/conferences.ts";
 import { addDependency, DependencyCycleError } from "../core/repos/deps.ts";
-import { beginDraftBatch } from "../core/repos/draft-batch.ts";
-import { createInboxDraft } from "../core/repos/inbox.ts";
+import {
+  createInboxDraft,
+  normalizeDraftTaskTimes,
+  normalizeScheduleUpdate,
+} from "../core/repos/inbox.ts";
 import { createMilestone, listMilestones } from "../core/repos/milestones.ts";
 import {
   createNode,
@@ -32,7 +36,12 @@ import type {
   NodeStatus,
   RecurrenceRule,
 } from "../core/types.ts";
-import { type IntakeState, IntakeStateWireSchema, normalizeIntakeWireState } from "./intake.ts";
+import {
+  type IntakeState,
+  IntakeStateWireSchema,
+  normalizeIntakeWireState,
+  validateIntakeState,
+} from "./intake.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
 
 export type PromptLanguage = "zh" | "en";
@@ -142,6 +151,7 @@ export interface StagedWritePlan {
 export interface StagingToolOptions {
   scope?: WorkspaceScope;
   now?: Date;
+  intakeSpec?: IntakeSpec;
   onStagePlan: (plan: StagedWritePlan) => void;
   onSubmitIntake?: (state: IntakeState) => void;
   allowClarification?: boolean;
@@ -217,7 +227,6 @@ const pageOptions = {
 };
 
 const priorityRank = { urgent: 0, high: 1, med: 2, low: 3 };
-
 
 function tryParseTime(
   raw: string | null | undefined,
@@ -326,8 +335,8 @@ export function formatPreviewTime(iso: string, lang: PromptLanguage = "en"): str
   const day = (lang === "zh" ? WEEKDAYS_ZH : WEEKDAYS_EN)[dt.getDay()] ?? "";
   const hh = dt.getHours();
   const mm = dt.getMinutes();
-  // End-of-day sentinel (23:59) represents a date-only deadline/meeting with TBD clock time.
-  if (hh === 23 && mm === 59) {
+  // End-of-day sentinel (23:59:59.000) represents a date-only deadline/meeting with TBD clock time.
+  if (hh === 23 && mm === 59 && dt.getSeconds() === 59 && dt.getMilliseconds() === 0) {
     return `${y}-${m}-${d} (${day})`;
   }
   return `${y}-${m}-${d} (${day}) ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
@@ -727,15 +736,118 @@ export interface CommitPlanResult {
   savedToInbox: boolean;
 }
 
+const SCOPE_DENIED_MSG = "Target unavailable in the requested scope.";
+
+function validatePlanAgainstDb(
+  db: Database,
+  config: SlatuiConfig,
+  plan: StagedWritePlan,
+  scope?: WorkspaceScope,
+): void {
+  const stagedProjectSlug = plan.create_project?.slug.trim().toLowerCase() ?? null;
+  let existingStagedProject: NodeRecord | null = null;
+  if (plan.create_project && stagedProjectSlug) {
+    const existing = getNodeBySlug(db, stagedProjectSlug);
+    if (existing) {
+      if (scope && !scope.node(existing)) {
+        throw new Error(SCOPE_DENIED_MSG);
+      }
+      if (existing.node_type !== "project") {
+        throw new Error(
+          `create_project.slug "${stagedProjectSlug}" collides with existing ${existing.node_type} #${existing.seq_id}.`,
+        );
+      }
+      existingStagedProject = existing;
+    } else if (scope && !scope.area(normalizeAreaKey(config, plan.create_project.area_key))) {
+      throw new Error(SCOPE_DENIED_MSG);
+    }
+  }
+
+  const stagedTitles = new Set(
+    plan.create_tasks.map((t) => t.title.trim().toLowerCase()).filter(Boolean),
+  );
+
+  const assertProjectRef = (rawRef: string | null | undefined): NodeRecord | null => {
+    const trimmed = rawRef?.trim();
+    if (!trimmed) {
+      return existingStagedProject;
+    }
+    const bare = trimmed.replace(/^@/, "").toLowerCase();
+    if (stagedProjectSlug && bare === stagedProjectSlug) {
+      return existingStagedProject;
+    }
+    const resolved = resolveProjectRef(db, trimmed);
+    if (!resolved) {
+      throw new Error(`Project not found: "${trimmed}".`);
+    }
+    if (scope && !scope.node(resolved)) {
+      throw new Error(SCOPE_DENIED_MSG);
+    }
+    return resolved;
+  };
+
+  const assertBlockerRefs = (refs: string[]): void => {
+    for (const rawRef of refs) {
+      const trimmed = rawRef.trim();
+      if (!trimmed || stagedTitles.has(trimmed.toLowerCase())) continue;
+      const blocker = resolveNodeRef(db, trimmed);
+      if (blocker && scope && !scope.node(blocker)) {
+        throw new Error(SCOPE_DENIED_MSG);
+      }
+    }
+  };
+
+  for (const t of plan.create_tasks) {
+    const targetProject = assertProjectRef(t.target_project_ref);
+    if (!targetProject && !t.target_project_ref?.trim() && !plan.create_project) {
+      if (scope && !scope.area(normalizeAreaKey(config, t.area_key))) {
+        throw new Error(SCOPE_DENIED_MSG);
+      }
+    }
+    if (targetProject && t.target_stage_title?.trim() && scope) {
+      const stageTitle = t.target_stage_title.trim().toLowerCase();
+      const stage = listNodes(db, { parentId: targetProject.id, nodeType: "stage" }).find(
+        (s) => s.title.toLowerCase() === stageTitle,
+      );
+      if (stage && !scope.node(stage)) {
+        throw new Error(SCOPE_DENIED_MSG);
+      }
+    }
+    assertBlockerRefs(t.blocked_by_refs);
+  }
+
+  for (const u of plan.update_tasks) {
+    const target = getNodeById(db, u.target_id) ?? resolveNodeRef(db, u.ref);
+    if (!target) {
+      throw new Error(`Task not found during commit: ${u.ref}`);
+    }
+    if (scope && !scope.node(target)) {
+      throw new Error(SCOPE_DENIED_MSG);
+    }
+    assertBlockerRefs(u.add_blocked_by_refs);
+  }
+
+  for (const ms of plan.create_milestones) {
+    const targetProject = assertProjectRef(ms.target_project_ref);
+    if (!targetProject && !ms.target_project_ref?.trim() && !plan.create_project) {
+      if (scope && !scope.area(normalizeAreaKey(config, ms.area_key))) {
+        throw new Error(SCOPE_DENIED_MSG);
+      }
+    }
+  }
+}
+
 export function commitStagedPlan(
   db: Database,
   config: SlatuiConfig,
   plan: StagedWritePlan,
   now: Date = new Date(),
   lang: PromptLanguage = "en",
+  scope?: WorkspaceScope,
 ): CommitPlanResult {
   const isZh = lang === "zh";
   return db.transaction(() => {
+    validatePlanAgainstDb(db, config, plan, scope);
     const effects: string[] = [];
     let undoableCount = 0;
     let projectNode: NodeRecord | null = null;
@@ -848,10 +960,16 @@ export function commitStagedPlan(
       }
       const areaDisp = formatAreaDisplay(config, created.area_key, lang);
       const kindDisp = formatKindDisplay(created.kind, lang);
+      const noReminderNote =
+        created.recurrence && !created.scheduled_at && !created.due_at
+          ? isZh
+            ? "（无定时提醒）"
+            : " (no scheduled reminder)"
+          : "";
       effects.push(
         isZh
-          ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}`
-          : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}`,
+          ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${noReminderNote}`
+          : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${noReminderNote}`,
       );
     }
 
@@ -952,7 +1070,13 @@ export function commitStagedPlan(
     const resolveBlocker = (rawRef: string): NodeRecord | null => {
       const trimmed = rawRef.trim();
       if (!trimmed) return null;
-      return createdByTitle.get(trimmed.toLowerCase()) ?? resolveNodeRef(db, trimmed);
+      const intra = createdByTitle.get(trimmed.toLowerCase());
+      if (intra) return intra;
+      const existing = resolveNodeRef(db, trimmed);
+      if (existing && scope && !scope.node(existing)) {
+        return null;
+      }
+      return existing;
     };
 
     for (const dep of pendingCreatedDeps) {
@@ -990,9 +1114,11 @@ export function saveStagedPlanToInbox(
   config: SlatuiConfig,
   plan: StagedWritePlan,
   meta: { routeUsed: string; modelUsed: string; rawInput: string; lang?: PromptLanguage },
+  scope?: WorkspaceScope,
 ): CommitPlanResult {
   const isZh = meta.lang === "zh";
   return db.transaction(() => {
+    validatePlanAgainstDb(db, config, plan, scope);
     const effects: string[] = [];
 
     if (plan.create_project || plan.create_tasks.length > 0 || plan.create_milestones.length > 0) {
@@ -1431,7 +1557,7 @@ export function buildReadTools(
 
     query_agenda: tool({
       description:
-        "Query scheduled meetings, upcoming due tasks, and deferred tasks surfacing within the next N days.",
+        "Query scheduled items, due tasks, and future deferred items across today and the next N local calendar days (half-open [today 00:00, day N+1 00:00)); excludes prior days and past deferred items.",
       inputSchema: z.object({
         days: z.number().int().min(1).max(60).optional(),
         event_type: z.enum(["scheduled", "due", "defer"]).optional(),
@@ -1440,7 +1566,12 @@ export function buildReadTools(
       }),
       execute: async (input) => {
         const days = input.days ?? 7;
-        const horizonMs = now.getTime() + days * DAY_MS;
+        const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        const endMs = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + days + 1,
+        ).getTime();
         const areaKey = input.area_key?.trim()
           ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
             resolveAreaAliasKey(input.area_key.trim()))
@@ -1468,7 +1599,13 @@ export function buildReadTools(
           ] as const) {
             if (!at || (input.event_type && input.event_type !== event_type)) continue;
             const when = Date.parse(at);
-            if (when > horizonMs || (event_type === "defer" && when <= now.getTime())) continue;
+            if (
+              when < startMs ||
+              when >= endMs ||
+              (event_type === "defer" && when <= now.getTime())
+            ) {
+              continue;
+            }
             items.push({
               seq_id: n.seq_id,
               title: n.title,
@@ -1483,7 +1620,10 @@ export function buildReadTools(
         }
 
         items.sort((a, b) => a.at_ms - b.at_ms);
-        const paged = page(items.map(({ at_ms: _atMs, ...rest }) => rest), input);
+        const paged = page(
+          items.map(({ at_ms: _atMs, ...rest }) => rest),
+          input,
+        );
         return { days, ...paged };
       },
     }),
@@ -1634,7 +1774,10 @@ export function buildStagingTool(
         let stagedProject: StagedProject | null = null;
         if (input.create_project) {
           const slug = input.create_project.slug.trim().toLowerCase().replace(/^@/, "");
-          const projectArea = normalizeAreaKey(config, input.create_project.area_key || scope.areaKey);
+          const projectArea = normalizeAreaKey(
+            config,
+            input.create_project.area_key || scope.areaKey,
+          );
           if (!slug) {
             errors.push("create_project.slug cannot be empty.");
           } else {
@@ -1682,6 +1825,22 @@ export function buildStagingTool(
           };
         };
 
+        const stagedTitleSet = new Set(
+          (input.create_tasks ?? []).map((t) => t.title.trim().toLowerCase()).filter(Boolean),
+        );
+
+        const validateBlockedByRefs = (rawRefs: string[] | undefined): string[] => {
+          const refs = (rawRefs ?? []).map((s) => s.trim()).filter(Boolean);
+          for (const ref of refs) {
+            if (stagedTitleSet.has(ref.toLowerCase())) continue;
+            const resolved = resolveNodeRef(db, ref);
+            if (resolved && !scope.node(resolved)) {
+              errors.push(deniedMsg);
+            }
+          }
+          return refs;
+        };
+
         const stagedTasks: StagedTask[] = [];
         for (const t of input.create_tasks ?? []) {
           const title = t.title.trim();
@@ -1699,19 +1858,47 @@ export function buildStagingTool(
             errors.push(deniedMsg);
             continue;
           }
-          const dueAt = tryParseTime(t.due_at, now, `task "${title}" due_at`, errors);
-          const scheduledAt = tryParseTime(
-            t.scheduled_at,
-            now,
-            `task "${title}" scheduled_at`,
-            errors,
-          );
-          const deferUntil = tryParseTime(
-            t.defer_until,
-            now,
-            `task "${title}" defer_until`,
-            errors,
-          );
+          const stageTitle = t.target_stage_title?.trim() || null;
+          const stageProjectRef =
+            targetProject?.ref ?? (stagedProject ? `@${stagedProject.slug}` : null);
+          if (stageTitle && stageProjectRef) {
+            const projNode = resolveProjectRef(db, stageProjectRef);
+            if (projNode) {
+              const existingStage = listNodes(db, {
+                parentId: projNode.id,
+                nodeType: "stage",
+              }).find((s) => s.title.toLowerCase() === stageTitle.toLowerCase());
+              if (existingStage && !scope.node(existingStage)) {
+                errors.push(deniedMsg);
+                continue;
+              }
+            }
+          }
+          const rawNotes = t.notes?.trim() ?? "";
+          let dueAt: string | null = null;
+          let scheduledAt: string | null = null;
+          let deferUntil: string | null = null;
+          let notes = rawNotes;
+          try {
+            const normalizedTimes = normalizeDraftTaskTimes(
+              {
+                due_at: t.due_at,
+                scheduled_at: t.scheduled_at,
+                defer_until: t.defer_until,
+                notes: rawNotes,
+              },
+              now,
+            );
+            dueAt = normalizedTimes.due_at;
+            scheduledAt = normalizedTimes.scheduled_at;
+            deferUntil = normalizedTimes.defer_until;
+            notes = normalizedTimes.notes;
+          } catch {
+            dueAt = tryParseTime(t.due_at, now, `task "${title}" due_at`, errors);
+            scheduledAt = tryParseTime(t.scheduled_at, now, `task "${title}" scheduled_at`, errors);
+            deferUntil = tryParseTime(t.defer_until, now, `task "${title}" defer_until`, errors);
+          }
+          const blockedByRefs = validateBlockedByRefs(t.blocked_by_refs);
           stagedTasks.push({
             title,
             area_key: resolvedAreaKey,
@@ -1726,11 +1913,11 @@ export function buildStagingTool(
             external_ref: t.external_ref?.trim() || null,
             blocker_note: t.blocker_note?.trim() || null,
             recurrence: (t.recurrence ?? null) as RecurrenceRule | null,
-            notes: t.notes?.trim() ?? "",
+            notes,
             checklist: (t.checklist ?? [])
               .map(normalizeDraftChecklistItem)
               .filter((item) => item.title.length > 0),
-            blocked_by_refs: (t.blocked_by_refs ?? []).map((s) => s.trim()).filter(Boolean),
+            blocked_by_refs: blockedByRefs,
           });
         }
 
@@ -1748,9 +1935,7 @@ export function buildStagingTool(
           const addChecklist = (u.add_checklist ?? [])
             .map(normalizeDraftChecklistItem)
             .filter((item) => item.title.length > 0);
-          const addBlockedByRefs = (u.add_blocked_by_refs ?? [])
-            .map((s) => s.trim())
-            .filter(Boolean);
+          const addBlockedByRefs = validateBlockedByRefs(u.add_blocked_by_refs);
           const hasAnyChange =
             u.title !== undefined ||
             u.status !== undefined ||
@@ -1774,10 +1959,19 @@ export function buildStagingTool(
             u.defer_until !== undefined
               ? tryParseTime(u.defer_until, now, `update #${target.seq_id} defer_until`, errors)
               : undefined;
-          const scheduledAt =
-            u.scheduled_at !== undefined
-              ? tryParseTime(u.scheduled_at, now, `update #${target.seq_id} scheduled_at`, errors)
-              : undefined;
+          let scheduledAt: string | null | undefined;
+          if (u.scheduled_at !== undefined) {
+            try {
+              scheduledAt = normalizeScheduleUpdate(u.scheduled_at, now);
+            } catch (error) {
+              errors.push(
+                error instanceof Error
+                  ? error.message
+                  : `Invalid update #${target.seq_id} scheduled_at timestamp "${u.scheduled_at}".`,
+              );
+              scheduledAt = null;
+            }
+          }
 
           stagedUpdates.push({
             ref: u.ref,
@@ -1809,7 +2003,11 @@ export function buildStagingTool(
             ? targetProject.area_key
             : stagedProject && !ms.target_project_ref?.trim()
               ? stagedProject.area_key
-              : normalizeAreaKey(config, ms.area_key);
+              : normalizeAreaKey(config, ms.area_key || scope.areaKey);
+          if (!scope.area(resolvedAreaKey)) {
+            errors.push(deniedMsg);
+            continue;
+          }
           const deadlineAt = tryParseTime(
             ms.deadline_at,
             now,
@@ -1840,7 +2038,7 @@ export function buildStagingTool(
         }
 
         if (errors.length > 0) {
-          return { status: "error", errors };
+          return { status: "error", errors: Array.from(new Set(errors)) };
         }
 
         const plan: StagedWritePlan = {
@@ -1851,20 +2049,31 @@ export function buildStagingTool(
           create_milestones: stagedMilestones,
         };
 
+        const warnings: string[] = [];
+        if (stagedTasks.some((t) => t.recurrence && !t.scheduled_at && !t.due_at)) {
+          warnings.push("Recurring task has no scheduled reminder until a start time is set.");
+        }
+
         options.onStagePlan(plan);
-        return { status: "staged", change_count: changeCount };
+        return warnings.length > 0
+          ? { status: "staged", change_count: changeCount, warnings }
+          : { status: "staged", change_count: changeCount };
       },
     }),
   };
 
   if (options.onSubmitIntake) {
     const onSubmitIntake = options.onSubmitIntake;
+    const intakeSpec = options.intakeSpec ?? parseIntakeYaml(DEFAULT_INTAKE_YAML);
     tools.submit_intake = tool({
       description:
         "Submit flat 3-state intake fields (concrete string = known, 'tbd' = explicitly uncertain/none, null = unmentioned/missing) for ANY brand-new capture or planning request according to `intake.yaml`. Fill fields directly on each item (NO nested `slots` object). NEVER guess or fabricate clock times, scopes, or extra tasks. The deterministic engine will ask any missing questions and compile the final single-card or project tree plan.",
       inputSchema: IntakeStateWireSchema,
       execute: async (input) => {
         const normalized = normalizeIntakeWireState(input);
+        const missingMultiTitle =
+          normalized.items.length > 1 &&
+          normalized.items.some((item) => item.slots.title.state !== "known");
         const missingTreeTitle =
           normalized.shape === "tree" &&
           normalized.items.some((item) => item.slots.title.state !== "known");
@@ -1873,12 +2082,23 @@ export function buildStagingTool(
           normalized.items[0] !== undefined &&
           normalized.items[0].slots.title.state !== "known" &&
           (normalized.items[0].checklist.length > 0 || normalized.items[0].notes.trim().length > 0);
-        if (missingTreeTitle || missingSingleWithContent) {
+        if (missingMultiTitle || missingTreeTitle || missingSingleWithContent) {
           return {
             status: "error",
             message:
               "Every item needs a concrete `title` extracted from the user's request. Please call `submit_intake` again with `title` filled.",
           };
+        }
+        const validationErrors = validateIntakeState(
+          normalized,
+          intakeSpec,
+          db,
+          config,
+          now,
+          scope,
+        );
+        if (validationErrors.length > 0) {
+          return { status: "error", errors: validationErrors };
         }
         onSubmitIntake(normalized);
         return { status: "intake_submitted" };

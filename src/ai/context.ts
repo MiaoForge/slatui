@@ -116,6 +116,7 @@ export function buildWorkspaceContextSkeleton(
       : "(none)";
 
   const openTasks = listBoardTasks(db, { includeDeferred: true, nowIso })
+    .filter(scope.node)
     .filter((t) => t.status !== "done")
     .sort((a, b) => {
       const statusDiff = STATUS_SORT_ORDER[a.status] - STATUS_SORT_ORDER[b.status];
