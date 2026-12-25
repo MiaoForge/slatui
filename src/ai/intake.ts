@@ -976,6 +976,8 @@ function checkStageScope(
   }
 }
 
+const PREP_PLACEHOLDER_RE = /^(?:done|ready|completed|finished|ok|yes|已准备|已完成|准备好|\d+)$/i;
+
 function resolveDateAndNotes(
   item: IntakeItem,
   now: Date,
@@ -1040,6 +1042,18 @@ function resolveDateAndNotes(
     extraNotes.push(isZh ? "具体范围待定" : "scope TBD");
   }
 
+  // Preserve explicit prep details verbatim unless they are placeholders or already in the checklist.
+  if (hasKnownValue(item.slots.prep_steps) && item.slots.prep_steps.value) {
+    const prep = item.slots.prep_steps.value.trim();
+    const prepLower = prep.toLowerCase();
+    const coveredByChecklist = item.checklist.some((c) =>
+      normalizeDraftChecklistItem(c).title.trim().toLowerCase().includes(prepLower),
+    );
+    if (prep && !PREP_PLACEHOLDER_RE.test(prep) && !coveredByChecklist) {
+      extraNotes.push(prep);
+    }
+  }
+
   return { rawForNormalize, extraNotes };
 }
 
@@ -1055,6 +1069,46 @@ function mergeNotes(base: string, extras: string[]): string {
   }
   return parts.join("；");
 }
+
+function resolveScopedProject(
+  db: Database,
+  rawRef: string,
+  scope: WorkspaceScope | undefined,
+  errors: string[],
+): { id: string; ref: string; areaKey: string } | null {
+  const trimmed = rawRef.trim();
+  const proj = resolveProjectRef(db, trimmed);
+  if (!proj) {
+    errors.push(`Project not found: "${trimmed}".`);
+    return null;
+  }
+  if (scope && !scope.node(proj)) {
+    errors.push(SCOPE_DENIED_MSG);
+    return null;
+  }
+  return {
+    id: proj.id,
+    ref: proj.slug ? `@${proj.slug}` : `#${proj.seq_id}`,
+    areaKey: proj.area_key,
+  };
+}
+
+function checkSingleCardItemCount(state: {
+  shape: IntakeState["shape"];
+  items: readonly unknown[];
+}): string | null {
+  if (state.shape === "single_card" && state.items.length !== 1) {
+    return `shape 'single_card' requires exactly 1 item (got ${state.items.length}). Use 'standalone_list' for separate tasks, or combine steps for one goal into a single item's checklist.`;
+  }
+  return null;
+}
+
+const IntakeMergeWireSchema = IntakeStateWireSchema.superRefine((data, ctx) => {
+  const shapeError = checkSingleCardItemCount(data);
+  if (shapeError) {
+    ctx.addIssue({ code: "custom", path: ["items"], message: shapeError });
+  }
+});
 
 function compileItemToStagedTask(
   item: IntakeItem,
@@ -1083,16 +1137,11 @@ function compileItemToStagedTask(
       : normalizeAreaKey(config, archetypeDefaultArea));
 
   if (!targetProjectRef && hasKnownValue(item.slots.project_ref) && item.slots.project_ref.value) {
-    const rawRef = item.slots.project_ref.value.trim();
-    const proj = resolveProjectRef(db, rawRef);
-    if (!proj) {
-      errors.push(`Project not found: "${rawRef}".`);
-    } else if (scope && !scope.node(proj)) {
-      errors.push(SCOPE_DENIED_MSG);
-    } else {
-      targetProjectRef = proj.slug ? `@${proj.slug}` : `#${proj.seq_id}`;
-      targetProjectId = proj.id;
-      resolvedArea = proj.area_key;
+    const resolved = resolveScopedProject(db, item.slots.project_ref.value, scope, errors);
+    if (resolved) {
+      targetProjectRef = resolved.ref;
+      targetProjectId = resolved.id;
+      resolvedArea = resolved.areaKey;
     }
   }
   if (scope && !scope.area(resolvedArea)) {
@@ -1185,35 +1234,51 @@ function compileIntakeInternal(
   const errors: string[] = [];
 
   if (state.shape === "single_card") {
+    const shapeError = checkSingleCardItemCount(state);
+    if (shapeError) {
+      return { plan: null, errors: [shapeError] };
+    }
     const primary = state.items[0];
     if (!primary) {
-      throw new Error("Intake state has no items to compile.");
+      return { plan: null, errors: ["Intake state has no items to compile."] };
     }
-    const merged: IntakeItem = structuredClone(primary);
-    for (let i = 1; i < state.items.length; i += 1) {
-      const extra = state.items[i];
-      if (!extra) continue;
-      merged.checklist.push(...extra.checklist);
-      if (extra.notes.trim()) {
-        merged.notes = mergeNotes(merged.notes, [extra.notes]);
+
+    const rawRootRef = state.project?.existing_ref?.trim() || "";
+    const rawItemRef =
+      hasKnownValue(primary.slots.project_ref) && primary.slots.project_ref.value
+        ? primary.slots.project_ref.value.trim()
+        : "";
+    let forcedProjectRef: string | null = null;
+    let forcedProjectId: string | null = null;
+    let forcedAreaKey: string | null = null;
+    if (rawRootRef) {
+      const rootProj = resolveScopedProject(db, rawRootRef, scope, errors);
+      if (rawItemRef) {
+        const itemProj = resolveScopedProject(db, rawItemRef, scope, errors);
+        if (rootProj && itemProj && rootProj.id !== itemProj.id) {
+          errors.push(`Conflicting project references: "${rawRootRef}" and "${rawItemRef}".`);
+        }
       }
-      if (!hasKnownValue(merged.slots.blocker) && hasKnownValue(extra.slots.blocker)) {
-        merged.slots.blocker = extra.slots.blocker;
+      if (rootProj) {
+        forcedProjectRef = rootProj.ref;
+        forcedProjectId = rootProj.id;
+        forcedAreaKey = rootProj.areaKey;
       }
     }
+
     const task = compileItemToStagedTask(
-      merged,
+      primary,
       spec,
       db,
       config,
       now,
       lang,
-      null,
-      null,
+      forcedProjectRef,
+      forcedAreaKey,
       false,
       scope,
       errors,
-      null,
+      forcedProjectId,
       requireTitle,
     );
     return {
@@ -1236,16 +1301,11 @@ function compileIntakeInternal(
     let forcedAreaKey: string | null = null;
 
     if (projectSpec?.existing_ref?.trim()) {
-      const rawRef = projectSpec.existing_ref.trim();
-      const existing = resolveProjectRef(db, rawRef);
-      if (!existing) {
-        errors.push(`Project not found: "${rawRef}".`);
-      } else if (scope && !scope.node(existing)) {
-        errors.push(SCOPE_DENIED_MSG);
-      } else {
-        forcedProjectRef = existing.slug ? `@${existing.slug}` : `#${existing.seq_id}`;
+      const existing = resolveScopedProject(db, projectSpec.existing_ref, scope, errors);
+      if (existing) {
+        forcedProjectRef = existing.ref;
         forcedProjectId = existing.id;
-        forcedAreaKey = existing.area_key;
+        forcedAreaKey = existing.areaKey;
       }
     } else {
       const projTitle =
@@ -1700,7 +1760,7 @@ export async function mergeIntakeReply(params: {
 
   const { data } = await generateStructuredObject({
     model: params.model,
-    schema: IntakeStateWireSchema,
+    schema: IntakeMergeWireSchema,
     system,
     prompt,
     temperature: params.temperature,

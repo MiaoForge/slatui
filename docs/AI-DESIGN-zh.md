@@ -223,7 +223,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 
 | 工具名 | 职责 | 事务与审计 |
 | :--- | :--- | :--- |
-| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交严格校验的扁平三态槽位（`.strict()` 拒收未知/混用键如 `due_at`/`due_date` 防止静默丢时间；提示词将配置键 `due_date` 映射为 wire 键 `date`，项目 `deadline` 保持独立）与形状（`single_card` / `tree` / `standalone_list`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（TTY 下支持内联 `↑/↓ + Space + Enter` 选项快选，`deterministicOnly` 0ms 跳过合并 LLM 调用），跳过则按范式作用域置 `tbd` 并编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划 |
+| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交严格校验的扁平三态槽位（`.strict()` 拒收未知/混用键如 `due_at`/`due_date` 防止静默丢时间；提示词将配置键 `due_date` 映射为 wire 键 `date`，项目 `deadline` 保持独立）与形状（`single_card` 严格限 1 项并绑定显式 `project.existing_ref`；多独立目标用 `standalone_list`，同一目标步骤放入 `checklist`，明确多阶段计划用 `tree`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（TTY 下支持内联 `↑/↓ + Space + Enter` 选项快选，`deterministicOnly` 0ms 跳过合并 LLM 调用），跳过则按范式作用域置 `tbd` 并编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划；未进入清单且非占位的明确 `prep_steps` 原样保留在备注（去重、不设闹钟）；冲突/不可见/无效项目引用在落盘与入箱前拒绝 |
 | `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `target_stage_title`/`scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | TTY 内联预览支持 `↑/↓` 移动、`Space` 勾选 `[ ]`↔`[x]`、`d`/`Backspace` 剔除/恢复条目（自动更新计数并清理空项目）、`Enter` 原子提交（支持 `slt undo`）、`i` 存 Inbox、`r` 或直接输入反馈重新修订/重编译、`n`/`Esc` 零落盘取消 |
 | `ask_user` | 仅在交互式 TTY 且请求确实过于模糊/缺关键信息时提出 1–3 个简短平实问题（最多 2 轮；非 TTY / 只读模式不注册） | 回车跳过并直接生成最小方案；输入回答后继续暂存；`q`/`取消`/EOF 零写入退出 |
 

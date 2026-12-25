@@ -15,6 +15,7 @@ import {
   stripRedundantStagePrefix,
   toWireIntakeState,
 } from "../../src/ai/intake.ts";
+import { workspaceScope } from "../../src/ai/scope.ts";
 import {
   buildStagingTool,
   commitStagedPlan,
@@ -28,7 +29,7 @@ import { openDatabase } from "../../src/core/db.ts";
 import { listChecklists } from "../../src/core/repos/checklists.ts";
 import { listInboxDrafts } from "../../src/core/repos/inbox.ts";
 import { listMilestones } from "../../src/core/repos/milestones.ts";
-import { listBoardTasks, listNodes, listProjects } from "../../src/core/repos/nodes.ts";
+import { createNode, listBoardTasks, listNodes, listProjects } from "../../src/core/repos/nodes.ts";
 
 function makeUsage() {
   return {
@@ -1126,6 +1127,234 @@ describe("Declarative Intake Paradigm Engine", () => {
       const qualified = compileEvent("2026-12-26", "23:50前");
       expect(qualified?.scheduled_at).toBe(new Date(2026, 11, 26, 23, 50, 0).toISOString());
       expect(qualified?.notes).toContain("23:50前");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("preserves meaningful prep_steps alongside checklist while skipping placeholders and duplicates", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const compile = (item: IntakeStateWire["items"][number]) =>
+        compileIntakeToStagedPlan(
+          normalizeIntakeWireState({ shape: "single_card", archetype: "event", items: [item] }),
+          spec,
+          db,
+          config,
+          now,
+          "zh",
+        ).create_tasks[0]?.notes;
+
+      expect(
+        compile({
+          archetype: "event",
+          title: "接小姨",
+          area: "life",
+          date: "2026-12-27",
+          time_window: "12:00",
+          location_or_format: "南门",
+          prep_steps: "提前半小时提醒",
+          checklist: [{ title: "拿车票" }],
+        }),
+      ).toBe("南门；提前半小时提醒");
+
+      expect(
+        compile({
+          archetype: "event",
+          title: "接小姨",
+          area: "life",
+          prep_steps: "拿车票",
+          checklist: [{ title: "出发前拿车票" }],
+        }),
+      ).toBe("");
+
+      expect(
+        compile({
+          archetype: "event",
+          title: "会议",
+          area: "oss",
+          prep_steps: "Bring cable",
+          notes: "Bring cable",
+        }),
+      ).toBe("Bring cable");
+
+      for (const placeholder of ["done", "ready", "已准备", "2", "tbd"]) {
+        expect(
+          compile({ archetype: "event", title: "会议", area: "oss", prep_steps: placeholder }),
+        ).toBe("");
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("binds single_card project.existing_ref with alias agreement, conflict, missing, and scope checks", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const river = createNode(db, {
+        node_type: "project",
+        area_key: "oss",
+        slug: "river",
+        title: "River tools",
+        privacy: "public",
+      });
+      createNode(db, {
+        node_type: "project",
+        area_key: "oss",
+        slug: "lake",
+        title: "Lake tools",
+        privacy: "public",
+      });
+      createNode(db, {
+        node_type: "project",
+        area_key: "oss",
+        slug: "reserved",
+        title: "Reserved private",
+        privacy: "private",
+      });
+      const cloudScope = workspaceScope(db, config, "oss", true);
+      const compile = (wire: IntakeStateWire, scope?: typeof cloudScope) =>
+        compileIntakeToStagedPlan(
+          normalizeIntakeWireState(wire),
+          spec,
+          db,
+          config,
+          now,
+          "en",
+          scope,
+        );
+
+      const single = (rootRef: string, itemRef?: string | null): IntakeStateWire => ({
+        shape: "single_card",
+        archetype: "deliverable",
+        project: { existing_ref: rootRef },
+        items: [{ archetype: "deliverable", title: "Doc", area: "oss", project_ref: itemRef }],
+      });
+
+      expect(compile(single("@river"), cloudScope).create_tasks[0]?.target_project_ref).toBe(
+        "@river",
+      );
+      expect(
+        compile(single("@river", `#${river.seq_id}`), cloudScope).create_tasks[0]
+          ?.target_project_ref,
+      ).toBe("@river");
+      expect(() => compile(single("@river", "@lake"))).toThrow(/Conflicting project references/i);
+      expect(() => compile(single("@missing"))).toThrow(/Project not found/i);
+      expect(() => compile(single("@reserved"), cloudScope)).toThrow(/unavailable/i);
+      expect(() => compile(single("@reserved", "@river"), cloudScope)).toThrow(/unavailable/i);
+
+      // standalone_list must never inherit root project.existing_ref onto unrelated items.
+      const standalone = compile({
+        shape: "standalone_list",
+        archetype: "event",
+        project: { existing_ref: "@river" },
+        items: [
+          { archetype: "event", title: "Task A", area: "oss" },
+          { archetype: "event", title: "Task B", area: "oss" },
+        ],
+      });
+      expect(standalone.create_tasks.map((t) => t.target_project_ref)).toEqual([null, null]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rejects multi-item single_card on submit_intake and mergeIntakeReply with corrective feedback", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const twoItems: IntakeStateWire["items"] = [
+        {
+          archetype: "event",
+          title: "Drop off cat",
+          area: "life",
+          date: "2026-12-31",
+          time_window: "09:00",
+        },
+        {
+          archetype: "event",
+          title: "Pick up cat",
+          area: "life",
+          date: "2026-12-31",
+          time_window: "17:00",
+        },
+      ];
+
+      let step = 0;
+      const toolResults: string[] = [];
+      const retryModel = new MockLanguageModelV4({
+        doStream: async (o) => {
+          for (const msg of o.prompt) {
+            if (msg.role === "tool") toolResults.push(JSON.stringify(msg.content));
+          }
+          step += 1;
+          return submitIntakeStream({
+            shape: step === 1 ? "single_card" : "standalone_list",
+            archetype: "event",
+            items: twoItems,
+          });
+        },
+      });
+      await runNaturalLanguageCli(db, config, "Drop off at 9am, pick up at 5pm", {
+        isTTY: true,
+        now,
+        reviewPlan: async () => ({ action: "yes" }),
+        modelFactory: () => retryModel,
+      });
+      expect(toolResults[0]).toContain("shape 'single_card' requires exactly 1 item (got 2)");
+      expect(toolResults[0]).toContain("standalone_list");
+      expect(toolResults[0]).toContain("checklist");
+      expect(
+        listBoardTasks(db).map((t) => ({ title: t.title, scheduled_at: t.scheduled_at })),
+      ).toEqual([
+        { title: "Drop off cat", scheduled_at: new Date(2026, 11, 31, 9, 0, 0).toISOString() },
+        { title: "Pick up cat", scheduled_at: new Date(2026, 11, 31, 17, 0, 0).toISOString() },
+      ]);
+
+      // mergeIntakeReply delegates validation & retry to generateStructuredObject (Layer 1 -> 2 -> 3).
+      let mergeStep = 0;
+      const mergeUserPrompts: string[] = [];
+      const mergeModel = new MockLanguageModelV4({
+        doGenerate: async (o) => {
+          const lastUser = [...o.prompt].reverse().find((m) => m.role === "user");
+          mergeUserPrompts.push(JSON.stringify(lastUser?.content ?? ""));
+          mergeStep += 1;
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  shape: mergeStep < 3 ? "single_card" : "standalone_list",
+                  archetype: "event",
+                  items: twoItems,
+                }),
+              },
+            ],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: makeUsage(),
+            warnings: [],
+          };
+        },
+      });
+      const merged = await mergeIntakeReply({
+        model: mergeModel,
+        currentIntake: normalizeIntakeWireState({
+          shape: "standalone_list",
+          archetype: "event",
+          items: twoItems,
+        }),
+        askedQuestions: [],
+        userReply: "Keep both times",
+        spec,
+        config,
+        now,
+        lang: "en",
+        skeleton: "",
+      });
+      expect(mergeStep).toBe(3);
+      expect(mergeUserPrompts[2]).toContain("shape 'single_card' requires exactly 1 item (got 2)");
+      expect(mergeUserPrompts[2]).toContain("standalone_list");
+      expect(merged.shape).toBe("standalone_list");
+      expect(merged.items.map((it) => it.slots.time_window.value)).toEqual(["09:00", "17:00"]);
     } finally {
       db.close();
     }
