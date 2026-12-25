@@ -5,6 +5,7 @@ import {
   DecomposeDraftSchema,
   normalizeDraftChecklistItem,
   UpdateTaskProposalSchema,
+  WritePlanDraftSchema,
 } from "../../core/schemas/draft.ts";
 import { DraftPreview } from "../components/DraftPreview.tsx";
 import { truncateDisplay } from "../state/board-model.ts";
@@ -20,6 +21,9 @@ export interface InboxViewProps {
   showRaw: boolean;
   narrowPane: "list" | "preview";
   parsingDraftId: string | null;
+  conflictMessage?: string | null;
+  conflictDetails?: string[];
+  conflictRefreshed?: boolean;
   editAreaOpen: boolean;
   editAreaText: string;
   onEditAreaInput: (value: string) => void;
@@ -53,6 +57,10 @@ function parseStateBadge(state: InboxDraftRecord["parse_state"]): {
 
 function draftTitlePreview(draft: InboxDraftRecord): string {
   if (draft.parse_state === "parsed") {
+    if (draft.parsed_payload.proposal_type === "write_plan") {
+      const parsed = WritePlanDraftSchema.safeParse(draft.parsed_payload);
+      return parsed.success ? parsed.data.summary : "Unsupported write_plan draft";
+    }
     if (draft.parsed_payload.proposal_type === "update_task") {
       const parsed = UpdateTaskProposalSchema.safeParse(draft.parsed_payload);
       if (parsed.success) {
@@ -77,6 +85,9 @@ export function InboxView({
   showRaw,
   narrowPane,
   parsingDraftId,
+  conflictMessage,
+  conflictDetails,
+  conflictRefreshed,
   editAreaOpen,
   editAreaText,
   onEditAreaInput,
@@ -211,6 +222,179 @@ export function InboxView({
       );
     }
 
+    if (draft.parsed_payload.proposal_type === "write_plan") {
+      const wp = WritePlanDraftSchema.safeParse(draft.parsed_payload);
+      if (!wp.success) {
+        return (
+          <text fg={PALETTE.red}>
+            Unsupported or invalid write_plan draft schema version. Press p to re-parse.
+          </text>
+        );
+      }
+      const plan = wp.data;
+      return (
+        <box flexDirection="column" gap={1}>
+          <text fg={PALETTE.lavender}>{truncateDisplay(`Plan: ${plan.summary}`, innerW)}</text>
+          {plan.note && plan.note !== plan.summary ? (
+            <text fg={PALETTE.subtext0}>{truncateDisplay(`Note: ${plan.note}`, innerW)}</text>
+          ) : null}
+          {plan.create_project ? (
+            <box flexDirection="column">
+              <text fg={PALETTE.sapphire}>
+                {truncateDisplay(
+                  `+ Project @${plan.create_project.slug} "${plan.create_project.title}" [${plan.create_project.area_key}]`,
+                  innerW,
+                )}
+              </text>
+              {plan.create_project.notes ? (
+                <text fg={PALETTE.subtext0}>
+                  {truncateDisplay(`    notes: ${plan.create_project.notes}`, innerW)}
+                </text>
+              ) : null}
+            </box>
+          ) : null}
+          {plan.create_tasks.length > 0 ? (
+            <box flexDirection="column">
+              <text fg={PALETTE.teal}>{`Create Tasks (${plan.create_tasks.length}):`}</text>
+              {plan.create_tasks.map((t) => {
+                const meta = [
+                  t.area_key,
+                  t.kind !== "misc" ? t.kind : null,
+                  t.priority !== "med" ? `!${t.priority}` : null,
+                  t.target_project_ref,
+                  t.target_stage_title ? `/${t.target_stage_title}` : null,
+                  t.due_at ? `due:${t.due_at}` : null,
+                  t.scheduled_at ? `sched:${t.scheduled_at}` : null,
+                  t.defer_until ? `defer:${t.defer_until}` : null,
+                  t.recurrence ? `+${t.recurrence}` : null,
+                  t.external_ref ? `ref:${t.external_ref}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <box
+                    key={`${draft.id}:ct:${t.client_id ?? t.title}:${t.area_key}`}
+                    flexDirection="column"
+                  >
+                    <text fg={PALETTE.text}>
+                      {truncateDisplay(`  + ${t.title} [${meta}]`, innerW)}
+                    </text>
+                    {t.blocker_note ? (
+                      <text fg={PALETTE.yellow}>
+                        {truncateDisplay(`      blocker: ${t.blocker_note}`, innerW)}
+                      </text>
+                    ) : null}
+                    {t.notes ? (
+                      <text fg={PALETTE.subtext0}>
+                        {truncateDisplay(`      notes: ${t.notes}`, innerW)}
+                      </text>
+                    ) : null}
+                    {t.blocked_by_refs.length > 0 ? (
+                      <text fg={PALETTE.peach}>
+                        {truncateDisplay(
+                          `      blocked by: ${t.blocked_by_refs.join(", ")}`,
+                          innerW,
+                        )}
+                      </text>
+                    ) : null}
+                    {t.checklist.map((step) => {
+                      const item = normalizeDraftChecklistItem(step);
+                      return (
+                        <text
+                          key={`${draft.id}:ct:${t.title}:c:${item.title}:${item.done}`}
+                          fg={PALETTE.subtext1}
+                        >
+                          {truncateDisplay(
+                            `      ${item.done ? "[x]" : "[ ]"} ${item.title}`,
+                            innerW,
+                          )}
+                        </text>
+                      );
+                    })}
+                  </box>
+                );
+              })}
+            </box>
+          ) : null}
+          {plan.update_tasks.length > 0 ? (
+            <box flexDirection="column">
+              <text fg={PALETTE.peach}>{`Update Tasks (${plan.update_tasks.length}):`}</text>
+              {plan.update_tasks.map((u) => {
+                const details: string[] = [];
+                if (u.title !== undefined) details.push(`title → "${u.title}"`);
+                if (u.status !== undefined) details.push(`status → ${u.status}`);
+                if (u.priority !== undefined) details.push(`priority → ${u.priority}`);
+                if (u.scheduled_at !== undefined) {
+                  details.push(`sched → ${u.scheduled_at ?? "(clear)"}`);
+                }
+                if (u.due_at !== undefined) details.push(`due → ${u.due_at ?? "(clear)"}`);
+                if (u.defer_until !== undefined) {
+                  details.push(`defer → ${u.defer_until ?? "(clear)"}`);
+                }
+                if (u.blocker_note !== undefined) {
+                  details.push(`blocker → ${u.blocker_note ?? "(clear)"}`);
+                }
+                if (u.notes !== undefined) details.push(`notes → ${u.notes || "(clear)"}`);
+                return (
+                  <box key={`${draft.id}:ut:${u.target_id ?? u.ref}`} flexDirection="column">
+                    <text fg={PALETTE.text}>
+                      {truncateDisplay(
+                        `  ~ ${u.ref}${u.title ? ` → "${u.title}"` : ""}${u.expected_revision ? "" : " (legacy: no base revision)"}`,
+                        innerW,
+                      )}
+                    </text>
+                    {details.map((line) => (
+                      <text key={`${draft.id}:ut:${u.ref}:d:${line}`} fg={PALETTE.subtext0}>
+                        {truncateDisplay(`      ${line}`, innerW)}
+                      </text>
+                    ))}
+                    {u.add_blocked_by_refs.length > 0 ? (
+                      <text fg={PALETTE.peach}>
+                        {truncateDisplay(
+                          `      + blocked by: ${u.add_blocked_by_refs.join(", ")}`,
+                          innerW,
+                        )}
+                      </text>
+                    ) : null}
+                    {u.add_checklist.map((step) => {
+                      const item = normalizeDraftChecklistItem(step);
+                      return (
+                        <text
+                          key={`${draft.id}:ut:${u.ref}:c:${item.title}:${item.done}`}
+                          fg={PALETTE.subtext1}
+                        >
+                          {truncateDisplay(
+                            `      ${item.done ? "[x]" : "[ ]"} ${item.title}`,
+                            innerW,
+                          )}
+                        </text>
+                      );
+                    })}
+                  </box>
+                );
+              })}
+            </box>
+          ) : null}
+          {plan.create_milestones.length > 0 ? (
+            <box flexDirection="column">
+              <text fg={PALETTE.yellow}>{`Milestones (${plan.create_milestones.length}):`}</text>
+              {plan.create_milestones.map((ms) => (
+                <text
+                  key={`${draft.id}:ms:${ms.venue}:${ms.phase}:${ms.deadline_at}`}
+                  fg={PALETTE.subtext1}
+                >
+                  {truncateDisplay(
+                    `  ◆ ${ms.venue} (${ms.phase}) ${ms.deadline_at}${ms.target_project_ref ? ` · ${ms.target_project_ref}` : ""}`,
+                    innerW,
+                  )}
+                </text>
+              ))}
+            </box>
+          ) : null}
+        </box>
+      );
+    }
+
     if (draft.parsed_payload.proposal_type === "update_task") {
       const upd = UpdateTaskProposalSchema.safeParse(draft.parsed_payload);
       if (!upd.success) {
@@ -218,13 +402,18 @@ export function InboxView({
       }
       const p = upd.data.patch;
       const lines: string[] = [];
+      if (!upd.data.expected_revision) lines.push("(legacy: no base revision recorded)");
       if (p.title) lines.push(`Title → ${p.title}`);
       if (p.status) lines.push(`Status → ${p.status}`);
       if (p.priority) lines.push(`Priority → ${p.priority}`);
       if (p.blocker_note !== undefined) lines.push(`Blocker → ${p.blocker_note ?? "(clear)"}`);
+      if (p.scheduled_at !== undefined) lines.push(`Scheduled → ${p.scheduled_at ?? "(clear)"}`);
       if (p.due_at !== undefined) lines.push(`Due → ${p.due_at ?? "(clear)"}`);
       if (p.defer_until !== undefined) lines.push(`Defer → ${p.defer_until ?? "(clear)"}`);
       if (p.notes !== undefined) lines.push(`Notes → ${p.notes || "(clear)"}`);
+      if (p.add_blocked_by_refs && p.add_blocked_by_refs.length > 0) {
+        lines.push(`Add blocked by → ${p.add_blocked_by_refs.join(", ")}`);
+      }
       return (
         <box flexDirection="column" gap={1}>
           <text fg={PALETTE.lavender}>{`Task Update Proposal → ${upd.data.ref}`}</text>
@@ -286,6 +475,18 @@ export function InboxView({
                 innerW,
               )}
             </text>
+            {conflictMessage ? (
+              <box flexDirection="column">
+                <text fg={conflictRefreshed ? PALETTE.yellow : PALETTE.red}>
+                  {truncateDisplay(conflictMessage, innerW)}
+                </text>
+                {(conflictDetails ?? []).map((line) => (
+                  <text key={`conflict:${line}`} fg={PALETTE.text}>
+                    {truncateDisplay(line, innerW)}
+                  </text>
+                ))}
+              </box>
+            ) : null}
             <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={1}>
               {renderPreviewBody(selected, innerW)}
             </scrollbox>

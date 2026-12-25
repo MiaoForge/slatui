@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { buildWorkspaceContextSkeleton } from "../../src/ai/context.ts";
@@ -2361,6 +2364,439 @@ test("commitStagedPlan and saveStagedPlanToInbox reject stale renamed projects a
       scope,
     );
     expect(ok.undoableCount).toBe(4);
+  } finally {
+    db.close();
+  }
+});
+
+test("same-step multi-intake, mixed writes, ask+write, and valid+invalid calls fail with zero writes", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "mock-local",
+          },
+        },
+      },
+    });
+    const now = new Date("2026-12-26T01:00:00.000Z");
+    const task = createNode(db, { area_key: "life", node_type: "task", title: "Original1" });
+    const callModel = (calls: Array<{ toolName: string; input: unknown }>) =>
+      new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: simulateReadableStream({
+            chunks: [
+              ...calls.map((c, idx) => ({
+                type: "tool-call" as const,
+                toolCallId: `mc-${idx}`,
+                toolName: c.toolName,
+                input: JSON.stringify(c.input),
+              })),
+              {
+                type: "finish" as const,
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        }),
+      });
+    const soap = {
+      shape: "single_card",
+      archetype: "chore",
+      items: [{ archetype: "chore", title: "Buy soap", area: "life" }],
+    };
+    const book = {
+      shape: "single_card",
+      archetype: "chore",
+      items: [{ archetype: "chore", title: "Return book", area: "life" }],
+    };
+
+    const cases: Array<Array<{ toolName: string; input: unknown }>> = [
+      [
+        { toolName: "submit_intake", input: soap },
+        { toolName: "submit_intake", input: book },
+      ],
+      [
+        {
+          toolName: "propose_changes",
+          input: { update_tasks: [{ ref: `#${task.seq_id}`, title: "Renamed" }] },
+        },
+        { toolName: "submit_intake", input: soap },
+      ],
+      [
+        { toolName: "ask_user", input: { questions: ["Which area?"] } },
+        { toolName: "submit_intake", input: soap },
+      ],
+      [
+        { toolName: "ask_user", input: { questions: [] } },
+        { toolName: "submit_intake", input: soap },
+      ],
+      [
+        { toolName: "modify_card", input: { id: 1 } },
+        { toolName: "submit_intake", input: soap },
+      ],
+      [
+        {
+          toolName: "propose_changes",
+          input: { update_tasks: [{ ref: `#${task.seq_id}`, title: "Partial" }] },
+        },
+        {
+          toolName: "propose_changes",
+          input: { update_tasks: [{ ref: "#9999", title: "Missing" }] },
+        },
+      ],
+    ];
+    for (const calls of cases) {
+      await expect(
+        runNaturalLanguageCli(db, config, "Mixed turn", {
+          now,
+          isTTY: true,
+          writeMode: "smart",
+          explicitRoute: "local",
+          askUser: async () => ({ action: "skip" }),
+          modelFactory: () => callModel(calls),
+        }),
+      ).rejects.toThrow();
+    }
+    expect(listBoardTasks(db)).toHaveLength(1);
+    expect(listBoardTasks(db)[0]?.title).toBe("Original1");
+  } finally {
+    db.close();
+  }
+});
+
+test("strict model schemas reject unknown/blank keys and broken intake.yaml does not block slt ask", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "slt-p1-"));
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "mock-local",
+          },
+        },
+      },
+    });
+    const now = new Date("2026-12-26T01:00:00.000Z");
+    const task = createNode(db, { area_key: "life", node_type: "task", title: "Original1" });
+    const proposeSchema = (
+      buildStagingTool(db, config, { now, onStagePlan: () => {} }).propose_changes as unknown as {
+        inputSchema: { safeParse: (v: unknown) => { success: boolean } };
+      }
+    ).inputSchema;
+
+    expect(
+      proposeSchema.safeParse({
+        update_tasks: [
+          { ref: `#${task.seq_id}`, title: "Samples", date: "2027-01-08", time_window: "09:30" },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      proposeSchema.safeParse({
+        create_tasks: [{ title: "Bad", area_key: "life", time_window: "08:15" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      proposeSchema.safeParse({
+        create_tasks: [
+          { title: "Bad", area_key: "life", checklist: [{ title: "X", checked: true }] },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      proposeSchema.safeParse({
+        create_tasks: [{ title: "Bad", area_key: "life", checklist: ["  "] }],
+      }).success,
+    ).toBe(false);
+
+    const brokenIntake = join(dir, "broken-intake.yaml");
+    writeFileSync(brokenIntake, "malformed: [\n", "utf8");
+    const askRes = await runNaturalLanguageCli(db, config, "How many tasks?", {
+      now,
+      readOnly: true,
+      intakeSpecFile: brokenIntake,
+      explicitRoute: "local",
+      modelFactory: () => textStreamModel(["One open task."]),
+    });
+    expect(askRes.text).toBe("One open task.");
+    await expect(
+      runNaturalLanguageCli(db, config, "Add a task", {
+        now,
+        readOnly: false,
+        intakeSpecFile: brokenIntake,
+        explicitRoute: "local",
+        modelFactory: () => textStreamModel(["Unused"]),
+      }),
+    ).rejects.toThrow(/malformed|YAML|bracket|sequence/i);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI preview conflict on confirm or inbox preserves latest card and saves recoverable proposal in Inbox", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "mock-local",
+          },
+        },
+      },
+    });
+    const now = new Date("2026-12-26T01:00:00.000Z");
+    const task = createNode(db, { area_key: "life", node_type: "task", title: "Original1" });
+
+    for (const action of ["yes", "inbox"] as const) {
+      const currentTitle = `Parallel-${action}`;
+      const res = await runNaturalLanguageCli(db, config, `Rename #1 to Draft-${action}`, {
+        now,
+        isTTY: true,
+        writeMode: "confirm",
+        explicitRoute: "local",
+        modelFactory: () =>
+          stageToolStream({ update_tasks: [{ ref: `#${task.seq_id}`, title: `Draft-${action}` }] })
+            ? new MockLanguageModelV4({
+                doStream: async () =>
+                  stageToolStream({
+                    update_tasks: [{ ref: `#${task.seq_id}`, title: `Draft-${action}` }],
+                  }),
+              })
+            : new MockLanguageModelV4({ doStream: async () => stageToolStream({}) }),
+        reviewPlan: async () => {
+          updateNode(db, task.id, { title: currentTitle });
+          return { action };
+        },
+      });
+      expect(res.savedToInbox).toBe(true);
+      expect(res.writeEffects.join("\n")).toContain(currentTitle);
+      expect(res.writeEffects.join("\n")).toContain(`Draft-${action}`);
+      expect(listBoardTasks(db)[0]?.title).toBe(currentTitle);
+    }
+    expect(listInboxDrafts(db, { status: "pending" })).toHaveLength(2);
+  } finally {
+    db.close();
+  }
+});
+
+test("enableTerminalResults returns deterministic query_tasks output in one call and discards pre-tool text", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "mock-local",
+          },
+        },
+      },
+    });
+    const t1 = createNode(db, { area_key: "life", node_type: "task", title: "Task 1" });
+    const t2 = createNode(db, { area_key: "life", node_type: "task", title: "Task 2" });
+    const emitted: string[] = [];
+    let calls = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        calls += 1;
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "p" },
+              { type: "text-delta", id: "p", delta: "Guess: #9999" },
+              { type: "text-end", id: "p" },
+              {
+                type: "tool-call",
+                toolCallId: "q1",
+                toolName: "query_tasks",
+                input: JSON.stringify({ area_key: "life", result: "ids" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      },
+    });
+    const res = await runNaturalLanguageCli(db, config, "Only life IDs", {
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "local",
+      onTextDelta: (d) => emitted.push(d),
+      modelFactory: () => model,
+    });
+    expect(calls).toBe(1);
+    expect(res.text).toBe(`#${t1.seq_id}, #${t2.seq_id}`);
+    expect(emitted.join("")).toBe(`#${t1.seq_id}, #${t2.seq_id}`);
+    expect(emitted.join("")).not.toContain("#9999");
+
+    // Mixing a terminal query with a write tool in the same step fails with zero writes.
+    const mixedModel = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "q2",
+              toolName: "query_tasks",
+              input: JSON.stringify({ area_key: "life", result: "count" }),
+            },
+            {
+              type: "tool-call",
+              toolCallId: "w2",
+              toolName: "submit_intake",
+              input: JSON.stringify({
+                shape: "single_card",
+                archetype: "chore",
+                items: [{ archetype: "chore", title: "Should not write", area: "life" }],
+              }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: makeUsage(),
+            },
+          ],
+        }),
+      }),
+    });
+    await expect(
+      runNaturalLanguageCli(db, config, "Count and add", {
+        readOnly: false,
+        enableTerminalResults: true,
+        writeMode: "smart",
+        explicitRoute: "local",
+        modelFactory: () => mixedModel,
+      }),
+    ).rejects.toThrow(/terminal query_tasks/i);
+    expect(listBoardTasks(db)).toHaveLength(2);
+
+    // Earlier-step guessed text must be discarded if a later step returns a terminal query result.
+    let multiStep = 0;
+    const earlierEmitted: string[] = [];
+    const earlierModel = new MockLanguageModelV4({
+      doStream: async () => {
+        multiStep += 1;
+        return {
+          stream: simulateReadableStream({
+            chunks:
+              multiStep === 1
+                ? [
+                    { type: "text-start", id: "e" },
+                    { type: "text-delta", id: "e", delta: "My guess: #99999" },
+                    { type: "text-end", id: "e" },
+                    {
+                      type: "tool-call",
+                      toolCallId: "ov1",
+                      toolName: "get_workspace_overview",
+                      input: "{}",
+                    },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ]
+                : [
+                    {
+                      type: "tool-call",
+                      toolCallId: "qc1",
+                      toolName: "query_tasks",
+                      input: JSON.stringify({ area_key: "life", result: "count" }),
+                    },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ],
+          }),
+        };
+      },
+    });
+    const earlierRes = await runNaturalLanguageCli(db, config, "Count only", {
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "local",
+      onTextDelta: (d) => earlierEmitted.push(d),
+      modelFactory: () => earlierModel,
+    });
+    expect(earlierRes.text).toBe("2");
+    expect(earlierEmitted.join("")).toBe("2");
+
+    // Two terminal queries or a terminal query paired with an invalid query fail on 1 HTTP call.
+    for (const pair of [
+      [
+        { area_key: "life", result: "count" },
+        { area_key: "life", result: "list", limit: 1 },
+      ],
+      [
+        { area_key: "life", result: "count" },
+        { time_field: "due", before: "2027-02-31", result: "ids" },
+      ],
+    ]) {
+      let pairCalls = 0;
+      const pairModel = new MockLanguageModelV4({
+        doStream: async () => {
+          pairCalls += 1;
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                ...pair.map((inp, idx) => ({
+                  type: "tool-call" as const,
+                  toolCallId: `pq-${idx}`,
+                  toolName: "query_tasks",
+                  input: JSON.stringify(inp),
+                })),
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        },
+      });
+      await expect(
+        runNaturalLanguageCli(db, config, "Double query", {
+          readOnly: true,
+          enableTerminalResults: true,
+          explicitRoute: "local",
+          modelFactory: () => pairModel,
+        }),
+      ).rejects.toThrow(/terminal query_tasks/i);
+      expect(pairCalls).toBe(1);
+    }
   } finally {
     db.close();
   }

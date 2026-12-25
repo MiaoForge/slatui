@@ -2,40 +2,51 @@ import type { Database } from "bun:sqlite";
 import { type ToolSet, tool } from "ai";
 import { z } from "zod";
 import { DEFAULT_INTAKE_YAML, type IntakeSpec, parseIntakeYaml } from "../config/intake.ts";
-import { getAreaConfig, resolveAreaPrivacy, type SlatuiConfig } from "../config/schema.ts";
+import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
 import { listRecentActivity } from "../core/repos/activity.ts";
-import { addChecklistItem } from "../core/repos/checklists.ts";
 import { listCatalog, listWatchedConferences } from "../core/repos/conferences.ts";
-import { addDependency, DependencyCycleError } from "../core/repos/deps.ts";
 import {
   createInboxDraft,
   normalizeDraftTaskTimes,
   normalizeScheduleUpdate,
 } from "../core/repos/inbox.ts";
-import { createMilestone, listMilestones } from "../core/repos/milestones.ts";
+import { listMilestones } from "../core/repos/milestones.ts";
 import {
-  createNode,
-  getNodeById,
   getNodeBySlug,
   getNodeDetail,
   listBoardTasks,
   listNodes,
   listProjects,
-  moveNodeStatus,
   resolveNodeRef,
   resolveProjectRef,
-  updateNode,
 } from "../core/repos/nodes.ts";
-import { DraftChecklistItemSchema, normalizeDraftChecklistItem } from "../core/schemas/draft.ts";
+import {
+  normalizeDraftChecklistItem,
+  StrictDraftChecklistItemSchema,
+} from "../core/schemas/draft.ts";
+import {
+  executeTaskQuery,
+  formatTerminalQueryResult,
+  type QueryResultMode,
+} from "../core/services/query.ts";
 import { buildReport } from "../core/services/report.ts";
 import { formatCountdown, parseConferenceDeadline, parseTimeInput } from "../core/services/time.ts";
-import type {
-  MilestonePhase,
-  NodePriority,
-  NodeRecord,
-  NodeStatus,
-  RecurrenceRule,
-} from "../core/types.ts";
+import type { MilestonePhase, NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import {
+  capturePlanExpectedRefs,
+  hasStagedMutations as coreHasStagedMutations,
+  mergeStagedPlans as coreMergeStagedPlans,
+  executeWritePlan,
+  PlanConflictError,
+  type StagedMilestone,
+  type StagedProject,
+  type StagedTask,
+  type StagedUpdate,
+  type StagedWritePlan,
+  snapshotCardRevision,
+  validateWritePlan,
+  writePlanToInboxPayload,
+} from "../core/write-plan.ts";
 import {
   type IntakeState,
   IntakeStateWireSchema,
@@ -43,6 +54,15 @@ import {
   validateIntakeState,
 } from "./intake.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
+
+export {
+  PlanConflictError,
+  type StagedMilestone,
+  type StagedProject,
+  type StagedTask,
+  type StagedUpdate,
+  type StagedWritePlan,
+};
 
 export type PromptLanguage = "zh" | "en";
 
@@ -85,69 +105,6 @@ export type PlanReviewDecision =
   | { action: "inbox"; plan?: StagedWritePlan }
   | { action: "revise"; feedback: string; plan?: StagedWritePlan };
 
-export interface StagedProject {
-  slug: string;
-  title: string;
-  area_key: string;
-  notes: string;
-  existing_seq_id: number | null;
-}
-
-export interface StagedTask {
-  title: string;
-  area_key: string;
-  target_project_ref: string | null;
-  target_stage_title: string | null;
-  kind: string;
-  priority: NodePriority;
-  status: Exclude<NodeStatus, "done">;
-  due_at: string | null;
-  scheduled_at: string | null;
-  defer_until: string | null;
-  external_ref: string | null;
-  blocker_note: string | null;
-  recurrence: RecurrenceRule | null;
-  notes: string;
-  checklist: Array<{ title: string; done: boolean }>;
-  blocked_by_refs: string[];
-}
-
-export interface StagedUpdate {
-  ref: string;
-  target_id: string;
-  target_seq_id: number;
-  target_title: string;
-  target_area_key: string;
-  current_status: NodeStatus;
-  title?: string;
-  status?: NodeStatus;
-  priority?: NodePriority;
-  blocker_note?: string | null;
-  due_at?: string | null;
-  defer_until?: string | null;
-  scheduled_at?: string | null;
-  notes?: string;
-  add_checklist: Array<{ title: string; done: boolean }>;
-  add_blocked_by_refs: string[];
-}
-
-export interface StagedMilestone {
-  area_key: string;
-  target_project_ref: string | null;
-  venue: string;
-  phase: MilestonePhase;
-  deadline_at: string;
-  timezone: string;
-}
-
-export interface StagedWritePlan {
-  note: string | null;
-  create_project: StagedProject | null;
-  create_tasks: StagedTask[];
-  update_tasks: StagedUpdate[];
-  create_milestones: StagedMilestone[];
-}
-
 export interface StagingToolOptions {
   scope?: WorkspaceScope;
   now?: Date;
@@ -158,21 +115,7 @@ export interface StagingToolOptions {
   onAskUser?: (request: ClarificationRequest) => void;
 }
 
-export function mergeStagedPlans(
-  base: StagedWritePlan | null,
-  incoming: StagedWritePlan,
-): StagedWritePlan {
-  if (!base) return incoming;
-  const noteParts = [base.note?.trim(), incoming.note?.trim()].filter(Boolean) as string[];
-  const mergedNote = noteParts.length > 0 ? Array.from(new Set(noteParts)).join(" ") : null;
-  return {
-    note: mergedNote,
-    create_project: incoming.create_project ?? base.create_project,
-    create_tasks: [...base.create_tasks, ...incoming.create_tasks],
-    update_tasks: [...base.update_tasks, ...incoming.update_tasks],
-    create_milestones: [...base.create_milestones, ...incoming.create_milestones],
-  };
-}
+export const mergeStagedPlans = coreMergeStagedPlans;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -226,8 +169,6 @@ const pageOptions = {
   limit: z.number().int().min(1).max(50).optional(),
 };
 
-const priorityRank = { urgent: 0, high: 1, med: 2, low: 3 };
-
 function tryParseTime(
   raw: string | null | undefined,
   now: Date,
@@ -247,15 +188,7 @@ function tryParseTime(
   }
 }
 
-export function hasStagedMutations(plan: StagedWritePlan | null): boolean {
-  if (!plan) return false;
-  return Boolean(
-    plan.create_project ||
-      plan.create_tasks.length > 0 ||
-      plan.update_tasks.length > 0 ||
-      plan.create_milestones.length > 0,
-  );
-}
+export const hasStagedMutations = coreHasStagedMutations;
 
 export function isSimpleSmartAutoCommit(plan: StagedWritePlan): boolean {
   return (
@@ -719,122 +652,10 @@ export function formatStagedPlanPreview(
   return lines.join("\n");
 }
 
-function wireDependencySafe(db: Database, nodeId: string, blockerId: string): boolean {
-  if (nodeId === blockerId) return false;
-  try {
-    addDependency(db, nodeId, blockerId);
-    return true;
-  } catch (error) {
-    if (error instanceof DependencyCycleError) return false;
-    throw error;
-  }
-}
-
 export interface CommitPlanResult {
   effects: string[];
   undoableCount: number;
   savedToInbox: boolean;
-}
-
-const SCOPE_DENIED_MSG = "Target unavailable in the requested scope.";
-
-function validatePlanAgainstDb(
-  db: Database,
-  config: SlatuiConfig,
-  plan: StagedWritePlan,
-  scope?: WorkspaceScope,
-): void {
-  const stagedProjectSlug = plan.create_project?.slug.trim().toLowerCase() ?? null;
-  let existingStagedProject: NodeRecord | null = null;
-  if (plan.create_project && stagedProjectSlug) {
-    const existing = getNodeBySlug(db, stagedProjectSlug);
-    if (existing) {
-      if (scope && !scope.node(existing)) {
-        throw new Error(SCOPE_DENIED_MSG);
-      }
-      if (existing.node_type !== "project") {
-        throw new Error(
-          `create_project.slug "${stagedProjectSlug}" collides with existing ${existing.node_type} #${existing.seq_id}.`,
-        );
-      }
-      existingStagedProject = existing;
-    } else if (scope && !scope.area(normalizeAreaKey(config, plan.create_project.area_key))) {
-      throw new Error(SCOPE_DENIED_MSG);
-    }
-  }
-
-  const stagedTitles = new Set(
-    plan.create_tasks.map((t) => t.title.trim().toLowerCase()).filter(Boolean),
-  );
-
-  const assertProjectRef = (rawRef: string | null | undefined): NodeRecord | null => {
-    const trimmed = rawRef?.trim();
-    if (!trimmed) {
-      return existingStagedProject;
-    }
-    const bare = trimmed.replace(/^@/, "").toLowerCase();
-    if (stagedProjectSlug && bare === stagedProjectSlug) {
-      return existingStagedProject;
-    }
-    const resolved = resolveProjectRef(db, trimmed);
-    if (!resolved) {
-      throw new Error(`Project not found: "${trimmed}".`);
-    }
-    if (scope && !scope.node(resolved)) {
-      throw new Error(SCOPE_DENIED_MSG);
-    }
-    return resolved;
-  };
-
-  const assertBlockerRefs = (refs: string[]): void => {
-    for (const rawRef of refs) {
-      const trimmed = rawRef.trim();
-      if (!trimmed || stagedTitles.has(trimmed.toLowerCase())) continue;
-      const blocker = resolveNodeRef(db, trimmed);
-      if (blocker && scope && !scope.node(blocker)) {
-        throw new Error(SCOPE_DENIED_MSG);
-      }
-    }
-  };
-
-  for (const t of plan.create_tasks) {
-    const targetProject = assertProjectRef(t.target_project_ref);
-    if (!targetProject && !t.target_project_ref?.trim() && !plan.create_project) {
-      if (scope && !scope.area(normalizeAreaKey(config, t.area_key))) {
-        throw new Error(SCOPE_DENIED_MSG);
-      }
-    }
-    if (targetProject && t.target_stage_title?.trim() && scope) {
-      const stageTitle = t.target_stage_title.trim().toLowerCase();
-      const stage = listNodes(db, { parentId: targetProject.id, nodeType: "stage" }).find(
-        (s) => s.title.toLowerCase() === stageTitle,
-      );
-      if (stage && !scope.node(stage)) {
-        throw new Error(SCOPE_DENIED_MSG);
-      }
-    }
-    assertBlockerRefs(t.blocked_by_refs);
-  }
-
-  for (const u of plan.update_tasks) {
-    const target = getNodeById(db, u.target_id) ?? resolveNodeRef(db, u.ref);
-    if (!target) {
-      throw new Error(`Task not found during commit: ${u.ref}`);
-    }
-    if (scope && !scope.node(target)) {
-      throw new Error(SCOPE_DENIED_MSG);
-    }
-    assertBlockerRefs(u.add_blocked_by_refs);
-  }
-
-  for (const ms of plan.create_milestones) {
-    const targetProject = assertProjectRef(ms.target_project_ref);
-    if (!targetProject && !ms.target_project_ref?.trim() && !plan.create_project) {
-      if (scope && !scope.area(normalizeAreaKey(config, ms.area_key))) {
-        throw new Error(SCOPE_DENIED_MSG);
-      }
-    }
-  }
 }
 
 export function commitStagedPlan(
@@ -846,383 +667,116 @@ export function commitStagedPlan(
   scope?: WorkspaceScope,
 ): CommitPlanResult {
   const isZh = lang === "zh";
-  return db.transaction(() => {
-    validatePlanAgainstDb(db, config, plan, scope);
-    const effects: string[] = [];
-    let undoableCount = 0;
-    let projectNode: NodeRecord | null = null;
+  const res = executeWritePlan(db, config, plan, { now, scope });
+  const effects: string[] = [];
 
-    if (plan.create_project) {
-      const slug = plan.create_project.slug.trim().toLowerCase();
-      const existing = getNodeBySlug(db, slug);
-      if (existing?.node_type === "project") {
-        projectNode = existing;
-        effects.push(
-          isZh
-            ? `已归属现有项目 @${existing.slug} (#${existing.seq_id})`
-            : `Reused project @${existing.slug} (#${existing.seq_id})`,
-        );
-      } else {
-        const areaKey = normalizeAreaKey(config, plan.create_project.area_key);
-        projectNode = createNode(db, {
-          area_key: areaKey,
-          node_type: "project",
-          slug,
-          title: plan.create_project.title.trim(),
-          notes: plan.create_project.notes,
-          privacy: resolveAreaPrivacy(config, areaKey),
-        });
-        undoableCount += 1;
-        effects.push(
-          isZh
-            ? `已新建项目 @${projectNode.slug} (#${projectNode.seq_id})`
-            : `Created project @${projectNode.slug} (#${projectNode.seq_id})`,
-        );
-      }
-    }
+  if (plan.create_project && res.project) {
+    effects.push(
+      res.reusedProject
+        ? isZh
+          ? `已归属现有项目 @${res.project.slug} (#${res.project.seq_id})`
+          : `Reused project @${res.project.slug} (#${res.project.seq_id})`
+        : isZh
+          ? `已新建项目 @${res.project.slug} (#${res.project.seq_id})`
+          : `Created project @${res.project.slug} (#${res.project.seq_id})`,
+    );
+  }
+  for (const stageTitle of res.createdStages) {
+    effects.push(isZh ? `已新建阶段 「${stageTitle}」` : `Created stage "${stageTitle}"`);
+  }
+  for (const created of res.createdTasks) {
+    const areaDisp = formatAreaDisplay(config, created.area_key, lang);
+    const kindDisp = formatKindDisplay(created.kind, lang);
+    const noReminderNote =
+      created.recurrence && !created.scheduled_at && !created.due_at
+        ? isZh
+          ? "（无定时提醒）"
+          : " (no scheduled reminder)"
+        : "";
+    effects.push(
+      isZh
+        ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${noReminderNote}`
+        : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${noReminderNote}`,
+    );
+  }
+  for (const updated of res.updatedTasks) {
+    effects.push(
+      isZh
+        ? `已更新 #${updated.seq_id} 「${updated.title}」`
+        : `Updated #${updated.seq_id} "${updated.title}"`,
+    );
+  }
+  for (const spawnedSeqId of res.spawnedRecurrenceSeqIds) {
+    effects.push(
+      isZh ? `已生成下一期重复任务 #${spawnedSeqId}` : `Spawned next recurrence #${spawnedSeqId}`,
+    );
+  }
+  for (const createdMs of res.milestones) {
+    const areaDisp = formatAreaDisplay(config, createdMs.area_key, lang);
+    effects.push(
+      isZh
+        ? `已新建里程碑 「${createdMs.venue}」 [${areaDisp}]`
+        : `Created milestone "${createdMs.venue}" [${createdMs.area_key}]`,
+    );
+  }
+  for (const dep of res.linkedDeps) {
+    effects.push(
+      isZh
+        ? `已关联前置：#${dep.nodeSeqId} 依赖 #${dep.blockerSeqId}`
+        : `Linked #${dep.nodeSeqId} blocked by #${dep.blockerSeqId}`,
+    );
+  }
 
-    const createdByTitle = new Map<string, NodeRecord>();
-    const stageCache = new Map<string, NodeRecord>();
-    const pendingCreatedDeps: Array<{ task: NodeRecord; refs: string[] }> = [];
-
-    for (const t of plan.create_tasks) {
-      let targetProject: NodeRecord | null = null;
-      if (t.target_project_ref?.trim()) {
-        const normalizedRef = t.target_project_ref.trim().replace(/^@/, "").toLowerCase();
-        if (projectNode?.slug?.toLowerCase() === normalizedRef) {
-          targetProject = projectNode;
-        } else {
-          targetProject = resolveProjectRef(db, t.target_project_ref.trim());
-        }
-      } else if (projectNode) {
-        targetProject = projectNode;
-      }
-
-      const areaKey = targetProject ? targetProject.area_key : normalizeAreaKey(config, t.area_key);
-      let parentId: string | null = targetProject?.id ?? null;
-
-      if (targetProject && t.target_stage_title?.trim()) {
-        const stageTitle = t.target_stage_title.trim();
-        const cacheKey = `${targetProject.id}:${stageTitle.toLowerCase()}`;
-        let stage = stageCache.get(cacheKey);
-        if (!stage) {
-          const existingStages = listNodes(db, {
-            parentId: targetProject.id,
-            nodeType: "stage",
-          });
-          stage = existingStages.find((s) => s.title.toLowerCase() === stageTitle.toLowerCase());
-        }
-        if (!stage) {
-          stage = createNode(db, {
-            area_key: targetProject.area_key,
-            parent_id: targetProject.id,
-            node_type: "stage",
-            title: stageTitle,
-            privacy: targetProject.privacy,
-          });
-          undoableCount += 1;
-          effects.push(isZh ? `已新建阶段 「${stage.title}」` : `Created stage "${stage.title}"`);
-        }
-        stageCache.set(cacheKey, stage);
-        parentId = stage.id;
-      }
-
-      const parentPrivacy = parentId ? getNodeById(db, parentId)?.privacy : undefined;
-      const created = createNode(db, {
-        area_key: areaKey,
-        parent_id: parentId,
-        node_type: "task",
-        title: t.title.trim(),
-        notes: t.notes,
-        kind: t.kind || "misc",
-        priority: t.priority,
-        status: t.status,
-        privacy: parentPrivacy ?? resolveAreaPrivacy(config, areaKey),
-        external_ref: t.external_ref,
-        blocker_note: t.blocker_note,
-        due_at: t.due_at,
-        scheduled_at: t.scheduled_at,
-        defer_until: t.defer_until,
-        recurrence: t.recurrence,
-      });
-      undoableCount += 1;
-
-      for (const step of t.checklist) {
-        if (step.title.trim()) addChecklistItem(db, created.id, step.title, step.done);
-      }
-
-      const normTitle = created.title.trim().toLowerCase();
-      if (normTitle && !createdByTitle.has(normTitle)) {
-        createdByTitle.set(normTitle, created);
-      }
-      if (t.blocked_by_refs.length > 0) {
-        pendingCreatedDeps.push({ task: created, refs: t.blocked_by_refs });
-      }
-      const areaDisp = formatAreaDisplay(config, created.area_key, lang);
-      const kindDisp = formatKindDisplay(created.kind, lang);
-      const noReminderNote =
-        created.recurrence && !created.scheduled_at && !created.due_at
-          ? isZh
-            ? "（无定时提醒）"
-            : " (no scheduled reminder)"
-          : "";
-      effects.push(
-        isZh
-          ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${noReminderNote}`
-          : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${noReminderNote}`,
-      );
-    }
-
-    const pendingUpdateDeps: Array<{ target: NodeRecord; refs: string[] }> = [];
-
-    for (const u of plan.update_tasks) {
-      const target = getNodeById(db, u.target_id) ?? resolveNodeRef(db, u.ref);
-      if (!target) {
-        throw new Error(`Task not found during commit: ${u.ref}`);
-      }
-
-      const hasFieldPatch =
-        u.title !== undefined ||
-        u.priority !== undefined ||
-        u.blocker_note !== undefined ||
-        u.due_at !== undefined ||
-        u.defer_until !== undefined ||
-        u.scheduled_at !== undefined ||
-        u.notes !== undefined;
-
-      if (hasFieldPatch) {
-        updateNode(db, target.id, {
-          ...(u.title !== undefined ? { title: u.title.trim() } : {}),
-          ...(u.priority !== undefined ? { priority: u.priority } : {}),
-          ...(u.blocker_note !== undefined ? { blocker_note: u.blocker_note } : {}),
-          ...(u.due_at !== undefined ? { due_at: u.due_at } : {}),
-          ...(u.defer_until !== undefined ? { defer_until: u.defer_until } : {}),
-          ...(u.scheduled_at !== undefined ? { scheduled_at: u.scheduled_at } : {}),
-          ...(u.notes !== undefined ? { notes: u.notes } : {}),
-        });
-        undoableCount += 1;
-      }
-
-      let spawnedSeqId: number | null = null;
-      if (u.status && u.status !== target.status) {
-        const moved = moveNodeStatus(db, target.id, u.status, {
-          blocker_note: u.blocker_note,
-          now: now.toISOString(),
-        });
-        undoableCount += 1;
-        spawnedSeqId = moved.spawnedNode?.seq_id ?? null;
-      }
-
-      for (const step of u.add_checklist) {
-        if (step.title.trim()) addChecklistItem(db, target.id, step.title, step.done);
-      }
-
-      if (u.add_blocked_by_refs.length > 0) {
-        pendingUpdateDeps.push({ target, refs: u.add_blocked_by_refs });
-      }
-      effects.push(
-        isZh
-          ? `已更新 #${target.seq_id} 「${u.title ?? target.title}」`
-          : `Updated #${target.seq_id} "${u.title ?? target.title}"`,
-      );
-      if (spawnedSeqId !== null) {
-        effects.push(
-          isZh
-            ? `已生成下一期重复任务 #${spawnedSeqId}`
-            : `Spawned next recurrence #${spawnedSeqId}`,
-        );
-      }
-    }
-
-    for (const ms of plan.create_milestones) {
-      let targetProject: NodeRecord | null = null;
-      if (ms.target_project_ref?.trim()) {
-        const normalizedRef = ms.target_project_ref.trim().replace(/^@/, "").toLowerCase();
-        if (projectNode?.slug?.toLowerCase() === normalizedRef) {
-          targetProject = projectNode;
-        } else {
-          targetProject = resolveProjectRef(db, ms.target_project_ref.trim());
-        }
-      } else if (projectNode) {
-        targetProject = projectNode;
-      }
-
-      const areaKey = targetProject
-        ? targetProject.area_key
-        : normalizeAreaKey(config, ms.area_key);
-      const createdMs = createMilestone(db, {
-        area_key: areaKey,
-        project_id: targetProject?.id ?? null,
-        venue: ms.venue.trim(),
-        phase: ms.phase,
-        deadline_at: ms.deadline_at,
-        timezone: ms.timezone || "local",
-        source: "custom",
-      });
-      const areaDisp = formatAreaDisplay(config, createdMs.area_key, lang);
-      effects.push(
-        isZh
-          ? `已新建里程碑 「${createdMs.venue}」 [${areaDisp}]`
-          : `Created milestone "${createdMs.venue}" [${createdMs.area_key}]`,
-      );
-    }
-
-    const resolveBlocker = (rawRef: string): NodeRecord | null => {
-      const trimmed = rawRef.trim();
-      if (!trimmed) return null;
-      const intra = createdByTitle.get(trimmed.toLowerCase());
-      if (intra) return intra;
-      const existing = resolveNodeRef(db, trimmed);
-      if (existing && scope && !scope.node(existing)) {
-        return null;
-      }
-      return existing;
-    };
-
-    for (const dep of pendingCreatedDeps) {
-      for (const ref of dep.refs) {
-        const blocker = resolveBlocker(ref);
-        if (blocker && wireDependencySafe(db, dep.task.id, blocker.id)) {
-          effects.push(
-            isZh
-              ? `已关联前置：#${dep.task.seq_id} 依赖 #${blocker.seq_id}`
-              : `Linked #${dep.task.seq_id} blocked by #${blocker.seq_id}`,
-          );
-        }
-      }
-    }
-
-    for (const dep of pendingUpdateDeps) {
-      for (const ref of dep.refs) {
-        const blocker = resolveBlocker(ref);
-        if (blocker && wireDependencySafe(db, dep.target.id, blocker.id)) {
-          effects.push(
-            isZh
-              ? `已关联前置：#${dep.target.seq_id} 依赖 #${blocker.seq_id}`
-              : `Linked #${dep.target.seq_id} blocked by #${blocker.seq_id}`,
-          );
-        }
-      }
-    }
-
-    return { effects, undoableCount, savedToInbox: false };
-  })();
+  return { effects, undoableCount: res.undoableCount, savedToInbox: false };
 }
 
 export function saveStagedPlanToInbox(
   db: Database,
   config: SlatuiConfig,
   plan: StagedWritePlan,
-  meta: { routeUsed: string; modelUsed: string; rawInput: string; lang?: PromptLanguage },
+  meta: {
+    routeUsed: string;
+    modelUsed: string;
+    rawInput: string;
+    lang?: PromptLanguage;
+    skipRevisionCheck?: boolean;
+  },
   scope?: WorkspaceScope,
 ): CommitPlanResult {
   const isZh = meta.lang === "zh";
-  return db.transaction(() => {
-    validatePlanAgainstDb(db, config, plan, scope);
-    const effects: string[] = [];
-
-    if (plan.create_project || plan.create_tasks.length > 0 || plan.create_milestones.length > 0) {
-      const suggestedArea = normalizeAreaKey(
-        config,
-        plan.create_project?.area_key ??
-          plan.create_tasks[0]?.area_key ??
-          plan.create_milestones[0]?.area_key,
-      );
-      const summary =
-        plan.note?.trim() ||
-        plan.create_project?.title ||
-        plan.create_tasks[0]?.title ||
-        plan.create_milestones[0]?.venue ||
-        "Staged changes";
-
-      const draft = createInboxDraft(db, {
-        area_key: suggestedArea,
-        source: "manual",
-        route_used: meta.routeUsed,
-        model_used: meta.modelUsed,
-        parse_state: "parsed",
-        raw_text: meta.rawInput || summary,
-        parsed_payload: {
-          summary,
-          suggested_area: suggestedArea,
-          create_project: plan.create_project
-            ? {
-                area_key: plan.create_project.area_key,
-                slug: plan.create_project.slug,
-                title: plan.create_project.title,
-              }
-            : null,
-          tasks: plan.create_tasks.map((t) => ({
-            title: t.title,
-            area_key: t.area_key,
-            target_project_ref: t.target_project_ref,
-            target_stage_title: t.target_stage_title,
-            kind: t.kind,
-            priority: t.priority,
-            status: t.status,
-            due_at: t.due_at,
-            scheduled_at: t.scheduled_at,
-            defer_until: t.defer_until,
-            external_ref: t.external_ref,
-            recurrence: t.recurrence,
-            blocker_note: t.blocker_note,
-            notes: t.notes,
-            checklist: t.checklist,
-            blocked_by_refs: t.blocked_by_refs,
-          })),
-          milestones: plan.create_milestones.map((ms) => ({
-            area_key: ms.area_key,
-            target_project_ref: ms.target_project_ref,
-            venue: ms.venue,
-            phase: ms.phase,
-            deadline_at: ms.deadline_at,
-            timezone: ms.timezone,
-          })),
-        },
-      });
-      effects.push(
-        isZh
+  const tx = db.transaction(() => {
+    validateWritePlan(db, config, plan, scope, {
+      skipRevisionCheck: meta.skipRevisionCheck,
+    });
+    const converted = writePlanToInboxPayload(plan, config);
+    const draft = createInboxDraft(db, {
+      area_key: converted.areaKey,
+      source: "manual",
+      route_used: meta.routeUsed,
+      model_used: meta.modelUsed,
+      parse_state: "parsed",
+      raw_text: meta.rawInput || converted.summary,
+      parsed_payload: converted.payload,
+    });
+    const isSingleUpdate = converted.payload.proposal_type === "update_task";
+    const effects = [
+      isSingleUpdate && plan.update_tasks[0]
+        ? isZh
+          ? `已将 #${plan.update_tasks[0].target_seq_id} 更新建议存入收件箱 (${draft.id.slice(0, 8)})`
+          : `Saved update #${plan.update_tasks[0].target_seq_id} to Inbox (${draft.id.slice(0, 8)})`
+        : isZh
           ? `已存入收件箱 (${draft.id.slice(0, 8)})`
           : `Saved draft to Inbox (${draft.id.slice(0, 8)})`,
-      );
-    }
-
-    for (const u of plan.update_tasks) {
-      const draft = createInboxDraft(db, {
-        area_key: u.target_area_key,
-        source: "manual",
-        route_used: meta.routeUsed,
-        model_used: meta.modelUsed,
-        parse_state: "parsed",
-        raw_text: `Update #${u.target_seq_id} "${u.target_title}"`,
-        parsed_payload: {
-          proposal_type: "update_task",
-          ref: `#${u.target_seq_id}`,
-          patch: {
-            ...(u.title !== undefined ? { title: u.title } : {}),
-            ...(u.status !== undefined ? { status: u.status } : {}),
-            ...(u.priority !== undefined ? { priority: u.priority } : {}),
-            ...(u.blocker_note !== undefined ? { blocker_note: u.blocker_note } : {}),
-            ...(u.due_at !== undefined ? { due_at: u.due_at } : {}),
-            ...(u.defer_until !== undefined ? { defer_until: u.defer_until } : {}),
-            ...(u.scheduled_at !== undefined ? { scheduled_at: u.scheduled_at } : {}),
-            ...(u.notes !== undefined ? { notes: u.notes } : {}),
-            ...(u.add_checklist.length > 0 ? { add_checklist: u.add_checklist } : {}),
-            ...(u.add_blocked_by_refs.length > 0
-              ? { add_blocked_by_refs: u.add_blocked_by_refs }
-              : {}),
-          },
-        },
-      });
-      effects.push(
-        isZh
-          ? `已将 #${u.target_seq_id} 更新建议存入收件箱 (${draft.id.slice(0, 8)})`
-          : `Saved update #${u.target_seq_id} to Inbox (${draft.id.slice(0, 8)})`,
-      );
-    }
-
+    ];
     return { effects, undoableCount: 0, savedToInbox: true };
-  })();
+  });
+  return tx.immediate();
+}
+
+export interface ReadToolOptions {
+  enableTerminalResults?: boolean;
+  lang?: PromptLanguage;
+  onTerminalQuery?: (text: string, mode: QueryResultMode, total: number) => void;
 }
 
 export function buildReadTools(
@@ -1230,8 +784,10 @@ export function buildReadTools(
   config: SlatuiConfig,
   now: Date = new Date(),
   scope = workspaceScope(db, config),
+  options: ReadToolOptions = {},
 ): ToolSet {
   const nowIso = now.toISOString();
+  const enableTerminalResults = Boolean(options.enableTerminalResults);
 
   return {
     get_workspace_overview: tool({
@@ -1286,84 +842,80 @@ export function buildReadTools(
     }),
 
     query_tasks: tool({
-      description:
-        "Find tasks by filters or a short literal keyword in titles, notes, checklists and references. Results include schedules, recurrence, blockers and checklist progress. Limit applies after filtering and sorting. Use next_offset if present.",
-      inputSchema: z.object({
-        area_key: z.string().optional(),
-        project_ref: z.string().optional(),
-        status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
-        kind: z.string().optional(),
-        include_deferred: z.boolean().optional(),
-        search: z.string().optional(),
-        priority: z
-          .enum(["urgent", "high", "med", "low"])
-          .optional()
-          .describe("Exact tier. High (高优先级) excludes urgent (紧急)."),
-        recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
-        has_checklist: z.boolean().optional(),
-        unassigned: z.boolean().optional(),
-        unfinished_only: z.boolean().optional(),
-        sort: z
-          .enum(["priority", "priority_due", "due", "scheduled", "newest"])
-          .optional()
-          .describe("Ascending time or highest priority first. Ties break by card number."),
-        ...pageOptions,
-      }),
+      description: enableTerminalResults
+        ? "Find tasks by filters or a short literal keyword. Supports project_ref, exclude_project_ref (keeps other projects & unassigned), unassigned, has_open_steps, time_field ('due'|'scheduled'|'defer') with inclusive start and exclusive before (YYYY-MM-DD, local datetime, or ISO8601), precise_time_only (excludes date-only placeholders), global sort (ties by #seq_id ascending; date-only sorts after explicit clocks within the same day), and limit/offset. Set result ('count'|'ids'|'list'|'id_time') only for a pure one-call query displayed directly by the app; omit result for advice, follow-up checks, or pre-write verification."
+        : "Find tasks by filters or a short literal keyword in titles, notes, checklists and references. Results include schedules, recurrence, blockers and checklist progress. Limit applies after filtering and sorting. Use next_offset if present.",
+      inputSchema: z
+        .object({
+          area_key: z.string().optional(),
+          project_ref: z.string().optional(),
+          exclude_project_ref: z.string().optional(),
+          status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+          kind: z.string().optional(),
+          include_deferred: z.boolean().optional(),
+          search: z.string().optional(),
+          priority: z
+            .enum(["urgent", "high", "med", "low"])
+            .optional()
+            .describe("Exact tier. High (高优先级) excludes urgent (紧急)."),
+          recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
+          has_checklist: z.boolean().optional(),
+          has_open_steps: z.boolean().optional(),
+          unassigned: z.boolean().optional(),
+          unfinished_only: z.boolean().optional(),
+          time_field: z.enum(["due", "scheduled", "defer"]).optional(),
+          start: z.string().optional(),
+          before: z.string().optional(),
+          precise_time_only: z.boolean().optional(),
+          sort: z
+            .enum(["priority", "priority_due", "due", "scheduled", "newest"])
+            .optional()
+            .describe("Ascending time or highest priority first. Ties break by card number."),
+          ...pageOptions,
+          ...(enableTerminalResults
+            ? { result: z.enum(["count", "ids", "list", "id_time"]).optional() }
+            : {}),
+        })
+        .strict(),
       execute: async (input) => {
-        let scopeNodeId: string | undefined;
-        if (input.project_ref?.trim()) {
-          const proj = resolveProjectRef(db, input.project_ref.trim());
-          if (!proj || !scope.node(proj)) {
-            return { error: `Project not found: ${input.project_ref}`, tasks: [] };
-          }
-          scopeNodeId = proj.id;
-        }
         const areaKey = input.area_key?.trim()
           ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
             resolveAreaAliasKey(input.area_key.trim()))
           : undefined;
-        const rows = listBoardTasks(db, {
-          areaKey,
-          scopeNodeId,
-          status: input.status,
-          kind: input.kind,
-          includeDeferred: input.include_deferred ?? false,
-          nowIso,
-          search: input.search,
-          searchChecklist: true,
-        })
-          .filter(scope.node)
-          .filter(
-            (t) =>
-              (!input.priority || input.priority === t.priority) &&
-              (!input.recurrence || t.recurrence === input.recurrence) &&
-              (input.has_checklist === undefined ||
-                input.has_checklist === t.checklist_total > 0) &&
-              (input.unassigned === undefined || input.unassigned === !t.project_id) &&
-              (!input.unfinished_only || t.status !== "done"),
+        const resultMode = enableTerminalResults
+          ? (input as { result?: QueryResultMode }).result
+          : undefined;
+        let queryRes: ReturnType<typeof executeTaskQuery>;
+        try {
+          queryRes = executeTaskQuery(
+            db,
+            { ...input, result: resultMode },
+            { now, areaKey, scope },
           );
-        const sort = input.sort;
-        if (sort)
-          rows.sort((a, b) => {
-            if (sort === "newest") return b.seq_id - a.seq_id;
-            if (sort === "priority" || sort === "priority_due") {
-              const diff = priorityRank[a.priority] - priorityRank[b.priority];
-              if (diff) return diff;
-            }
-            if (sort !== "priority") {
-              const field = sort === "scheduled" ? "scheduled_at" : "due_at";
-              const at = a[field],
-                bt = b[field];
-              if ((at === null) !== (bt === null)) return at ? -1 : 1;
-              if (at && bt && Date.parse(at) !== Date.parse(bt))
-                return Date.parse(at) - Date.parse(bt);
-            }
-            return a.seq_id - b.seq_id;
+        } catch (error) {
+          return {
+            status: "error",
+            error: error instanceof Error ? error.message : String(error),
+            tasks: [],
+          };
+        }
+
+        if (resultMode && options.onTerminalQuery) {
+          const lang = options.lang ?? "en";
+          const text = formatTerminalQueryResult(queryRes, resultMode, {
+            lang,
+            formatArea: (key) => formatAreaDisplay(config, key, lang),
+            formatPriority: (prio) => (lang === "zh" ? PRIORITY_LABEL_ZH[prio] : prio),
           });
-        const { items, ...counts } = page(rows, input);
+          options.onTerminalQuery(text, resultMode, queryRes.total);
+          return { status: "terminal_result", result_mode: resultMode, total: queryRes.total };
+        }
+
         return {
-          ...counts,
-          tasks: items.map((item) => ({
+          total: queryRes.total,
+          offset: queryRes.offset,
+          next_offset: queryRes.next_offset,
+          tasks: queryRes.items.map((item) => ({
             seq_id: item.seq_id,
             title: item.title,
             area_key: item.area_key,
@@ -1689,85 +1241,98 @@ export function buildStagingTool(
 
   const tools: ToolSet = {
     propose_changes: tool({
-      description:
-        "Stage ALL requested creations and updates as ONE atomic change plan (project, tasks, task updates, milestones). Does NOT write to disk until approved. There is NO delete tool.",
-      inputSchema: z.object({
-        note: z.string().optional(),
-        create_project: z
-          .object({
-            slug: z.string().min(1),
-            title: z.string().min(1),
-            area_key: z.string().optional(),
-            notes: z.string().optional(),
-          })
-          .nullable()
-          .optional(),
-        create_tasks: z
-          .array(
-            z.object({
+      description: options.onSubmitIntake
+        ? "Stage edits to existing tasks or mixed create+update requests as ONE atomic change plan (project, tasks, task updates, milestones). Does NOT write to disk until approved. For pure new captures prefer submit_intake. There is NO delete tool."
+        : "Stage concrete changes (create project, tasks, task updates, milestones) as ONE atomic change plan. Does NOT write to disk until approved. There is NO delete tool.",
+      inputSchema: z
+        .object({
+          note: z.string().optional(),
+          create_project: z
+            .object({
+              slug: z.string().min(1),
               title: z.string().min(1),
               area_key: z.string().optional(),
-              target_project_ref: z.string().nullable().optional(),
-              target_stage_title: z.string().nullable().optional(),
-              kind: z.string().optional(),
-              priority: z.enum(["low", "med", "high", "urgent"]).optional(),
-              status: z.enum(["backlog", "in_progress", "waiting"]).optional(),
-              due_at: z.string().nullable().optional(),
-              scheduled_at: z.string().nullable().optional(),
-              defer_until: z.string().nullable().optional(),
-              external_ref: z.string().nullable().optional(),
-              blocker_note: z.string().nullable().optional(),
-              recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().optional(),
               notes: z.string().optional(),
-              checklist: z.array(DraftChecklistItemSchema).optional(),
-              blocked_by_refs: z.array(z.string().min(1)).optional(),
-            }),
-          )
-          .max(20)
-          .optional(),
-        update_tasks: z
-          .array(
-            z.object({
-              ref: z.string().min(1),
-              title: z.string().optional(),
-              status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
-              priority: z.enum(["low", "med", "high", "urgent"]).optional(),
-              blocker_note: z.string().nullable().optional(),
-              due_at: z.string().nullable().optional(),
-              defer_until: z.string().nullable().optional(),
-              scheduled_at: z.string().nullable().optional(),
-              notes: z.string().optional(),
-              add_checklist: z.array(DraftChecklistItemSchema).optional(),
-              add_blocked_by_refs: z.array(z.string().min(1)).optional(),
-            }),
-          )
-          .max(20)
-          .optional(),
-        create_milestones: z
-          .array(
-            z.object({
-              area_key: z.string().optional(),
-              target_project_ref: z.string().nullable().optional(),
-              venue: z.string().min(1),
-              phase: z
-                .enum([
-                  "abstract",
-                  "full",
-                  "rebuttal",
-                  "decision",
-                  "camera_ready",
-                  "release",
-                  "deadline",
-                  "custom",
-                ])
-                .optional(),
-              deadline_at: z.string().min(1),
-              timezone: z.string().optional(),
-            }),
-          )
-          .max(10)
-          .optional(),
-      }),
+            })
+            .strict()
+            .nullable()
+            .optional(),
+          create_tasks: z
+            .array(
+              z
+                .object({
+                  title: z.string().min(1),
+                  area_key: z.string().optional(),
+                  target_project_ref: z.string().nullable().optional(),
+                  target_stage_title: z.string().nullable().optional(),
+                  kind: z.string().optional(),
+                  priority: z.enum(["low", "med", "high", "urgent"]).optional(),
+                  status: z.enum(["backlog", "in_progress", "waiting"]).optional(),
+                  due_at: z.string().nullable().optional(),
+                  scheduled_at: z.string().nullable().optional(),
+                  defer_until: z.string().nullable().optional(),
+                  external_ref: z.string().nullable().optional(),
+                  blocker_note: z.string().nullable().optional(),
+                  recurrence: z
+                    .enum(["daily", "weekly", "monthly", "yearly"])
+                    .nullable()
+                    .optional(),
+                  notes: z.string().optional(),
+                  checklist: z.array(StrictDraftChecklistItemSchema).optional(),
+                  blocked_by_refs: z.array(z.string().min(1)).optional(),
+                })
+                .strict(),
+            )
+            .max(20)
+            .optional(),
+          update_tasks: z
+            .array(
+              z
+                .object({
+                  ref: z.string().min(1),
+                  title: z.string().optional(),
+                  status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+                  priority: z.enum(["low", "med", "high", "urgent"]).optional(),
+                  blocker_note: z.string().nullable().optional(),
+                  due_at: z.string().nullable().optional(),
+                  defer_until: z.string().nullable().optional(),
+                  scheduled_at: z.string().nullable().optional(),
+                  notes: z.string().optional(),
+                  add_checklist: z.array(StrictDraftChecklistItemSchema).optional(),
+                  add_blocked_by_refs: z.array(z.string().min(1)).optional(),
+                })
+                .strict(),
+            )
+            .max(20)
+            .optional(),
+          create_milestones: z
+            .array(
+              z
+                .object({
+                  area_key: z.string().optional(),
+                  target_project_ref: z.string().nullable().optional(),
+                  venue: z.string().min(1),
+                  phase: z
+                    .enum([
+                      "abstract",
+                      "full",
+                      "rebuttal",
+                      "decision",
+                      "camera_ready",
+                      "release",
+                      "deadline",
+                      "custom",
+                    ])
+                    .optional(),
+                  deadline_at: z.string().min(1),
+                  timezone: z.string().optional(),
+                })
+                .strict(),
+            )
+            .max(10)
+            .optional(),
+        })
+        .strict(),
       execute: async (input) => {
         const errors: string[] = [];
 
@@ -1795,6 +1360,7 @@ export function buildStagingTool(
                 area_key: projectArea,
                 notes: input.create_project.notes?.trim() ?? "",
                 existing_seq_id: existing?.node_type === "project" ? existing.seq_id : null,
+                expected_project_id: existing?.node_type === "project" ? existing.id : null,
               };
             }
           }
@@ -1980,6 +1546,7 @@ export function buildStagingTool(
             target_title: target.title,
             target_area_key: target.area_key,
             current_status: target.status,
+            expected_revision: snapshotCardRevision(db, target.id),
             ...(u.title !== undefined ? { title: u.title.trim() } : {}),
             ...(u.status !== undefined ? { status: u.status } : {}),
             ...(u.priority !== undefined ? { priority: u.priority } : {}),
@@ -2049,12 +1616,25 @@ export function buildStagingTool(
           create_milestones: stagedMilestones,
         };
 
+        try {
+          validateWritePlan(db, config, plan, scope);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return { status: "error", errors: [message] };
+        }
+
+        const stagedRefBindings = capturePlanExpectedRefs(db, plan);
+        const finalPlan: StagedWritePlan =
+          stagedRefBindings.projects || stagedRefBindings.blockers
+            ? { ...plan, expected_refs: stagedRefBindings }
+            : plan;
+
         const warnings: string[] = [];
         if (stagedTasks.some((t) => t.recurrence && !t.scheduled_at && !t.due_at)) {
           warnings.push("Recurring task has no scheduled reminder until a start time is set.");
         }
 
-        options.onStagePlan(plan);
+        options.onStagePlan(finalPlan);
         return warnings.length > 0
           ? { status: "staged", change_count: changeCount, warnings }
           : { status: "staged", change_count: changeCount };
@@ -2067,7 +1647,7 @@ export function buildStagingTool(
     const intakeSpec = options.intakeSpec ?? parseIntakeYaml(DEFAULT_INTAKE_YAML);
     tools.submit_intake = tool({
       description:
-        "Create new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
+        "Create pure new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Prefer items[].times[] (at most one 'scheduled' and one 'due'; set before=true only for exclusive date bounds, keeping the original date; never mix with outer date/time_window). Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
       inputSchema: IntakeStateWireSchema,
       execute: async (input) => {
         const normalized = normalizeIntakeWireState(input);
@@ -2110,7 +1690,7 @@ export function buildStagingTool(
     const onAskUser = options.onAskUser;
     tools.ask_user = tool({
       description: options.onSubmitIntake
-        ? "Ask only when the user requests confirmation, the target or a required choice is unclear, or a safe action is impossible. Optional details are not blockers. For concrete new tasks use submit_intake; use propose_changes only for explicit edits. No preamble."
+        ? "Ask only when the user requests confirmation, the target or a required choice is unclear, or a safe action is impossible. Optional details are not blockers. For pure new tasks use submit_intake; for edits or mixed create+update requests use one propose_changes. No preamble."
         : "Ask only when the user requests confirmation, the target or a required choice is unclear, or a safe action is impossible. Optional details are not blockers. Use propose_changes for concrete actions. No preamble.",
       inputSchema: z.object({
         reason: z.string().optional(),

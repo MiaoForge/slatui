@@ -34,6 +34,7 @@ import {
   getInboxDraftById,
   type InboxDraftRecord,
   listInboxDrafts,
+  PlanConflictError,
   updateInboxDraft,
 } from "../core/repos/inbox.ts";
 import {
@@ -64,9 +65,19 @@ import {
   type DailyTriage,
   type DecomposeDraft,
   DecomposeDraftSchema,
+  type ExpectedRefIds,
+  UpdateTaskProposalSchema,
+  WritePlanDraftSchema,
 } from "../core/schemas/draft.ts";
 import { parseTimeInput } from "../core/services/time.ts";
 import type { BoardGroupMode, ConferenceCatalogRecord, NodeRecord } from "../core/types.ts";
+import {
+  capturePlanExpectedRefs,
+  decomposeDraftToWritePlan,
+  snapshotCardRevision,
+  unifiedDraftToWritePlan,
+  updateProposalToWritePlan,
+} from "../core/write-plan.ts";
 import { openExternalTarget } from "../integrations/open.ts";
 import type { SyncReport } from "../sync/types.ts";
 import { BottomBar } from "./components/BottomBar.tsx";
@@ -485,6 +496,83 @@ export function App({
   const inboxPendingCount = inboxDrafts.length;
   const safeInboxIndex = clampSelection(inboxSelectedIndex, inboxDrafts.length);
   const selectedInboxDraft = inboxDrafts[safeInboxIndex] ?? null;
+
+  const inboxBaselinesRef = useRef<
+    Map<string, { revisions: Record<string, string>; refs: ExpectedRefIds }>
+  >(new Map());
+  const inboxReviewedRef = useRef<Map<string, Record<string, string>>>(new Map());
+  const [inboxConflict, setInboxConflict] = useState<{
+    draftId: string;
+    message: string;
+    details?: string[];
+    refreshed?: boolean;
+    kind?: "card" | "project";
+  } | null>(null);
+
+  const formatCurrentTargetsSummary = useCallback(
+    (revs: Record<string, string>): string[] =>
+      Object.keys(revs).map((id) => {
+        const detail = getNodeDetail(db, id);
+        if (!detail) return `Current: target deleted (${id.slice(0, 8)})`;
+        const steps = detail.checklists.length;
+        return `Current #${detail.node.seq_id}: "${detail.node.title}" [${detail.node.status}]${steps > 0 ? ` · ${steps} step(s)` : ""}`;
+      }),
+    [db],
+  );
+
+  const captureDraftTargetRevisions = useCallback(
+    (draft: InboxDraftRecord): { revisions: Record<string, string>; refs: ExpectedRefIds } => {
+      const revisions: Record<string, string> = {};
+      let refs: ExpectedRefIds = {};
+      if (draft.parse_state !== "parsed") return { revisions, refs };
+      try {
+        const now = new Date();
+        if (draft.parsed_payload.proposal_type === "update_task") {
+          const parsed = UpdateTaskProposalSchema.safeParse(draft.parsed_payload);
+          if (parsed.success) {
+            const target = parsed.data.target_id?.trim()
+              ? getNodeById(db, parsed.data.target_id.trim())
+              : resolveNodeRef(db, parsed.data.ref);
+            const rev = target ? snapshotCardRevision(db, target.id) : undefined;
+            if (target && rev) revisions[target.id] = rev;
+            refs = capturePlanExpectedRefs(db, updateProposalToWritePlan(db, parsed.data, now));
+          }
+        } else if (draft.parsed_payload.proposal_type === "write_plan") {
+          const parsed = WritePlanDraftSchema.safeParse(draft.parsed_payload);
+          if (parsed.success) {
+            for (const u of parsed.data.update_tasks) {
+              const target = u.target_id?.trim()
+                ? getNodeById(db, u.target_id.trim())
+                : resolveNodeRef(db, u.ref);
+              const rev = target ? snapshotCardRevision(db, target.id) : undefined;
+              if (target && rev) revisions[target.id] = rev;
+            }
+            refs = capturePlanExpectedRefs(db, unifiedDraftToWritePlan(parsed.data, now));
+          }
+        } else {
+          const parsed = DecomposeDraftSchema.safeParse(draft.parsed_payload);
+          if (parsed.success) {
+            refs = capturePlanExpectedRefs(db, decomposeDraftToWritePlan(parsed.data, now));
+          }
+        }
+      } catch {
+        // Keep best-effort bindings; acceptInboxDraft validates authoritatively.
+      }
+      return { revisions, refs };
+    },
+    [db],
+  );
+
+  useEffect(() => {
+    if (activeView !== "inbox" || !selectedInboxDraft) return;
+    if (!inboxBaselinesRef.current.has(selectedInboxDraft.id)) {
+      inboxBaselinesRef.current.set(
+        selectedInboxDraft.id,
+        captureDraftTargetRevisions(selectedInboxDraft),
+      );
+    }
+    setInboxConflict((prev) => (prev?.draftId === selectedInboxDraft.id ? prev : null));
+  }, [activeView, captureDraftTargetRevisions, selectedInboxDraft]);
 
   const upcomingDeadline = useMemo(() => {
     void revision;
@@ -1348,7 +1436,8 @@ export function App({
       if (
         normalized &&
         selectedInboxDraft.parse_state === "parsed" &&
-        selectedInboxDraft.parsed_payload.proposal_type !== "update_task"
+        selectedInboxDraft.parsed_payload.proposal_type !== "update_task" &&
+        selectedInboxDraft.parsed_payload.proposal_type !== "write_plan"
       ) {
         const parsed = DecomposeDraftSchema.safeParse(selectedInboxDraft.parsed_payload);
         if (parsed.success) {
@@ -2747,6 +2836,8 @@ export function App({
       }
       if (!selectedInboxDraft) return;
       if (ch === "v") {
+        const proposalType = selectedInboxDraft.parsed_payload.proposal_type;
+        if (proposalType === "update_task" || proposalType === "write_plan") return;
         const parsed = DecomposeDraftSchema.safeParse(selectedInboxDraft.parsed_payload);
         if (parsed.success && selectedInboxDraft.parse_state === "parsed") {
           setInboxNarrowPane("preview");
@@ -2764,22 +2855,86 @@ export function App({
         setInboxNarrowPane("preview");
         return;
       }
-      if (ch === "y" || key.name === "return" || key.name === "enter") {
+      if (ch === "R") {
+        if (inboxConflict?.draftId === selectedInboxDraft.id && inboxConflict.kind === "project") {
+          const msg = "Project conflict: re-pick target or resubmit draft.";
+          showToast(msg, "error");
+          return;
+        }
+        const live = captureDraftTargetRevisions(selectedInboxDraft);
+        inboxBaselinesRef.current.set(selectedInboxDraft.id, {
+          revisions: live.revisions,
+          refs: inboxBaselinesRef.current.get(selectedInboxDraft.id)?.refs ?? live.refs,
+        });
+        inboxReviewedRef.current.set(selectedInboxDraft.id, live.revisions);
+        const details = formatCurrentTargetsSummary(live.revisions);
+        const msg = "Refreshed — check Current vs proposal below, then press y:";
+        setInboxConflict({
+          draftId: selectedInboxDraft.id,
+          message: msg,
+          details,
+          refreshed: true,
+          kind: "card",
+        });
+        bump();
+        showToast("Latest card loaded — press y to apply after review.");
+        return;
+      }
+      if (ch === "y" || ch === "Y" || key.name === "return" || key.name === "enter") {
         if (selectedInboxDraft.parse_state !== "parsed") {
           showToast("Draft not parsed yet — press p to parse with AI first", "error");
           return;
         }
         try {
+          const previewBaseline =
+            inboxBaselinesRef.current.get(selectedInboxDraft.id) ??
+            captureDraftTargetRevisions(selectedInboxDraft);
+          const reviewedBaseline = inboxReviewedRef.current.get(selectedInboxDraft.id);
           const applied = acceptInboxDraft(db, selectedInboxDraft.id, config, {
             expectedDraft: selectedInboxDraft,
+            expectedTargetRevisions: previewBaseline.revisions,
+            expectedRefs: previewBaseline.refs,
+            ...(reviewedBaseline ? { reviewedTargetRevisions: reviewedBaseline } : {}),
           });
+          inboxBaselinesRef.current.delete(selectedInboxDraft.id);
+          inboxReviewedRef.current.delete(selectedInboxDraft.id);
+          setInboxConflict(null);
           setInboxNarrowPane("list");
           bump();
           showToast(
             `Accepted: ${applied.tasks.length} task(s), ${applied.milestones.length} milestone(s), ${applied.checklistCount} step(s)`,
           );
         } catch (error) {
-          showToast(error instanceof Error ? error.message : String(error), "error");
+          const msg = error instanceof Error ? error.message : String(error);
+          if (error instanceof PlanConflictError) {
+            if (error.kind === "project") {
+              const pMsg = `Project conflict #${error.targetSeqId}: re-pick or resubmit draft.`;
+              setInboxConflict({
+                draftId: selectedInboxDraft.id,
+                message: pMsg,
+                details: [`Current: "${error.currentTitle}" [${error.currentAreaKey}]`],
+                refreshed: false,
+                kind: "project",
+              });
+              showToast(pMsg, "error");
+            } else {
+              const cMsg = `Conflict #${error.targetSeqId}: press R to load latest & review, then y.`;
+              const detail = getNodeDetail(db, error.targetId);
+              const steps = detail?.checklists.length ?? 0;
+              setInboxConflict({
+                draftId: selectedInboxDraft.id,
+                message: cMsg,
+                details: [
+                  `Current #${error.targetSeqId}: "${error.currentTitle}" [${error.currentStatus}]${steps > 0 ? ` · ${steps} step(s)` : ""}`,
+                ],
+                refreshed: false,
+                kind: "card",
+              });
+              showToast(cMsg, "error");
+            }
+          } else {
+            showToast(msg, "error");
+          }
         }
         return;
       }
@@ -3125,6 +3280,21 @@ export function App({
           showRaw={inboxShowRaw}
           narrowPane={inboxNarrowPane}
           parsingDraftId={inboxParsingId}
+          conflictMessage={
+            selectedInboxDraft && inboxConflict?.draftId === selectedInboxDraft.id
+              ? inboxConflict.message
+              : null
+          }
+          conflictDetails={
+            selectedInboxDraft && inboxConflict?.draftId === selectedInboxDraft.id
+              ? inboxConflict.details
+              : undefined
+          }
+          conflictRefreshed={
+            selectedInboxDraft && inboxConflict?.draftId === selectedInboxDraft.id
+              ? inboxConflict.refreshed
+              : false
+          }
           editAreaOpen={inboxEditAreaOpen}
           editAreaText={inboxEditAreaText}
           onEditAreaInput={setInboxEditAreaText}

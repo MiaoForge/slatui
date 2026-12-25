@@ -1,13 +1,31 @@
 import { describe, expect, test } from "bun:test";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
-import { buildIntakeSchemaPrompt, IntakeItemWireSchema } from "../../src/ai/intake.ts";
-import { composeIntakeMergePrompt, composeSkillPrompt } from "../../src/ai/skills.ts";
+import {
+  buildIntakeSchemaPrompt,
+  IntakeItemWireSchema,
+  mergeIntakeReply,
+  normalizeIntakeWireState,
+} from "../../src/ai/intake.ts";
+import {
+  captureItemCheckRule,
+  composeIntakeMergePrompt,
+  composeSkillPrompt,
+  queryAccountingRule,
+} from "../../src/ai/skills.ts";
 import { buildStagingTool } from "../../src/ai/tools.ts";
-import { runChecklistSplit, runNaturalLanguageCli } from "../../src/ai/workflows.ts";
+import {
+  runChecklistSplit,
+  runDailyTriage,
+  runDecompose,
+  runNaturalLanguageCli,
+  runReportPolish,
+} from "../../src/ai/workflows.ts";
 import { DEFAULT_INTAKE_YAML, parseIntakeYaml } from "../../src/config/intake.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
 import { openDatabase } from "../../src/core/db.ts";
 import { createNode } from "../../src/core/repos/nodes.ts";
+
+import { buildReport } from "../../src/core/services/report.ts";
 
 function makeUsage() {
   return {
@@ -34,262 +52,416 @@ function makeConfig() {
 }
 
 describe("ai/skills built-in prompt composition", () => {
-  test("read_query excludes write/capture tools and clarifies priority tie-breaks", () => {
-    for (const lang of ["zh", "en"] as const) {
-      const prompt = composeSkillPrompt("read_query", { lang });
-      expect(prompt).not.toContain("submit_intake");
-      expect(prompt).not.toContain("propose_changes");
-      expect(prompt).not.toContain("ask_user");
-      expect(prompt).not.toContain("ZTE");
-      expect(prompt).not.toContain("2026-12-22");
-      expect(prompt).toContain('sort="priority"');
-      expect(prompt).toContain("priority_due");
-    }
-  });
-
-  test("capture_and_revise gates ask_user instructions by capability and never hardcodes sample dates", () => {
-    const withClarify = composeSkillPrompt("capture_and_revise", {
-      lang: "en",
-      allowClarification: true,
-    });
-    expect(withClarify).toContain("call `ask_user` once");
-    expect(withClarify).not.toContain("ZTE");
-    expect(withClarify).not.toContain("2026-12-22");
-
-    const withoutClarify = composeSkillPrompt("capture_and_revise", {
-      lang: "en",
-      allowClarification: false,
-    });
-    expect(withoutClarify).toContain("Do not call `ask_user`");
-    expect(withoutClarify).not.toContain("call `ask_user` once");
-  });
-
-  test("composeIntakeMergePrompt and structured draft skills expose no unavailable tools", () => {
-    const mergeEn = composeIntakeMergePrompt("en");
-    expect(mergeEn).not.toContain("submit_intake");
-    expect(mergeEn).not.toContain("propose_changes");
-    expect(mergeEn).not.toContain("ask_user");
-    expect(mergeEn).not.toContain("slt undo");
-    expect(mergeEn).toContain("HH:mm");
-    expect(mergeEn).toContain("source-zone calendar date");
-    expect(mergeEn).toContain("HH:mm UTC");
-    expect(mergeEn).toContain("HH:mm GMT±HH:mm");
-
-    const mergeZh = composeIntakeMergePrompt("zh");
-    expect(mergeZh).toContain("无指定时区时");
-    expect(mergeZh).toContain("原时区日期");
-    expect(mergeZh).toContain("HH:mm UTC");
-    expect(mergeZh).toContain("HH:mm GMT±HH:mm");
-    expect(mergeZh).toContain("勿只把时区写入 `notes`");
-
-    const spec = parseIntakeYaml(DEFAULT_INTAKE_YAML, "default");
-    for (const [lang, expected] of [
-      ["zh", "HH:mm GMT±HH:mm"],
-      ["en", "source-zone date"],
-    ] as const) {
-      const cap = composeSkillPrompt("capture_and_revise", {
-        lang,
-        intakeSchemaPrompt: buildIntakeSchemaPrompt(spec, lang),
-      });
-      expect(cap).toContain(expected);
-      expect(cap).toContain("HH:mm UTC");
-    }
+  test("legacy wire fields retain source-zone guidance", () => {
     expect(IntakeItemWireSchema.shape.date.description).toContain("source-zone date");
     expect(IntakeItemWireSchema.shape.time_window.description).toContain("HH:mm GMT±HH:mm");
-
-    for (const skill of [
-      "decompose_ingest",
-      "checklist_split",
-      "daily_triage",
-      "report_polish",
-    ] as const) {
-      const prompt = composeSkillPrompt(skill, { lang: "en" });
-      expect(prompt).not.toContain("submit_intake");
-      expect(prompt).not.toContain("propose_changes");
-      expect(prompt).not.toContain("ask_user");
-      expect(prompt).not.toContain("ZTE");
-    }
   });
 
-  test("SDK requests receive read_query in slt ask, non-clarify capture in non-TTY, and checklist_split skill", async () => {
+  for (const lang of ["zh", "en"] as const) {
+    test(`${lang} separates structured output and dynamic intake instructions`, () => {
+      const merge = composeIntakeMergePrompt(lang, { itemTimes: true });
+      for (const text of [
+        merge,
+        ...(["decompose_ingest", "checklist_split", "daily_triage", "report_polish"] as const).map(
+          (skill) => composeSkillPrompt(skill, { lang }),
+        ),
+      ]) {
+        expect(text).not.toMatch(
+          /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|id_time/,
+        );
+      }
+      expect(merge).toContain(lang === "zh" ? "原时区日期" : "source-zone calendar date");
+      expect(merge).toContain(lang === "zh" ? "无指定时区时" : "Default to local dates");
+      expect(merge).toContain(lang === "zh" ? "勿只把时区写入" : "Never keep zones only");
+      expect(merge).toContain("HH:mm UTC");
+      expect(merge).toContain("HH:mm GMT±HH:mm");
+      const spec = buildIntakeSchemaPrompt(parseIntakeYaml(DEFAULT_INTAKE_YAML, "default"), lang);
+      for (const field of [
+        "items[].times[]",
+        "scheduled",
+        "due",
+        "time_window",
+        "before",
+        "evidence",
+      ])
+        expect(spec).toContain(field);
+    });
+    test(`${lang} isolates terminal reads, mixed proposals and clarification`, () => {
+      const read = composeSkillPrompt("read_query", {
+        lang,
+        allowClarification: true,
+        intakeSchemaPrompt: "WRITE_ONLY",
+      });
+      const write = composeSkillPrompt("capture_and_revise", {
+        lang,
+        allowClarification: true,
+        intakeSchemaPrompt: "WRITE_ONLY",
+      });
+      const quiet = composeSkillPrompt("capture_and_revise", { lang });
+      for (const prompt of [read, write, quiet]) {
+        expect(prompt).not.toMatch(/ZTE|2026-12-22/);
+      }
+      expect(read).toContain('sort="priority"');
+      expect(write).toContain(lang === "zh" ? "仅用 ask_user" : "without proposing changes");
+      expect(quiet).toContain(lang === "zh" ? "本轮不反问" : "Do not ask");
+      expect(read).not.toMatch(/WRITE_ONLY|submit_intake|propose_changes|ask_user/);
+      expect(write.split("WRITE_ONLY")).toHaveLength(2);
+      expect(write).toContain("ask_user");
+      expect(quiet).not.toContain("ask_user");
+      for (const prompt of [write, quiet]) {
+        expect(prompt).toContain("items[].archetype");
+        expect(prompt).toContain(lang === "zh" ? "不猜测" : "Never guess");
+        expect(prompt).toContain("create_tasks");
+        expect(prompt).toContain("update_tasks");
+        expect(prompt).toContain(lang === "zh" ? "一个最终动作" : "one final action");
+      }
+      for (const prompt of [read, write]) {
+        expect(prompt).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
+        expect(prompt).toContain(lang === "zh" ? "权限" : "permissions");
+        expect(prompt).toContain('priority="high"');
+        expect(prompt).toContain("priority_due");
+      }
+      for (const rule of [
+        queryAccountingRule(lang),
+        queryAccountingRule(lang, { terminalResults: false }),
+      ]) {
+        for (const key of ["id_time", "exclude_project_ref", "time_field", "result"])
+          expect(rule).not.toContain(key);
+      }
+      const terminal = queryAccountingRule(lang, { terminalResults: true });
+      for (const key of [
+        "query_tasks",
+        "result",
+        "count",
+        "ids",
+        "list",
+        "id_time",
+        "time_field",
+        "before",
+        "exclude_project_ref",
+      ])
+        expect(terminal).toContain(key);
+      expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
+      expect(terminal).toContain(lang === "zh" ? "建议" : "advice");
+      for (const name of ["ask_user", "submit_intake", "propose_changes"])
+        expect(terminal).not.toContain(name);
+      for (const rule of [
+        captureItemCheckRule(lang),
+        captureItemCheckRule(lang, { itemTimes: true }),
+      ]) {
+        expect(rule).toContain("items[].project_ref");
+        expect(rule).not.toContain("item.project_ref");
+        expect(rule).toContain(lang === "zh" ? "默认截止日" : "Never default the due date");
+      }
+      for (const rule of [captureItemCheckRule(lang), composeIntakeMergePrompt(lang)])
+        expect(rule).not.toContain("times[]");
+      for (const text of [
+        captureItemCheckRule(lang, { itemTimes: true }),
+        composeIntakeMergePrompt(lang, { itemTimes: true }),
+      ]) {
+        for (const key of ["items[].times[]", "scheduled", "due", "before", "time_window"])
+          expect(text).toContain(key);
+        expect(text).not.toContain(lang === "zh" ? "取前一天" : "use the previous day");
+        expect(text).not.toContain("query_tasks");
+        expect(text).not.toContain("submit_intake");
+      }
+    });
+  }
+
+  test("a staging-only caller must not advertise intake", () => {
     const db = openDatabase({ dbPath: ":memory:" });
     try {
-      const config = makeConfig();
-      const task = createNode(db, {
-        area_key: "research",
-        node_type: "task",
-        title: "Write method section",
-      });
-
-      const captureSystem = async (opts: {
-        readOnly?: boolean;
-        isTTY?: boolean;
-        askUser?: () => Promise<{ action: "skip" }>;
-      }) => {
-        let seenSystem = "";
-        let seenTools: Array<{ name: string; description: string }> = [];
-        const model = new MockLanguageModelV4({
-          doStream: async (o) => {
-            const sys = o.prompt.find((m) => m.role === "system");
-            seenSystem = typeof sys?.content === "string" ? sys.content : "";
-            seenTools = (o.tools ?? []).map((t) => ({
-              name: t.name,
-              description:
-                "description" in t && typeof t.description === "string" ? t.description : "",
-            }));
-            return {
-              stream: simulateReadableStream({
-                chunks: [
-                  { type: "text-start", id: "r" },
-                  { type: "text-delta", id: "r", delta: "There is 1 task." },
-                  { type: "text-end", id: "r" },
-                  {
-                    type: "finish",
-                    finishReason: { unified: "stop", raw: "stop" },
-                    usage: makeUsage(),
-                  },
-                ],
-              }),
-            };
-          },
-        });
-        await runNaturalLanguageCli(db, config, "How many tasks are open?", {
-          ...opts,
-          explicitRoute: "local",
-          modelFactory: () => model,
-        });
-        return { seenSystem, seenTools };
-      };
-
-      const readRes = await captureSystem({ readOnly: true, isTTY: true });
-      const readToolNames = readRes.seenTools.map((t) => t.name);
-      expect(readToolNames).not.toContain("submit_intake");
-      expect(readToolNames).not.toContain("propose_changes");
-      expect(readToolNames).not.toContain("ask_user");
-      expect(readRes.seenSystem).not.toContain("submit_intake");
-      expect(readRes.seenSystem).not.toContain("item.project_ref");
-      expect(readRes.seenSystem).toContain('sort="priority"');
-      expect(readRes.seenSystem).toContain("get_workspace_overview");
-      expect(readRes.seenSystem.indexOf("unassigned_by_area")).toBeGreaterThan(
-        readRes.seenSystem.indexOf("Workspace snapshot:"),
-      );
-      expect(readRes.seenSystem).toContain("date-only placeholders");
-
-      const ttyRes = await captureSystem({
-        readOnly: false,
-        isTTY: true,
-        askUser: async () => ({ action: "skip" }),
-      });
-      const snapIdx = ttyRes.seenSystem.indexOf("Workspace snapshot:");
-      const ruleBIdx = ttyRes.seenSystem.indexOf("item.project_ref");
-      const ruleCIdx = ttyRes.seenSystem.indexOf("unassigned_by_area");
-      expect(snapIdx).toBeGreaterThanOrEqual(0);
-      expect(ruleCIdx).toBeGreaterThan(snapIdx);
-      expect(ruleBIdx).toBeGreaterThan(ruleCIdx);
-      const ttySubmitDesc =
-        ttyRes.seenTools.find((t) => t.name === "submit_intake")?.description ?? "";
-      const ttyAskDesc = ttyRes.seenTools.find((t) => t.name === "ask_user")?.description ?? "";
-      expect(ttySubmitDesc).toContain("EACH item MUST repeat its own archetype");
-      expect(ttySubmitDesc).toContain("standalone_list");
-      expect(ttyAskDesc).toContain("submit_intake");
-      expect(ttyAskDesc).toContain("propose_changes");
-
-      const nonTtyRes = await captureSystem({ readOnly: false, isTTY: false });
-      expect(nonTtyRes.seenTools.map((t) => t.name)).not.toContain("ask_user");
-      expect(nonTtyRes.seenSystem).toContain("Do not call `ask_user`");
-      expect(nonTtyRes.seenSystem).not.toContain("avoid unnecessary read-tool calls");
-
-      // Without onSubmitIntake, ask_user must not point to an unavailable submit_intake tool.
-      const withoutIntake = buildStagingTool(db, config, {
+      const tools = buildStagingTool(db, makeConfig(), {
         allowClarification: true,
         onStagePlan: () => {},
         onAskUser: () => {},
       });
-      expect(withoutIntake.ask_user?.description).not.toContain("submit_intake");
-      expect(withoutIntake.ask_user?.description).toContain("propose_changes");
-
-      // Continuation after ask_user skip must preserve submit_intake option and disable ask_user in prompt.
-      let contStep = 0;
-      let contSystem = "";
-      let contUser = "";
-      const contModel = new MockLanguageModelV4({
-        doStream: async (o) => {
-          contStep += 1;
-          if (contStep === 1) {
-            return {
-              stream: simulateReadableStream({
-                chunks: [
-                  {
-                    type: "tool-call" as const,
-                    toolCallId: "q1",
-                    toolName: "ask_user",
-                    input: JSON.stringify({ questions: ["Which area?"] }),
-                  },
-                  {
-                    type: "finish",
-                    finishReason: { unified: "tool-calls", raw: "tool_calls" },
-                    usage: makeUsage(),
-                  },
-                ],
-              }),
-            };
-          }
-          const sys = o.prompt.find((m) => m.role === "system");
-          contSystem = typeof sys?.content === "string" ? sys.content : "";
-          const lastUser = [...o.prompt].reverse().find((m) => m.role === "user");
-          contUser =
-            typeof lastUser?.content === "string"
-              ? lastUser.content
-              : JSON.stringify(lastUser?.content ?? "");
-          return {
-            stream: simulateReadableStream({
-              chunks: [
-                { type: "text-start", id: "r" },
-                { type: "text-delta", id: "r", delta: "Nothing changed yet." },
-                { type: "text-end", id: "r" },
-                {
-                  type: "finish",
-                  finishReason: { unified: "stop", raw: "stop" },
-                  usage: makeUsage(),
-                },
-              ],
-            }),
-          };
-        },
-      });
-      await runNaturalLanguageCli(db, config, "Plan a task", {
-        isTTY: true,
-        explicitRoute: "local",
-        askUser: async () => ({ action: "skip" }),
-        modelFactory: () => contModel,
-      });
-      expect(contSystem).toContain("Do not call `ask_user`");
-      expect(contUser).toContain("use submit_intake for new tasks");
-      expect(contUser).not.toContain("via propose_changes");
-
-      let splitSystem = "";
-      const splitModel = new MockLanguageModelV4({
-        doGenerate: async (o) => {
-          const sys = o.prompt.find((m) => m.role === "system");
-          splitSystem = typeof sys?.content === "string" ? sys.content : "";
-          return {
-            content: [{ type: "text", text: JSON.stringify({ items: ["Draft outline"] }) }],
-            finishReason: { unified: "stop", raw: "stop" },
-            usage: makeUsage(),
-            warnings: [],
-          };
-        },
-      });
-      await runChecklistSplit(db, config, task.id, {
-        explicitRoute: "local",
-        modelFactory: () => splitModel,
-      });
-      expect(splitSystem).toContain("never claim a write");
-      expect(splitSystem).not.toContain("submit_intake");
-      expect(splitSystem).not.toContain("item.project_ref");
-      expect(splitSystem).not.toContain("unassigned_by_area");
+      expect(tools.ask_user?.description).not.toContain("submit_intake");
+      expect(tools.ask_user?.description).toContain("propose_changes");
     } finally {
       db.close();
     }
   });
+});
+
+type Request = MockLanguageModelV4["doStreamCalls"][number];
+
+function systemText(req: Request) {
+  return req.prompt
+    .filter((m) => m.role === "system")
+    .map((m) => m.content)
+    .join("\n");
+}
+
+function streamModel(askFirst = false) {
+  let first = askFirst;
+  return new MockLanguageModelV4({
+    doStream: async () => {
+      const ask = first;
+      first = false;
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            ...(ask
+              ? [
+                  {
+                    type: "tool-call" as const,
+                    toolCallId: "q",
+                    toolName: "ask_user",
+                    input: JSON.stringify({ questions: ["Which card?"] }),
+                  },
+                ]
+              : [
+                  { type: "text-start" as const, id: "r" },
+                  { type: "text-delta" as const, id: "r", delta: "OK" },
+                  { type: "text-end" as const, id: "r" },
+                ]),
+            {
+              type: "finish" as const,
+              finishReason: {
+                unified: ask ? ("tool-calls" as const) : ("stop" as const),
+                raw: "stop",
+              },
+              usage: makeUsage(),
+            },
+          ],
+        }),
+      };
+    },
+  });
+}
+
+function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean) {
+  const system = systemText(req);
+  const tools = new Map(req.tools?.map((t) => [t.name, t]));
+  const tool = (name: string) => {
+    const t = tools.get(name);
+    if (t?.type !== "function") throw Error(`Missing function ${name}`);
+    return t;
+  };
+  expect(system.split("Workspace snapshot:")).toHaveLength(2);
+  expect(system).toContain("get_workspace_overview");
+  expect(system).toContain("unassigned_by_area");
+  expect(system).toContain("priority_due");
+  expect(system).toContain('sort="priority"');
+  expect(tools.has("get_task_detail")).toBe(true);
+  expect(tools.has("ask_user")).toBe(ask);
+  expect(system.includes("ask_user")).toBe(ask);
+  for (const name of ["submit_intake", "propose_changes"]) {
+    expect(tools.has(name)).toBe(write);
+    expect(system.includes(name)).toBe(write);
+  }
+  for (const key of ["intake.yaml", "items[].times[]", "items[].project_ref"])
+    expect(system.includes(key)).toBe(write);
+  expect(JSON.stringify([req.tools, req.prompt])).not.toMatch(
+    /expected_revision|target_id|target_seq_id|client_id|schema_version/,
+  );
+  const query = tool("query_tasks");
+  expect(system.includes("id_time")).toBe(terminal);
+  if (terminal) {
+    expect(query.inputSchema).toMatchObject({
+      properties: {
+        result: { enum: ["count", "ids", "list", "id_time"] },
+        time_field: { enum: ["due", "scheduled", "defer"] },
+        exclude_project_ref: {},
+        start: {},
+        before: {},
+        precise_time_only: {},
+        has_open_steps: {},
+      },
+    });
+    expect(query.description).toContain("precise_time_only");
+    expect(system).toContain("exclude_project_ref");
+  } else {
+    expect(query.inputSchema).not.toHaveProperty("properties.result");
+    expect(query.description).not.toContain("id_time");
+  }
+  if (!write) return;
+  const submit = tool("submit_intake");
+  expect(submit.inputSchema).toMatchObject({
+    properties: {
+      items: {
+        items: {
+          required: expect.arrayContaining(["archetype"]),
+          properties: {
+            project_ref: {},
+            times: {
+              maxItems: 2,
+              items: {
+                properties: {
+                  role: { enum: ["scheduled", "due"] },
+                  date: {},
+                  time_window: {},
+                  before: {},
+                  evidence: {},
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  for (const term of ["source-zone date", "HH:mm UTC", "GMT±HH:mm"])
+    expect(JSON.stringify(submit.inputSchema)).toContain(term);
+  expect(submit.description).toContain("standalone_list");
+  expect(submit.description).toMatch(/each item.*archetype/i);
+  expect(tool("propose_changes").description).toMatch(/mixed/i);
+  for (const term of ["create_tasks", "update_tasks", "items[].archetype"])
+    expect(system).toContain(term);
+  if (ask) {
+    const desc = tool("ask_user").description;
+    expect(desc).toContain("submit_intake");
+    expect(desc).toContain("propose_changes");
+  }
+}
+
+for (const lang of ["zh", "en"] as const) {
+  for (const { entry, readOnly, isTTY, skip, enableTerminalResults } of [
+    { entry: "ask", readOnly: true, isTTY: true, skip: false, enableTerminalResults: true },
+    { entry: "non-TTY", readOnly: false, isTTY: false, skip: false, enableTerminalResults: true },
+    { entry: "free + skip", readOnly: false, isTTY: true, skip: true, enableTerminalResults: true },
+    {
+      entry: "no terminal renderer",
+      readOnly: false,
+      isTTY: true,
+      skip: false,
+      enableTerminalResults: false,
+    },
+  ]) {
+    test(`SDK ${lang} ${entry} exposes only applicable tools and instructions`, async () => {
+      const db = openDatabase({ dbPath: ":memory:" });
+      try {
+        const model = streamModel(skip);
+        const input = readOnly
+          ? lang === "zh"
+            ? "还有多少待办？"
+            : "How many tasks remain?"
+          : lang === "zh"
+            ? "整理书架"
+            : "Organize the bookshelf";
+        await runNaturalLanguageCli(db, makeConfig(), input, {
+          readOnly,
+          isTTY,
+          enableTerminalResults,
+          explicitRoute: "local",
+          askUser: async () => ({ action: "skip" }),
+          modelFactory: () => model,
+        });
+        expect(model.doStreamCalls).toHaveLength(skip ? 2 : 1);
+        for (const [index, req] of model.doStreamCalls.entries()) {
+          const ask = !readOnly && isTTY && index === 0;
+          checkTurn(req, !readOnly, ask, enableTerminalResults);
+
+          const sys = systemText(req);
+          expect(sys).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
+          if (lang === "en") expect(sys).toContain("date-only placeholders");
+          if (!readOnly && !ask) expect(sys).toContain(lang === "zh" ? "本轮不反问" : "Do not ask");
+          if (index === 1) {
+            const feedback = JSON.stringify(req.prompt.filter((m) => m.role === "user").at(-1));
+            expect(feedback).toMatch(/skip|declin|跳过/i);
+            expect(feedback).not.toMatch(
+              /only for explicit edits|(?:pure creation|new tasks?)\s+(?:via|use|with)\s+propose_changes/i,
+            );
+          }
+        }
+        for (const tool of model.doStreamCalls[0]?.tools ?? []) {
+          if ("description" in tool)
+            expect(tool.description ?? "").not.toMatch(/only for explicit edits|仅限修改/);
+        }
+      } finally {
+        db.close();
+      }
+    });
+  }
+}
+
+function structuredModel(value: unknown) {
+  return new MockLanguageModelV4({
+    doGenerate: {
+      content: [{ type: "text", text: JSON.stringify(value) }],
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: makeUsage(),
+      warnings: [],
+    },
+  });
+}
+
+function standaloneSystem(model: MockLanguageModelV4) {
+  const calls = [...model.doStreamCalls, ...model.doGenerateCalls];
+  expect(calls).toHaveLength(1);
+  const req = calls[0];
+  if (!req) throw Error("Missing SDK request");
+  expect(req.tools ?? []).toHaveLength(0);
+  const system = systemText(req);
+  expect(system).not.toMatch(
+    /submit_intake|propose_changes|ask_user|query_tasks|id_time|unassigned_by_area|items\[\]\.project_ref/,
+  );
+  return system;
+}
+
+test("SDK merge preserves independent scheduled and due entries without exposing action tools", async () => {
+  const scheduled = { role: "scheduled" as const, date: "2027-03-14", time_window: "15:20 UTC" };
+  const due = { role: "due" as const, date: "2027-03-18", before: true };
+  const item = { archetype: "event" as const, title: "Demo", area: "research" };
+  const initial = {
+    shape: "single_card" as const,
+    archetype: item.archetype,
+    items: [{ ...item, times: [scheduled] }],
+  };
+  for (const lang of ["zh", "en"] as const) {
+    const model = structuredModel({ ...initial, items: [{ ...item, times: [scheduled, due] }] });
+    const revised = await mergeIntakeReply({
+      model,
+      lang,
+      currentIntake: normalizeIntakeWireState(initial),
+      askedQuestions: [],
+      userReply: lang === "zh" ? "三月十八日之前交" : "Due before March 18",
+      spec: parseIntakeYaml(DEFAULT_INTAKE_YAML, "default"),
+      config: makeConfig(),
+      now: new Date("2027-03-01T00:00:00Z"),
+      skeleton: "",
+    });
+    expect(revised.items[0]?.times).toEqual([scheduled, due]);
+    const sys = standaloneSystem(model);
+    expect(sys).toContain("items[].times[]");
+    expect(sys).toContain("HH:mm GMT±HH:mm");
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain(scheduled.time_window);
+  }
+});
+
+test("SDK draft, checklist, focus and report prompts stay scoped to their output", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const task = createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Write method section",
+    });
+    const opts = (model: MockLanguageModelV4) => ({
+      explicitRoute: "local" as const,
+      modelFactory: () => model,
+    });
+    const draft = structuredModel({
+      summary: task.title,
+      suggested_area: "research",
+      create_project: null,
+      tasks: [{ title: task.title, area_key: "research" }],
+      milestones: [],
+    });
+    await runDecompose(db, config, task.title, opts(draft));
+    expect(standaloneSystem(draft)).toContain("target_project_ref");
+    const split = structuredModel({ items: ["Draft outline"] });
+    await runChecklistSplit(db, config, task.id, opts(split));
+    expect(standaloneSystem(split)).toContain("never claim a write");
+    const focus = structuredModel({ top_focus: [], warnings: [] });
+    await runDailyTriage(db, config, opts(focus));
+    expect(standaloneSystem(focus)).toContain("top_focus");
+    const report = streamModel();
+    await runReportPolish(config, buildReport(db, config, { areaKey: "research" }), opts(report));
+    expect(standaloneSystem(report)).toContain("Markdown");
+  } finally {
+    db.close();
+  }
 });

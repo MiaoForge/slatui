@@ -61,16 +61,20 @@ slatui/
 │   │   ├── db.ts               # bun:sqlite 连接工厂（WAL / busy_timeout / foreign_keys / data_version）
 │   │   ├── migrations/         # 静态内联版本化 SQL 迁移数组
 │   │   ├── types.ts            # 领域模型类型定义
+│   │   ├── card-yaml.ts        # 单卡 YAML v1 导出/校验/写回与 computeCardRevision
+│   │   ├── write-plan.ts       # 纯领域统一写入计划、引用/依赖/版本校验与原子执行器
 │   │   ├── repos/
 │   │   │   ├── nodes.ts        # Area/Project/Stage/Task CRUD、递归树查询、Board 双视角查询、延后过滤、周期滚动、归档与 Undo
 │   │   │   ├── checklists.ts   # 子清单管理与完成率汇总
 │   │   │   ├── deps.ts         # 内部阻塞依赖与 DFS 防环校验
 │   │   │   ├── conferences.ts  # 会议库查询、关注列表与变更日志
 │   │   │   ├── milestones.ts   # 跨领域硬 DDL、项目绑定会议、`locked` 保护与改投（Re-target）
-│   │   │   ├── inbox.ts        # AI 草稿箱 CRUD 与事务入库
+│   │   │   ├── inbox.ts        # AI 草稿箱 CRUD、`write_plan` v1 解析与事务入库
+│   │   │   ├── draft-batch.ts  # 拆解/Inbox 批次快照（含多目标 `befores` 与新增依赖边 `deps` 精准撤销）
 │   │   │   ├── activity.ts     # 状态变更流水（周报聚合与单步撤销）
 │   │   │   └── notifications.ts# 提醒窗口判定与防重表
 │   │   └── services/
+│   │       ├── query.ts        # 授权后任务查询、本地半开区间 `[start, before)` 与终态精确输出
 │   │       ├── report.ts       # 按 Area / Project 分组的 Markdown 组会周报与全量导出
 │   │       └── time.ts         # AoE / UTC±N 时区解析、相对时间与周期递增（daily/weekly/monthly/yearly）
 │   ├── sync/
@@ -218,9 +222,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 每次打开文件型连接必须执行：
 
 ```sql
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ```
 
@@ -444,7 +448,15 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 
 ## 6. 跨进程并发与 TUI 实时热刷新
 
-1. **写入安全**：WAL 模式允许读不阻塞写、写不阻塞读；`busy_timeout = 5000` 兜底极短竞争；所有多表变更（卡片流转 + 记流水 + 周期滚动、Inbox 入库、改投 `Re-target`、会议同步）全部包在 `db.transaction()` 中。
+1. **写入安全与撤销粒度**：
+   - WAL 模式允许读不阻塞写、写不阻塞读；文件连接先设置 `busy_timeout = 5000` 再切 `WAL`。
+   - 所有多表变更（卡片流转、流水、周期滚动、Inbox 接受、改投 `Re-target`、会议同步）均包在
+     `db.transaction()` 中；统一写入计划与单卡写回使用 `.immediate()` 先取写锁再校验版本。
+   - 混合/多更新草稿以 `write_plan`（`schema_version: 1`）单条入箱并绑定 `expected_refs` 与
+     `expected_revision`；冲突时拒绝覆盖并保留双方内容（TUI Inbox 按 `R` 载入最新卡对照后
+     再 `y`）。
+   - 接受 Inbox 或拆解批次经 `draft-batch.ts` 整批撤销（仅删本批新增依赖边）；直接 CLI 写入
+     按实际记录步撤销。
 2. **TUI 零感热刷新**：监听数据库目录的 `-wal` 文件变更（debounce 150ms）+ 每 2 秒保底检查 `PRAGMA data_version;`；检测到版本号变化时平滑重载当前视图数据并保持焦点不跳动。
 
 ---

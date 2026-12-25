@@ -7,6 +7,7 @@ import { normalizeDraftTaskTimes, normalizeOptionalTime } from "../core/repos/in
 import {
   getNodeBySlug,
   listNodes,
+  listProjects,
   resolveNodeRef,
   resolveProjectRef,
 } from "../core/repos/nodes.ts";
@@ -17,6 +18,7 @@ import {
   parseTimeInput,
 } from "../core/services/time.ts";
 import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import { capturePlanExpectedRefs, validateWritePlan } from "../core/write-plan.ts";
 import type { WorkspaceScope } from "./scope.ts";
 import { composeIntakeMergePrompt } from "./skills.ts";
 import { generateStructuredObject } from "./structured.ts";
@@ -72,6 +74,18 @@ export const IntakeItemSlotsSchema = z
   })
   .default(DEFAULT_SLOTS);
 
+export const IntakeTimeEntrySchema = z
+  .object({
+    role: z.enum(["scheduled", "due"]),
+    date: z.string().trim().min(1),
+    time_window: z.string().nullable().optional(),
+    before: z.boolean().optional(),
+    evidence: z.string().nullable().optional(),
+  })
+  .strict();
+
+export type IntakeTimeEntry = z.infer<typeof IntakeTimeEntrySchema>;
+
 export const IntakeItemSchema = z.object({
   archetype: z.enum(["event", "deliverable", "chore"]),
   stage_title: z.string().nullable().default(null),
@@ -79,6 +93,7 @@ export const IntakeItemSchema = z.object({
   priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
   status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
   slots: IntakeItemSlotsSchema,
+  times: z.array(IntakeTimeEntrySchema).max(2).optional(),
   checklist: z.array(DraftChecklistItemSchema).default([]),
   blocked_by_refs: z.array(z.string().min(1)).default([]),
   notes: z.string().default(""),
@@ -108,7 +123,7 @@ export type IntakeState = z.infer<typeof IntakeStateSchema>;
 // Flat wire schemas sent to LLMs (no nested `slots` wrapper and no `z.union`).
 export const IntakeChecklistWireItemSchema = z
   .object({
-    title: z.string().min(1),
+    title: z.string().trim().min(1),
     done: z.boolean().optional(),
   })
   .strict();
@@ -139,14 +154,21 @@ export const IntakeItemWireSchema = z
       .nullable()
       .optional()
       .describe(
-        "Local calendar date YYYY-MM-DD (or source-zone date when time_window carries UTC/GMT±HH:mm), or 'tbd' / null. Use date + time_window directly on each item.",
+        "Legacy date field (use items[].times[] instead; do not mix with times). Local YYYY-MM-DD, source-zone date when zoned, 'tbd', or null.",
       ),
     time_window: z
       .string()
       .nullable()
       .optional()
       .describe(
-        "Explicit HH:mm clock time (or HH:mm UTC / HH:mm GMT±HH:mm for an explicit zone/offset; do not convert yourself or put the zone only in notes), vague window ('morning'/'afternoon'/'上午'/'下午'), 'tbd', or null. Never add a clock to a date alone.",
+        "Legacy clock/window field (use items[].times[] instead; do not mix with times). Explicit HH:mm (or HH:mm UTC / HH:mm GMT±HH:mm), vague window, 'tbd', or null.",
+      ),
+    times: z
+      .array(IntakeTimeEntrySchema)
+      .max(2)
+      .optional()
+      .describe(
+        "Structured item times (at most one 'scheduled' and one 'due'). Each entry carries date (local YYYY-MM-DD, source-zone date when zoned, or short relative date), optional time_window (explicit HH:mm, HH:mm UTC/GMT±HH:mm, or vague window), optional before=true ONLY for exclusive date upper bounds (keep the original date; app subtracts 1 day), and optional evidence. Do not mix with outer date/time_window.",
       ),
     location_or_format: z.string().nullable().optional(),
     scope: z.string().nullable().optional(),
@@ -260,6 +282,17 @@ export function normalizeIntakeWireState(wire: IntakeStateWire): IntakeState {
       recurrence: normalizeWireSlot(it.recurrence),
       external_ref: normalizeWireSlot(it.external_ref),
     },
+    ...(it.times !== undefined
+      ? {
+          times: it.times.map((t) => ({
+            role: t.role,
+            date: t.date.trim(),
+            ...(t.time_window !== undefined ? { time_window: t.time_window?.trim() || null } : {}),
+            ...(t.before !== undefined ? { before: t.before } : {}),
+            ...(t.evidence !== undefined ? { evidence: t.evidence?.trim() || null } : {}),
+          })),
+        }
+      : {}),
     checklist: (it.checklist ?? [])
       .map((c) => ({ title: c.title.trim(), done: Boolean(c.done) }))
       .filter((c) => c.title.length > 0),
@@ -307,6 +340,7 @@ export function toWireIntakeState(state: IntakeState): IntakeStateWire {
       project_ref: toWireSlot(it.slots.project_ref),
       recurrence: toWireSlot(it.slots.recurrence),
       external_ref: toWireSlot(it.slots.external_ref),
+      ...(it.times !== undefined ? { times: it.times } : {}),
       checklist: it.checklist.map(normalizeDraftChecklistItem),
       blocked_by_refs: it.blocked_by_refs,
       notes: it.notes || null,
@@ -351,6 +385,22 @@ function isSlotResolved(slot: SlotValue | undefined): boolean {
   return slot.state === "known" && Boolean(slot.value?.trim());
 }
 
+function findTimeEntryForSlot(
+  item: IntakeItem,
+  slotName: "date" | "due_date" | "time_window",
+): IntakeTimeEntry | undefined {
+  if (!item.times || item.times.length === 0) return undefined;
+  if (slotName === "due_date") {
+    return item.times.find((t) => t.role === "due");
+  }
+  if (item.archetype === "event") {
+    return (
+      item.times.find((t) => t.role === "scheduled") ?? item.times.find((t) => t.role === "due")
+    );
+  }
+  return item.times.find((t) => t.role === "due") ?? item.times.find((t) => t.role === "scheduled");
+}
+
 function getItemSlotBySpecName(item: IntakeItem, slotName: string): SlotValue | undefined {
   switch (slotName) {
     case "title":
@@ -359,8 +409,17 @@ function getItemSlotBySpecName(item: IntakeItem, slotName: string): SlotValue | 
       return item.slots.area;
     case "date":
     case "due_date":
+      if (item.times && item.times.length > 0) {
+        const entry = findTimeEntryForSlot(item, slotName);
+        return entry ? normalizeWireSlot(entry.date) : MISSING_SLOT;
+      }
       return item.slots.date;
     case "time_window":
+      if (item.times && item.times.length > 0) {
+        const entry = findTimeEntryForSlot(item, "time_window");
+        if (!entry) return MISSING_SLOT;
+        return entry.time_window?.trim() ? normalizeWireSlot(entry.time_window) : MISSING_SLOT;
+      }
       return item.slots.time_window;
     case "location_or_format":
       return item.slots.location_or_format;
@@ -450,12 +509,37 @@ function buildCapturedSummary(
     const parts = [
       isZh ? `已识别（${archLabel}）：「${title}」` : `Captured (${archLabel}): "${title}"`,
     ];
-    if (hasKnownValue(item.slots.date) && item.slots.date.value) {
+    if (item.times && item.times.length > 0) {
+      const formatted = item.times
+        .map((t) => {
+          const label = t.role === "scheduled" ? (isZh ? "日程" : "Sched") : isZh ? "截止" : "Due";
+          const beforeTag = t.before ? (isZh ? "（不含当日）" : " (excl.)") : "";
+          const dateSlot = normalizeWireSlot(t.date);
+          const dateText =
+            dateSlot.state === "tbd" ? (isZh ? "待定" : "TBD") : formatDateSummary(t.date, lang);
+          const twSlot = normalizeWireSlot(t.time_window);
+          const tw =
+            twSlot.state === "known" && twSlot.value?.trim()
+              ? ` ${twSlot.value.trim()}`
+              : twSlot.state === "tbd"
+                ? isZh
+                  ? " 时段待定"
+                  : " time TBD"
+                : "";
+          return `${label}: ${dateText}${tw}${beforeTag}`;
+        })
+        .join(" · ");
+      parts.push(formatted);
+    } else if (hasKnownValue(item.slots.date) && item.slots.date.value) {
       parts.push(`${isZh ? "日期" : "Date"}: ${formatDateSummary(item.slots.date.value, lang)}`);
     } else if (item.slots.date.state === "tbd") {
       parts.push(isZh ? "日期: 待定" : "Date: TBD");
     }
-    if (hasKnownValue(item.slots.time_window) && item.slots.time_window.value) {
+    if (
+      !item.times?.length &&
+      hasKnownValue(item.slots.time_window) &&
+      item.slots.time_window.value
+    ) {
       parts.push(`${isZh ? "时段" : "Time"}: ${item.slots.time_window.value.trim()}`);
     }
     if (hasKnownValue(item.slots.area) && item.slots.area.value) {
@@ -586,6 +670,32 @@ export function evaluateIntakeState(
 }
 
 function setItemSlotBySpecName(item: IntakeItem, slotName: string, nextValue: SlotValue): void {
+  if (
+    item.times &&
+    item.times.length > 0 &&
+    (slotName === "date" || slotName === "due_date" || slotName === "time_window")
+  ) {
+    const encoded = toWireSlot(nextValue);
+    const existing = findTimeEntryForSlot(item, slotName);
+    if (existing) {
+      if (slotName === "time_window") {
+        existing.time_window = encoded;
+      } else if (encoded !== null) {
+        existing.date = encoded;
+      } else {
+        item.times = item.times.filter((t) => t !== existing);
+      }
+    } else if (encoded !== null) {
+      const targetRole: IntakeTimeEntry["role"] =
+        slotName === "due_date" ? "due" : item.archetype === "event" ? "scheduled" : "due";
+      if (slotName === "time_window") {
+        item.times.push({ role: targetRole, date: "tbd", time_window: encoded });
+      } else {
+        item.times.push({ role: targetRole, date: encoded });
+      }
+    }
+    return;
+  }
   switch (slotName) {
     case "title":
       item.slots.title = nextValue;
@@ -778,24 +888,46 @@ function buildAsciiSlug(raw: string): string {
 const DATE_TBD_RE = /日期.*(待定|未定|待确认)|date\s+tbd/i;
 const TIME_TBD_RE = /(时段|时间).*(待定|未定|待确认)|time\s+tbd/i;
 const FORMAT_TBD_RE = /(形式|线上|线下|地点).*(待定|未定|待确认)|format\s+tbd/i;
-const RELATIVE_DAY_RE = /^(today|tomorrow|tmr)$/i;
+const RELATIVE_DAY_RE = /^(today|tomorrow|tmr|今天|今日|明天|明日|后天|大后天)$/i;
 const SCOPE_DENIED_MSG = "Target unavailable in the requested scope.";
+
+function formatLocalYmdFromDate(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
 
 function resolveDateOnlyYmd(rawDate: string, now: Date): string | null {
   const trimmed = rawDate.trim();
   const ymd = DATE_ONLY_RE.exec(trimmed);
-  if (ymd?.[1]) return ymd[1];
+  if (ymd?.[1]) {
+    const [y, m, d] = ymd[1].split("-").map(Number);
+    if (y && m && d) {
+      const check = new Date(y, m - 1, d, 12, 0, 0, 0);
+      if (check.getFullYear() !== y || check.getMonth() !== m - 1 || check.getDate() !== d) {
+        return null;
+      }
+    }
+    return ymd[1];
+  }
   if (RELATIVE_DAY_RE.test(trimmed)) {
     const dt = new Date(now);
-    if (/^(tomorrow|tmr)$/i.test(trimmed)) {
-      dt.setDate(dt.getDate() + 1);
-    }
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, "0");
-    const d = String(dt.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
+    let offset = 0;
+    if (/^(tomorrow|tmr|明天|明日)$/i.test(trimmed)) offset = 1;
+    else if (trimmed === "后天") offset = 2;
+    else if (trimmed === "大后天") offset = 3;
+    dt.setDate(dt.getDate() + offset);
+    return formatLocalYmdFromDate(dt);
   }
   return null;
+}
+
+function subtractOneCalendarDay(ymd: string): string {
+  const [y, m, d] = ymd.split("-").map(Number);
+  if (!y || !m || !d) return ymd;
+  const dt = new Date(y, m - 1, d - 1, 12, 0, 0, 0);
+  return formatLocalYmdFromDate(dt);
 }
 
 const EXACT_SINGLE_CLOCK_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -907,6 +1039,17 @@ function splitTimeWindowTimezone(raw: string): {
   return { body: tw, namedTz: null, offsetTz: null };
 }
 
+const ANY_CLOCK_TOKEN_RE = /\b(\d{1,2}):(\d{2})\b/g;
+
+function findInvalidClockToken(body: string): string | null {
+  for (const m of body.matchAll(ANY_CLOCK_TOKEN_RE)) {
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h > 23 || min > 59) return m[0];
+  }
+  return null;
+}
+
 function parseIntakeDateRaw(
   rawDate: string,
   timeWindow: string | null | undefined,
@@ -916,6 +1059,12 @@ function parseIntakeDateRaw(
   const ymd = resolveDateOnlyYmd(trimmed, now);
   if (ymd && timeWindow) {
     const { body, namedTz, offsetTz } = splitTimeWindowTimezone(timeWindow);
+    const invalidClock = findInvalidClockToken(body);
+    if (invalidClock) {
+      throw new Error(
+        `Invalid clock time "${invalidClock}" in time_window "${timeWindow}". Use valid 00:00-23:59.`,
+      );
+    }
     const clock = extractClockTime(body);
     if (clock) {
       if (namedTz) {
@@ -1005,7 +1154,9 @@ function resolveDateAndNotes(
           : "task";
       const message = error instanceof Error ? error.message : "";
       errors.push(
-        /timezone/i.test(message) ? message : `Invalid ${label} date "${item.slots.date.value}".`,
+        /timezone|clock|time_window/i.test(message)
+          ? message
+          : `Invalid ${label} date "${item.slots.date.value}".`,
       );
     }
   } else if (item.slots.date.state === "tbd" && !DATE_TBD_RE.test(combinedExisting())) {
@@ -1078,19 +1229,159 @@ function resolveScopedProject(
 ): { id: string; ref: string; areaKey: string } | null {
   const trimmed = rawRef.trim();
   const proj = resolveProjectRef(db, trimmed);
-  if (!proj) {
-    errors.push(`Project not found: "${trimmed}".`);
+  if (proj) {
+    if (scope && !scope.node(proj)) {
+      errors.push(SCOPE_DENIED_MSG);
+      return null;
+    }
+    return {
+      id: proj.id,
+      ref: proj.slug ? `@${proj.slug}` : `#${proj.seq_id}`,
+      areaKey: proj.area_key,
+    };
+  }
+  // Allow unambiguous exact localized project title within visible scope.
+  const lower = trimmed.toLowerCase();
+  const titleMatches = listProjects(db)
+    .filter((p) => !scope || scope.node(p))
+    .filter((p) => p.title.trim().toLowerCase() === lower);
+  if (titleMatches.length === 1 && titleMatches[0]) {
+    const matched = titleMatches[0];
+    return {
+      id: matched.id,
+      ref: matched.slug ? `@${matched.slug}` : `#${matched.seq_id}`,
+      areaKey: matched.area_key,
+    };
+  }
+  if (titleMatches.length > 1) {
+    errors.push(
+      `Ambiguous project "${trimmed}": matches ${titleMatches.length} visible projects. Use @slug or #seq_id.`,
+    );
     return null;
   }
-  if (scope && !scope.node(proj)) {
-    errors.push(SCOPE_DENIED_MSG);
-    return null;
+  errors.push(`Project not found: "${trimmed}".`);
+  return null;
+}
+
+function validateItemTimes(item: IntakeItem): string | null {
+  if (!item.times || item.times.length === 0) return null;
+  if (item.slots.date.state !== "missing" || item.slots.time_window.state !== "missing") {
+    return "Cannot mix times[] with outer date or time_window on the same item.";
   }
-  return {
-    id: proj.id,
-    ref: proj.slug ? `@${proj.slug}` : `#${proj.seq_id}`,
-    areaKey: proj.area_key,
-  };
+  const seenRoles = new Set<string>();
+  for (const entry of item.times) {
+    if (seenRoles.has(entry.role)) {
+      return `Duplicate time role "${entry.role}" in times[]. Allow at most one scheduled and one due per item.`;
+    }
+    seenRoles.add(entry.role);
+    if (entry.time_window?.trim()) {
+      try {
+        const { body } = splitTimeWindowTimezone(entry.time_window);
+        const invalidClock = findInvalidClockToken(body);
+        if (invalidClock) {
+          return `Invalid clock time "${invalidClock}" in time_window "${entry.time_window}". Use valid 00:00-23:59.`;
+        }
+      } catch (err) {
+        return err instanceof Error ? err.message : `Invalid time_window "${entry.time_window}".`;
+      }
+    }
+    if (entry.before) {
+      if (entry.role !== "due") {
+        return 'before=true is only supported on role="due" exclusive date upper bounds.';
+      }
+      if (normalizeWireSlot(entry.date).state !== "known") {
+        return "before=true requires a concrete calendar date.";
+      }
+      if (entry.time_window?.trim() && EXPLICIT_CLOCK_RE.test(entry.time_window)) {
+        return "before=true is only for date-only exclusive upper bounds; keep exact clock deadlines without before=true.";
+      }
+    }
+  }
+  return null;
+}
+
+function resolveStructuredTimesAndNotes(
+  item: IntakeItem,
+  now: Date,
+  lang: PromptLanguage,
+  errors: string[],
+): { scheduledRaw: string | null; dueRaw: string | null; extraNotes: string[] } {
+  const isZh = lang === "zh";
+  const extraNotes: string[] = [];
+  let scheduledRaw: string | null = null;
+  let dueRaw: string | null = null;
+  const combinedExisting = () => [item.notes, ...extraNotes].join(" ");
+
+  for (const entry of item.times ?? []) {
+    const dateSlot = normalizeWireSlot(entry.date);
+    const twSlot = normalizeWireSlot(entry.time_window);
+    const tw = twSlot.state === "known" ? (twSlot.value?.trim() ?? null) : null;
+
+    if (dateSlot.state === "tbd") {
+      const hasKnownOther = (item.times ?? []).some(
+        (other) => other !== entry && normalizeWireSlot(other.date).state === "known",
+      );
+      if (!DATE_TBD_RE.test(combinedExisting())) {
+        extraNotes.push(
+          entry.role === "due" && hasKnownOther
+            ? isZh
+              ? "截止日期待定"
+              : "due date TBD"
+            : isZh
+              ? "日期待定"
+              : "date TBD",
+        );
+      }
+      if (tw) extraNotes.push(tw);
+      else if (
+        twSlot.state === "tbd" &&
+        item.archetype === "event" &&
+        !TIME_TBD_RE.test(combinedExisting())
+      ) {
+        extraNotes.push(isZh ? "具体时段待定" : "time TBD");
+      }
+      continue;
+    }
+
+    const resolvedBase = resolveDateOnlyYmd(entry.date, now);
+    if (!resolvedBase) {
+      errors.push(`Invalid ${entry.role} date "${entry.date}".`);
+      continue;
+    }
+    const targetYmd = entry.before ? subtractOneCalendarDay(resolvedBase) : resolvedBase;
+    let rawForNormalize: string;
+    let parsedKnownDate = false;
+    try {
+      rawForNormalize = parseIntakeDateRaw(targetYmd, tw, now);
+      parsedKnownDate = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      errors.push(
+        /timezone|clock|time_window/i.test(message)
+          ? message
+          : `Invalid ${entry.role} date "${entry.date}".`,
+      );
+      continue;
+    }
+
+    if (entry.role === "scheduled") {
+      scheduledRaw = rawForNormalize;
+    } else {
+      dueRaw = rawForNormalize;
+    }
+
+    if (tw && !(parsedKnownDate && EXACT_SINGLE_CLOCK_RE.test(tw))) {
+      extraNotes.push(tw);
+    } else if (
+      twSlot.state === "tbd" &&
+      item.archetype === "event" &&
+      !TIME_TBD_RE.test(combinedExisting())
+    ) {
+      extraNotes.push(isZh ? "具体时段待定" : "time TBD");
+    }
+  }
+
+  return { scheduledRaw, dueRaw, extraNotes };
 }
 
 function checkSingleCardItemCount(state: {
@@ -1107,6 +1398,15 @@ const IntakeMergeWireSchema = IntakeStateWireSchema.superRefine((data, ctx) => {
   const shapeError = checkSingleCardItemCount(data);
   if (shapeError) {
     ctx.addIssue({ code: "custom", path: ["items"], message: shapeError });
+  }
+  const normalized = normalizeIntakeWireState(data);
+  for (let i = 0; i < normalized.items.length; i += 1) {
+    const it = normalized.items[i];
+    if (!it) continue;
+    const err = validateItemTimes(it);
+    if (err) {
+      ctx.addIssue({ code: "custom", path: ["items", i, "times"], message: err });
+    }
   }
 });
 
@@ -1155,13 +1455,39 @@ function compileItemToStagedTask(
 
   const kind = resolveItemKind(item, resolvedArea, spec);
 
-  const { rawForNormalize, extraNotes } = resolveDateAndNotes(item, now, lang, errors);
-  const isEvent = item.archetype === "event" || kind === "meet";
+  let scheduledRaw: string | null = null;
+  let dueRaw: string | null = null;
+  let extraNotes: string[] = [];
+
+  if (item.times && item.times.length > 0) {
+    const timeErr = validateItemTimes(item);
+    if (timeErr) {
+      errors.push(timeErr);
+    } else {
+      const structured = resolveStructuredTimesAndNotes(item, now, lang, errors);
+      scheduledRaw = structured.scheduledRaw;
+      dueRaw = structured.dueRaw;
+      extraNotes = structured.extraNotes;
+      // Reuse shared note preservation for location/format, scope, and prep_steps.
+      const restItem: IntakeItem = {
+        ...item,
+        slots: { ...item.slots, date: MISSING_SLOT, time_window: MISSING_SLOT },
+      };
+      extraNotes.push(...resolveDateAndNotes(restItem, now, lang, errors).extraNotes);
+    }
+  } else {
+    const legacy = resolveDateAndNotes(item, now, lang, errors);
+    const isEvent = item.archetype === "event" || kind === "meet";
+    scheduledRaw = isEvent ? legacy.rawForNormalize : null;
+    dueRaw = isEvent ? null : legacy.rawForNormalize;
+    extraNotes = legacy.extraNotes;
+  }
+
   const mergedBaseNotes = mergeNotes(item.notes, extraNotes);
   const normalizedTimes = normalizeDraftTaskTimes(
     {
-      scheduled_at: isEvent ? rawForNormalize : null,
-      due_at: isEvent ? null : rawForNormalize,
+      scheduled_at: scheduledRaw,
+      due_at: dueRaw,
       notes: mergedBaseNotes,
     },
     now,
@@ -1233,6 +1559,22 @@ function compileIntakeInternal(
 ): { plan: StagedWritePlan | null; errors: string[] } {
   const errors: string[] = [];
 
+  const finalize = (plan: StagedWritePlan) => {
+    let boundPlan = plan;
+    if (errors.length === 0 && requireTitle) {
+      try {
+        validateWritePlan(db, config, plan, scope);
+        const refs = capturePlanExpectedRefs(db, plan);
+        if (refs.projects || refs.blockers) {
+          boundPlan = { ...plan, expected_refs: refs };
+        }
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    return { plan: boundPlan, errors: Array.from(new Set(errors)) };
+  };
+
   if (state.shape === "single_card") {
     const shapeError = checkSingleCardItemCount(state);
     if (shapeError) {
@@ -1281,16 +1623,13 @@ function compileIntakeInternal(
       forcedProjectId,
       requireTitle,
     );
-    return {
-      plan: {
-        note: state.note?.trim() || null,
-        create_project: null,
-        create_tasks: [task],
-        update_tasks: [],
-        create_milestones: [],
-      },
-      errors: Array.from(new Set(errors)),
-    };
+    return finalize({
+      note: state.note?.trim() || null,
+      create_project: null,
+      create_tasks: [task],
+      update_tasks: [],
+      create_milestones: [],
+    });
   }
 
   if (state.shape === "tree" && spec.structure.multi_task_mode === "tree") {
@@ -1347,6 +1686,7 @@ function compileIntakeInternal(
         area_key: resolvedProjArea,
         notes: "",
         existing_seq_id: existingBySlug?.node_type === "project" ? existingBySlug.seq_id : null,
+        expected_project_id: existingBySlug?.node_type === "project" ? existingBySlug.id : null,
       };
       forcedProjectRef = `@${slug}`;
       forcedAreaKey = createProject.area_key;
@@ -1394,32 +1734,26 @@ function compileIntakeInternal(
       }
     }
 
-    return {
-      plan: {
-        note: state.note?.trim() || null,
-        create_project: createProject,
-        create_tasks: createTasks,
-        update_tasks: [],
-        create_milestones: createMilestones,
-      },
-      errors: Array.from(new Set(errors)),
-    };
+    return finalize({
+      note: state.note?.trim() || null,
+      create_project: createProject,
+      create_tasks: createTasks,
+      update_tasks: [],
+      create_milestones: createMilestones,
+    });
   }
 
   // standalone_list (or tree downgraded to flat via intake.yaml)
   const createTasks = state.items.map((item) =>
     compileItemToStagedTask(item, spec, db, config, now, lang, null, null, false, scope, errors),
   );
-  return {
-    plan: {
-      note: state.note?.trim() || null,
-      create_project: null,
-      create_tasks: createTasks,
-      update_tasks: [],
-      create_milestones: [],
-    },
-    errors: Array.from(new Set(errors)),
-  };
+  return finalize({
+    note: state.note?.trim() || null,
+    create_project: null,
+    create_tasks: createTasks,
+    update_tasks: [],
+    create_milestones: [],
+  });
 }
 
 export function validateIntakeState(
@@ -1487,8 +1821,8 @@ export function buildIntakeSchemaPrompt(spec: IntakeSpec, lang: PromptLanguage):
 
   return [
     isZh
-      ? "声明式录入规范（`intake.yaml`）：新建仅使用 `submit_intake` 定义的平铺字段（勿嵌套 `slots`、勿混用 `propose_changes` 参数）；每项时间用 `date`（本地 `YYYY-MM-DD`，明确时区时填原时区日期）与 `time_window`（仅明确钟点填 `HH:mm`，有 UTC/GMT 或固定偏移保留 `HH:mm UTC` / `HH:mm GMT±HH:mm`）；具体值=`known`，明示待定/不确定/无=`'tbd'`，未提及=`null`。"
-      : "Declarative Intake Spec (`intake.yaml`): use only `submit_intake` flat fields for new items (no nested `slots`, do not mix in `propose_changes` parameters); put item timing in `date` (local `YYYY-MM-DD`, or source-zone date when zoned) and `time_window` (`HH:mm` only for explicit clocks, or `HH:mm UTC` / `HH:mm GMT±HH:mm` when zoned); concrete string=`known`, explicit TBD/none=`'tbd'`, unmentioned=`null`.",
+      ? "声明式录入规范（`intake.yaml`）：纯新建仅使用 `submit_intake` 定义的平铺字段（勿嵌套 `slots`、勿混用 `propose_changes` 参数）；时间优先用 `items[].times[]`（`role: 'scheduled'|'due'`、`date`、`time_window`、`before`、`evidence`，勿与外层 `date`/`time_window` 混用）；具体值=`known`，明示待定/不确定/无=`'tbd'`，未提及=`null`。"
+      : "Declarative Intake Spec (`intake.yaml`): for pure new captures use only `submit_intake` flat fields (no nested `slots`, do not mix in `propose_changes` parameters); prefer `items[].times[]` (`role: 'scheduled'|'due'`, `date`, `time_window`, `before`, `evidence`; never mix with outer `date`/`time_window`); concrete string=`known`, explicit TBD/none=`'tbd'`, unmentioned=`null`.",
     ...archLines,
   ].join("\n");
 }
@@ -1740,7 +2074,7 @@ export async function mergeIntakeReply(params: {
   abortSignal?: AbortSignal;
 }): Promise<IntakeState> {
   const system = [
-    composeIntakeMergePrompt(params.lang),
+    composeIntakeMergePrompt(params.lang, { itemTimes: true }),
     `Current local time: ${formatPreviewTime(params.now.toISOString(), params.lang)}`,
     "",
     "Workspace snapshot:",

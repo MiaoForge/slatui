@@ -107,7 +107,7 @@ archetypes:
         label_zh: "准备清单"
         label_en: "Prep steps"
         required: false
-        ask_if_missing: true
+        ask_if_missing: false
         allow_tbd: true
         ask_zh: "会前需要准备哪些材料或步骤？哪些已经完成了？"
         ask_en: "Any prep materials/steps needed, and are any already done?"
@@ -146,16 +146,16 @@ archetypes:
       scope:
         label_zh: "范围与产出"
         label_en: "Scope"
-        required: true
-        ask_if_missing: true
+        required: false
+        ask_if_missing: false
         allow_tbd: true
         ask_zh: "具体要做哪些内容或最终产出是什么？（如实验结果 / 对比纪要 / PR）"
         ask_en: "What is the concrete scope or expected deliverable?"
       due_date:
         label_zh: "截止日期"
         label_en: "Due date"
-        required: true
-        ask_if_missing: true
+        required: false
+        ask_if_missing: false
         allow_tbd: true
         ask_zh: "截止日期是什么时候？（不确定可回「待定」）"
         ask_en: "What is the target due date? (reply 'TBD' if unsure)"
@@ -203,7 +203,7 @@ archetypes:
         label_zh: "整体截止"
         label_en: "Deadline"
         required: false
-        ask_if_missing: true
+        ask_if_missing: false
         allow_tbd: true
         ask_zh: "整体有没有硬性截止日（里程碑）？（没有可回「无」）"
         ask_en: "Is there an overall hard deadline / milestone? (reply 'none' if not)"

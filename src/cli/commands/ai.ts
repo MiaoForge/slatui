@@ -342,6 +342,7 @@ async function executeNaturalLanguage(
     let activeRoute: ResolvedAiRoute | null = null;
     const result = await runNaturalLanguageCli(db, config, prompt, {
       readOnly: options.readOnly,
+      enableTerminalResults: true,
       areaKey: options.areaKey,
       explicitRoute: options.explicitRoute,
       explicitProfile: options.explicitProfile,

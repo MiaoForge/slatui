@@ -16,6 +16,7 @@ import {
   listBoardTasks,
   resolveProjectRef,
 } from "../core/repos/nodes.ts";
+import { DecomposeDraftModelSchema } from "../core/schemas/draft.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
 import {
@@ -43,7 +44,6 @@ import {
   type DailyTriage,
   DailyTriageSchema,
   type DecomposeDraft,
-  DecomposeDraftSchema,
   type ExplicitRouteChoice,
 } from "./schemas.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
@@ -61,6 +61,7 @@ import {
   hasStagedMutations,
   isSimpleSmartAutoCommit,
   mergeStagedPlans,
+  PlanConflictError,
   type PlanReviewDecision,
   type PromptLanguage,
   type StagedWritePlan,
@@ -80,6 +81,7 @@ export interface CommonAiWorkflowOptions {
 export interface NaturalLanguageCliOptions extends CommonAiWorkflowOptions {
   scopeNodeId?: string;
   readOnly?: boolean;
+  enableTerminalResults?: boolean;
   writeMode?: CliWriteMode;
   isTTY?: boolean;
   lang?: PromptLanguage;
@@ -301,16 +303,17 @@ export async function runNaturalLanguageCli(
   const factory = options.modelFactory ?? defaultLanguageModelFactory;
   const model = factory(route.profile, route.profileName, options.env);
   const skeleton = buildWorkspaceContextSkeleton(db, config, now, scope);
-  const { spec: intakeSpec } = loadIntakeSpec(options.intakeSpecFile, options.env);
+  // Only load intake.yaml when intake/write tools are enabled so read-only `slt ask` never fails on bad intake config.
+  const intakeSpec = options.readOnly
+    ? undefined
+    : loadIntakeSpec(options.intakeSpecFile, options.env).spec;
 
-  const readTools = buildReadTools(db, config, now, scope);
+  const enableTerminalResults = Boolean(options.enableTerminalResults);
   const writeMode = options.writeMode ?? config.ai.cli_write_mode;
   const isTTY = options.isTTY ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const canClarify = !options.readOnly && isTTY && Boolean(options.askUser);
 
-  const intakeSchemaPrompt = options.readOnly
-    ? undefined
-    : buildIntakeSchemaPrompt(intakeSpec, lang);
+  const intakeSchemaPrompt = intakeSpec ? buildIntakeSchemaPrompt(intakeSpec, lang) : undefined;
   const buildTurnSystem = (allowClarification: boolean): string =>
     [
       composeSkillPrompt(options.readOnly ? "read_query" : "capture_and_revise", {
@@ -321,8 +324,8 @@ export async function runNaturalLanguageCli(
       "",
       "Workspace snapshot:",
       skeleton,
-      queryAccountingRule(lang),
-      ...(options.readOnly ? [] : [captureItemCheckRule(lang)]),
+      queryAccountingRule(lang, { terminalResults: enableTerminalResults }),
+      ...(options.readOnly ? [] : [captureItemCheckRule(lang, { itemTimes: true })]),
     ].join("\n");
 
   const runTurn = async (
@@ -333,28 +336,54 @@ export async function runNaturalLanguageCli(
     stagedPlan: StagedWritePlan | null;
     stagedIntake: IntakeState | null;
     clarification: ClarificationRequest | null;
+    terminalText: string | null;
   }> => {
     const turnStartedAt = Date.now();
     let stagedPlan: StagedWritePlan | null = null;
     let stagedIntake: IntakeState | null = null;
     let pendingClarification: ClarificationRequest | null = null;
+    let terminalText: string | null = null;
+    let stepPlanCount = 0;
+    let stepIntakeCount = 0;
+    let stepClarifyCount = 0;
+    let stepTerminalCount = 0;
+    let stepTerminalText: string | null = null;
+    let stepHasWriteError = false;
+    let stepMergeError: string | null = null;
+    let stepBufferedDeltas: string[] = [];
+    const isWriteTool = (name: string) => name === "propose_changes" || name === "submit_intake";
     const system = buildTurnSystem(allowClarification);
+    const turnReadTools = buildReadTools(db, config, now, scope, {
+      enableTerminalResults,
+      lang,
+      onTerminalQuery: (text) => {
+        stepTerminalCount += 1;
+        stepTerminalText = text;
+      },
+    });
     const tools = options.readOnly
-      ? readTools
+      ? turnReadTools
       : {
-          ...readTools,
+          ...turnReadTools,
           ...buildStagingTool(db, config, {
             now,
             scope,
             intakeSpec,
             allowClarification,
             onStagePlan: (plan) => {
-              stagedPlan = mergeStagedPlans(stagedPlan, plan);
+              stepPlanCount += 1;
+              try {
+                stagedPlan = mergeStagedPlans(stagedPlan, plan);
+              } catch (error) {
+                stepMergeError = error instanceof Error ? error.message : String(error);
+              }
             },
             onSubmitIntake: (intake) => {
+              stepIntakeCount += 1;
               stagedIntake = intake;
             },
             onAskUser: (req) => {
+              stepClarifyCount += 1;
               pendingClarification = req;
             },
           }),
@@ -388,7 +417,11 @@ export async function runNaturalLanguageCli(
       stopWhen: [
         stepCountIs(config.ai.max_tool_steps + 1),
         () =>
-          hasStagedMutations(stagedPlan) || stagedIntake !== null || pendingClarification !== null,
+          terminalText !== null ||
+          stepTerminalCount > 0 ||
+          hasStagedMutations(stagedPlan) ||
+          stagedIntake !== null ||
+          pendingClarification !== null,
       ],
       onError: () => {
         // Handled explicitly below without dumping SDK requests or credentials.
@@ -400,21 +433,114 @@ export async function runNaturalLanguageCli(
     let emittedInStep = false;
     let needsStepSeparator = false;
     let rawText = "";
+    const emitVisible = (chunk: string) => {
+      if (enableTerminalResults) {
+        stepBufferedDeltas.push(chunk);
+      } else {
+        options.onTextDelta?.(chunk);
+      }
+    };
     const filter = createThinkStreamFilter((visible) => {
       if (!visible) return;
       if (needsStepSeparator) {
         if (!visible.startsWith("\n")) {
-          options.onTextDelta?.("\n");
+          emitVisible("\n");
         }
         needsStepSeparator = false;
       }
       emittedInStep = true;
-      options.onTextDelta?.(visible);
+      emitVisible(visible);
     });
 
     try {
       for await (const part of stream.fullStream) {
-        if (part.type === "finish-step") {
+        if (part.type === "tool-error") {
+          stepHasWriteError = true;
+        } else if (part.type === "tool-result") {
+          if (
+            (isWriteTool(part.toolName) || part.toolName === "query_tasks") &&
+            part.output &&
+            typeof part.output === "object" &&
+            "status" in part.output &&
+            (part.output as { status?: unknown }).status === "error"
+          ) {
+            stepHasWriteError = true;
+          }
+        } else if (part.type === "finish-step") {
+          filter.flush();
+          if (stepMergeError) {
+            stagedPlan = null;
+            stagedIntake = null;
+            pendingClarification = null;
+            stepBufferedDeltas = [];
+            throw new Error(stepMergeError);
+          }
+          if (stepTerminalCount > 1) {
+            stagedPlan = null;
+            stagedIntake = null;
+            pendingClarification = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              "AI emitted multiple terminal query_tasks results in one turn. Please retry with one query.",
+            );
+          }
+          if (
+            stepTerminalCount > 0 &&
+            (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0 || stepHasWriteError)
+          ) {
+            stagedPlan = null;
+            stagedIntake = null;
+            pendingClarification = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              "AI mixed a terminal query_tasks result with another action or error in one turn. No changes were written. Please retry.",
+            );
+          }
+          if (stepIntakeCount > 1) {
+            stagedPlan = null;
+            stagedIntake = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              `AI emitted ${stepIntakeCount} separate submit_intake calls in one turn. No changes were written to avoid dropping items. Please retry and submit one complete plan (use standalone_list for multiple tasks).`,
+            );
+          }
+          if (stepIntakeCount > 0 && stepPlanCount > 0) {
+            stagedPlan = null;
+            stagedIntake = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              "AI mixed submit_intake and propose_changes in one turn. No changes were written to avoid dropping part of the request. Please retry with a single complete plan.",
+            );
+          }
+          if (stepClarifyCount > 0 && (stepIntakeCount > 0 || stepPlanCount > 0)) {
+            stagedPlan = null;
+            stagedIntake = null;
+            pendingClarification = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              "AI combined ask_user with a staged write in one turn. No changes were written. Please retry.",
+            );
+          }
+          if (stepHasWriteError && (stepPlanCount > 0 || stepIntakeCount > 0)) {
+            stagedPlan = null;
+            stagedIntake = null;
+            stepBufferedDeltas = [];
+            throw new Error(
+              "One write tool call in this turn failed validation while another succeeded. No changes were written to avoid partial updates. Please retry with a single valid plan.",
+            );
+          }
+          if (stepTerminalCount === 1 && stepTerminalText !== null) {
+            // Discard any guessed text from this or earlier steps; emit only the exact query result.
+            stepBufferedDeltas = [];
+            terminalText = stepTerminalText;
+          }
+          stepPlanCount = 0;
+          stepIntakeCount = 0;
+          stepClarifyCount = 0;
+          stepTerminalCount = 0;
+          stepTerminalText = null;
+          stepHasWriteError = false;
+          stepMergeError = null;
           if (emittedInStep) {
             needsStepSeparator = true;
             emittedInStep = false;
@@ -429,23 +555,34 @@ export async function runNaturalLanguageCli(
         }
       }
       filter.flush();
+      if (terminalText !== null) {
+        options.onTextDelta?.(terminalText);
+      } else if (enableTerminalResults && stepBufferedDeltas.length > 0) {
+        for (const chunk of stepBufferedDeltas) {
+          options.onTextDelta?.(chunk);
+        }
+      }
+      stepBufferedDeltas = [];
     } catch (error) {
       throw new Error(formatStreamError(error));
     }
 
     const kind: "plan" | "clarify" | "text" =
-      hasStagedMutations(stagedPlan) || stagedIntake !== null
-        ? "plan"
-        : pendingClarification !== null
-          ? "clarify"
-          : "text";
+      terminalText !== null
+        ? "text"
+        : hasStagedMutations(stagedPlan) || stagedIntake !== null
+          ? "plan"
+          : pendingClarification !== null
+            ? "clarify"
+            : "text";
     options.onTurnComplete?.({ elapsedMs: Date.now() - turnStartedAt, kind });
 
     return {
-      text: stripThinkTags(rawText),
+      text: terminalText !== null ? terminalText : stripThinkTags(rawText),
       stagedPlan,
       stagedIntake,
       clarification: pendingClarification,
+      terminalText,
     };
   };
 
@@ -468,6 +605,9 @@ export async function runNaturalLanguageCli(
     wasCancelled: boolean;
   }> => {
     let working = initialIntake;
+    if (!intakeSpec) {
+      throw new Error("Intake spec unavailable.");
+    }
     const askedSlotKeys = new Set<string>();
     for (let round = 0; ; round += 1) {
       const evaluation = evaluateIntakeState(
@@ -576,7 +716,7 @@ export async function runNaturalLanguageCli(
         history.push({
           role: "user",
           content:
-            "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; do not ask again).",
+            "User skipped clarification. Proceed immediately with the best minimal, faithful plan using available information (use submit_intake for pure new tasks, or one propose_changes for explicit edits / mixed create+update requests; do not ask again).",
         });
         options.onClarifyResume?.(true);
         lastResult = await runTurn(history, false);
@@ -597,8 +737,8 @@ export async function runNaturalLanguageCli(
         history.push({
           role: "user",
           content: stillAllow
-            ? `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; call ask_user only if a critical ambiguity still remains).`
-            : `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks; do not ask again).`,
+            ? `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for pure new tasks, or one propose_changes for explicit edits / mixed create+update requests; call ask_user only if a critical ambiguity still remains).`
+            : `User clarification: ${reply.text}\nProceed with the complete structured plan (use submit_intake for pure new tasks, or one propose_changes for explicit edits / mixed create+update requests; do not ask again).`,
         });
         options.onClarifyResume?.(false);
         lastResult = await runTurn(history, stillAllow);
@@ -670,7 +810,33 @@ export async function runNaturalLanguageCli(
             break;
           }
           activePlan = planToCommit;
-          recordOutcome(commitStagedPlan(db, config, activePlan, now, lang, scope));
+          try {
+            recordOutcome(commitStagedPlan(db, config, activePlan, now, lang, scope));
+          } catch (error) {
+            if (error instanceof PlanConflictError) {
+              // Preserve both the latest card and the original proposal (with its base revision) in Inbox.
+              const saved = saveStagedPlanToInbox(
+                db,
+                config,
+                activePlan,
+                {
+                  routeUsed: route.trust,
+                  modelUsed: route.profile.model,
+                  rawInput: trimmed,
+                  lang,
+                  skipRevisionCheck: true,
+                },
+                scope,
+              );
+              recordOutcome({
+                effects: [error.message, ...saved.effects],
+                undoableCount: 0,
+                savedToInbox: true,
+              });
+              break;
+            }
+            throw error;
+          }
           break;
         }
         if (decision.action === "inbox") {
@@ -680,20 +846,45 @@ export async function runNaturalLanguageCli(
             break;
           }
           activePlan = planToSave;
-          recordOutcome(
-            saveStagedPlanToInbox(
-              db,
-              config,
-              activePlan,
-              {
-                routeUsed: route.trust,
-                modelUsed: route.profile.model,
-                rawInput: trimmed,
-                lang,
-              },
-              scope,
-            ),
-          );
+          try {
+            recordOutcome(
+              saveStagedPlanToInbox(
+                db,
+                config,
+                activePlan,
+                {
+                  routeUsed: route.trust,
+                  modelUsed: route.profile.model,
+                  rawInput: trimmed,
+                  lang,
+                },
+                scope,
+              ),
+            );
+          } catch (error) {
+            if (error instanceof PlanConflictError) {
+              const saved = saveStagedPlanToInbox(
+                db,
+                config,
+                activePlan,
+                {
+                  routeUsed: route.trust,
+                  modelUsed: route.profile.model,
+                  rawInput: trimmed,
+                  lang,
+                  skipRevisionCheck: true,
+                },
+                scope,
+              );
+              recordOutcome({
+                effects: [error.message, ...saved.effects],
+                undoableCount: 0,
+                savedToInbox: true,
+              });
+              break;
+            }
+            throw error;
+          }
           break;
         }
         if (decision.action === "no") {
@@ -717,6 +908,9 @@ export async function runNaturalLanguageCli(
         }
 
         if (currentIntake) {
+          if (!intakeSpec) {
+            throw new Error("Intake spec unavailable.");
+          }
           if (decision.plan) {
             currentIntake = syncEditedPlanToIntake(currentIntake, decision.plan);
           }
@@ -750,7 +944,7 @@ export async function runNaturalLanguageCli(
           history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });
           history.push({
             role: "user",
-            content: `Revise the plan based on feedback: ${decision.feedback}. Submit the complete updated plan (use submit_intake for new tasks or propose_changes only for explicit edits to existing #seq_id tasks).`,
+            content: `Revise the plan based on feedback: ${decision.feedback}. Submit the complete updated plan (use submit_intake for pure new tasks, or one propose_changes for explicit edits / mixed create+update requests).`,
           });
           options.onReviseStart?.(round + 1);
           lastResult = await runTurn(history, false);
@@ -766,6 +960,18 @@ export async function runNaturalLanguageCli(
         }
       }
     }
+  }
+
+  if (lastResult.terminalText !== null) {
+    return {
+      text: lastResult.terminalText,
+      route,
+      writeEffects: [],
+      undoableCount: 0,
+      savedToInbox: false,
+      cancelled: false,
+      plan: null,
+    };
   }
 
   if (
@@ -842,7 +1048,7 @@ export async function runDecompose(
 
   const { data, layer } = await generateStructuredObject({
     model,
-    schema: DecomposeDraftSchema,
+    schema: DecomposeDraftModelSchema,
     system,
     prompt: trimmed,
     temperature: route.profile.temperature,

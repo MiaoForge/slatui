@@ -54,13 +54,19 @@ and high-concurrency engineering workflows on Windows x64 and Linux (Arch / Cach
     single corrective retry, fatal network/timeout fast-fail, and lazy-load-safe `GET /models`
     endpoint probing (`slt doctor --ai`).
   - Declarative **`intake.yaml` paradigm engine**: brand-new captures run through `submit_intake`
-    with 3-state slots (`known` | `tbd` | `missing`), deterministic slot-driven clarification (zero
-    re-asking known/TBD slots, single Enter skips remaining optional slots), and deterministic
+    with 3-state slots (`known` | `tbd` | `missing`), optional coexisting `scheduled_at` and
+    `due_at` times per card (including exclusive "before date" deadlines), and deterministic
     compilation into either a **single Board card + `[x]`/`[ ]` checklist** or an ASCII-previewed
     **Project → Stage → Task tree** (`target_stage_title` supported in Board commit and Inbox).
+    Default `intake.yaml` keeps non-critical details optional so ordinary tasks do not trigger
+    unnecessary follow-ups; explicit `required`/`ask_if_missing` rules in a custom `intake.yaml`
+    continue to be honored.
   - Built-in capability-gated AI skill rules (`src/ai/skills.ts`, statically compiled with zero
     extra LLM router calls): `slt ask` receives only read/grounding/recommendation rules and zero
-    write tools; writable CLI turns gate `ask_user` guidance strictly on actual tool availability.
+    write tools, does not load `intake.yaml` (so a broken intake file never blocks read-only
+    queries), and prints deterministic `count`/`ids`/`list`/`id_time` output when the model selects
+    a structured `query_tasks` call that expresses the request. Writable CLI turns gate `ask_user`
+    guidance strictly on actual tool availability.
   - Unified staged write plan (`propose_changes`) for task updates, inline ANSI interactive
     clarification quick-picks and plan preview (`↑/↓` navigate, `Space` toggle `[ ]`↔`[x]` /
     single-select, `d`/`Backspace` exclude or restore items with dimmed strikethrough, `Enter`
@@ -210,8 +216,17 @@ material locally for later parsing with `p` in Inbox.
 In a draft preview, press `v` to select items with Space and edit the title
 (`e`), project (`p`), stage (`g`) or date (`d`). Press `s` to keep the selected
 items or Esc to cancel. Enter or `y` applies the preview. In narrow Inbox lists,
-Enter opens the preview first. Undo (`u`) restores an accepted draft to Inbox
-and rolls back its changes together. If affected records changed, undo stops.
+Enter opens the preview first. If another process edits a target card before you
+confirm, press `R` to load the latest card alongside the proposal, review it,
+and then press `y` to apply. If a `#id` or `@slug` project/blocker target was
+replaced (for example undone and recreated), re-pick or resubmit the draft
+instead of overwriting the new record.
+
+Undo (`u` / `slt undo`) operates on the recorded undo unit: accepting an Inbox
+or decompose draft rolls back the entire batch atomically (removing only newly
+added dependency edges, and refusing if affected records changed since), while
+direct CLI writes undo per recorded action step rather than guaranteeing
+whole-batch rollback for every multi-item command.
 
 ## Configuration (`~/.config/slatui/config.toml`)
 
@@ -325,11 +340,19 @@ without a card number needs confirmation. Piped commands save drafts to Inbox.
 Use `slt ask` for read-only access. Set `SLATUI_TRACE_TOOLS=1` to see tool names
 on stderr without printing arguments or results.
 
-For natural-language capture, give a time for appointments. Vague windows such
-as “early Monday” stay in the notes. A date-only deadline ends at the end of
-the local day. Recurring tasks without a schedule or deadline repeat on
+For natural-language capture, a card can carry both a scheduled time and a
+deadline independently (including exclusive "before date" deadlines mapped to
+the end of the previous local day). Give a time for appointments; vague windows
+such as “early Monday” stay in the notes. A date-only deadline ends at the end
+of the local day. Recurring tasks without a schedule or deadline repeat on
 completion. Weekdays in notes do not trigger reminders. Each command is
 independent, so include the card number or restate the task when following up.
+
+Read-only `slt ask` does not depend on `intake.yaml`. When the model selects a
+structured `query_tasks` query that fully expresses your request, `slt ask`
+prints deterministic exact output (`count`, `ids`, `list`, or `id_time`) instead
+of relying on model arithmetic; open-ended advice or requests that structured
+filters cannot express fall back to grounded natural-language answers.
 
 ## Desktop Integration (Arch / Hyprland)
 

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import {
   buildIntakeSchemaPrompt,
@@ -81,6 +84,30 @@ const MISSING = { state: "missing" as const, value: null };
 
 describe("Declarative Intake Paradigm Engine", () => {
   const spec = parseIntakeYaml(DEFAULT_INTAKE_YAML);
+  const strictCustomSpec = structuredClone(spec);
+  if (strictCustomSpec.archetypes.event?.slots.prep_steps) {
+    strictCustomSpec.archetypes.event.slots.prep_steps.ask_if_missing = true;
+  }
+  if (strictCustomSpec.archetypes.deliverable?.slots.scope) {
+    strictCustomSpec.archetypes.deliverable.slots.scope.required = true;
+    strictCustomSpec.archetypes.deliverable.slots.scope.ask_if_missing = true;
+  }
+  if (strictCustomSpec.archetypes.deliverable?.slots.due_date) {
+    strictCustomSpec.archetypes.deliverable.slots.due_date.required = true;
+    strictCustomSpec.archetypes.deliverable.slots.due_date.ask_if_missing = true;
+  }
+  if (strictCustomSpec.archetypes.plan?.slots.deadline) {
+    strictCustomSpec.archetypes.plan.slots.deadline.ask_if_missing = true;
+  }
+  const STRICT_CUSTOM_YAML = DEFAULT_INTAKE_YAML.replace(
+    /(\n {6}prep_steps:[\s\S]*?ask_if_missing: )false/,
+    "$1true",
+  )
+    .replace(/(\n {6}scope:[\s\S]*?required: )false/, "$1true")
+    .replace(/(\n {6}scope:[\s\S]*?ask_if_missing: )false/, "$1true")
+    .replace(/(\n {6}due_date:[\s\S]*?required: )false/, "$1true")
+    .replace(/(\n {6}due_date:[\s\S]*?ask_if_missing: )false/, "$1true")
+    .replace(/(\n {6}deadline:[\s\S]*?ask_if_missing: )false/, "$1true");
   const config = makeConfig();
   const now = new Date("2026-12-19T10:00:00.000Z");
 
@@ -258,11 +285,18 @@ describe("Declarative Intake Paradigm Engine", () => {
           },
         ],
       });
-      const skippedDeliv = resolveSkippedIntakeState(deliverable, spec, config);
+      const skippedDeliv = resolveSkippedIntakeState(deliverable, strictCustomSpec, config);
       expect(skippedDeliv.items[0]?.slots.location_or_format.state).toBe("missing");
       expect(skippedDeliv.items[0]?.slots.scope.state).toBe("tbd");
       expect(skippedDeliv.items[0]?.slots.date.state).toBe("tbd");
-      const delivPlan = compileIntakeToStagedPlan(skippedDeliv, spec, db, config, now, "zh");
+      const delivPlan = compileIntakeToStagedPlan(
+        skippedDeliv,
+        strictCustomSpec,
+        db,
+        config,
+        now,
+        "zh",
+      );
       expect(delivPlan.create_tasks[0]?.notes).not.toContain("形式待定");
 
       // 3. resolveSkippedIntakeState on tree does NOT pollute subtasks with 日期待定 / 具体范围待定 / 形式待定
@@ -427,32 +461,43 @@ describe("Declarative Intake Paradigm Engine", () => {
         }),
       });
 
+      const tmpDir = mkdtempSync(join(tmpdir(), "slatui-intake-custom-"));
+      const specPath = join(tmpDir, "intake.yaml");
+      writeFileSync(specPath, STRICT_CUSTOM_YAML, "utf8");
       let askedReason = "";
       let askedQuestions: string[] = [];
       let previewText = "";
-      const res = await runNaturalLanguageCli(db, config, "22号 ZTE 第一期验收", {
-        isTTY: true,
-        now,
-        modelFactory: () => model,
-        askUser: async (req) => {
-          askedReason = req.reason ?? "";
-          askedQuestions = req.questions;
-          return { action: "answer", text: "下午时间待定，slides 已好等老师审核，还需项目介绍" };
-        },
-        reviewPlan: async (_plan, preview) => {
-          previewText = preview;
-          return { action: "yes" };
-        },
-      });
+      try {
+        const res = await runNaturalLanguageCli(db, config, "22号 ZTE 第一期验收", {
+          isTTY: true,
+          now,
+          intakeSpecFile: specPath,
+          modelFactory: () => model,
+          askUser: async (req) => {
+            askedReason = req.reason ?? "";
+            askedQuestions = req.questions;
+            return { action: "answer", text: "下午时间待定，slides 已好等老师审核，还需项目介绍" };
+          },
+          reviewPlan: async (_plan, preview) => {
+            previewText = preview;
+            return { action: "yes" };
+          },
+        });
 
-      expect(askedReason).toContain("ZTE 第一期验收");
-      expect(askedQuestions).toHaveLength(2);
-      expect(previewText).toContain("[x] 准备验收 slides");
-      expect(res.cancelled).toBe(false);
-      const tasks = listBoardTasks(db);
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]?.status).toBe("waiting");
-      expect(listChecklists(db, tasks[0]?.id as string).map((c) => c.done)).toEqual([true, false]);
+        expect(askedReason).toContain("ZTE 第一期验收");
+        expect(askedQuestions).toHaveLength(2);
+        expect(previewText).toContain("[x] 准备验收 slides");
+        expect(res.cancelled).toBe(false);
+        const tasks = listBoardTasks(db);
+        expect(tasks).toHaveLength(1);
+        expect(tasks[0]?.status).toBe("waiting");
+        expect(listChecklists(db, tasks[0]?.id as string).map((c) => c.done)).toEqual([
+          true,
+          false,
+        ]);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     } finally {
       db.close();
     }
@@ -841,13 +886,18 @@ describe("Declarative Intake Paradigm Engine", () => {
     const db = openDatabase({ dbPath: ":memory:" });
     try {
       // Prompt maps spec slots to real wire keys so models aren't misled by YAML names.
-      const promptEn = buildIntakeSchemaPrompt(spec, "en");
+      const promptEn = buildIntakeSchemaPrompt(strictCustomSpec, "en");
       expect(promptEn).toContain("required=[title, area, scope, date]");
       expect(promptEn).not.toContain("required=[title, area, scope, due_date]");
       expect(promptEn).toContain(
         "required=[project.title, project.area, items], ask_if_missing=[project.deadline]",
       );
       expect(promptEn).not.toContain("project_title");
+
+      // Default relaxed prompt does not require deliverable scope/date or ask plan deadline.
+      const defaultPromptEn = buildIntakeSchemaPrompt(spec, "en");
+      expect(defaultPromptEn).toContain("required=[title, area]");
+      expect(defaultPromptEn).not.toContain("ask_if_missing=[project.deadline]");
 
       // Direct Zod check rejects wrong key, legacy key, and conflicting keys.
       for (const extra of [
@@ -1355,6 +1405,327 @@ describe("Declarative Intake Paradigm Engine", () => {
       expect(mergeUserPrompts[2]).toContain("standalone_list");
       expect(merged.shape).toBe("standalone_list");
       expect(merged.items.map((it) => it.slots.time_window.value)).toEqual(["09:00", "17:00"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("supports structured items[].times[] with dual roles, before=true, zones, exact project titles, out-of-range clock rejection, and custom slot write-back", async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const home = createNode(db, {
+        node_type: "project",
+        area_key: "life",
+        slug: "nest",
+        title: "新家",
+        privacy: "public",
+      });
+
+      const compile = (wire: IntakeStateWire, useSpec = spec) =>
+        compileIntakeToStagedPlan(normalizeIntakeWireState(wire), useSpec, db, config, now, "zh")
+          .create_tasks[0];
+
+      // 1. Dual scheduled + due with UTC and leap-day before=true + exact localized project title.
+      const dual = compile({
+        shape: "single_card",
+        archetype: "chore",
+        items: [
+          {
+            archetype: "chore",
+            title: "Ship",
+            area: "life",
+            project_ref: "新家",
+            times: [
+              { role: "scheduled", date: "2026-12-31", time_window: "18:10 UTC" },
+              { role: "due", date: "2028-03-01", before: true },
+            ],
+          },
+        ],
+      });
+      expect(dual?.target_project_ref).toBe(`@${home.slug}`);
+      expect(dual?.scheduled_at).toBe("2026-12-31T18:10:00.000Z");
+      expect(dual?.due_at).toBe(new Date(2028, 1, 29, 23, 59, 59).toISOString());
+
+      // 2. Vague scheduled window preserves date + window in notes without inventing midnight.
+      const vague = compile({
+        shape: "single_card",
+        archetype: "chore",
+        items: [
+          {
+            archetype: "chore",
+            title: "量尺寸",
+            area: "life",
+            times: [{ role: "scheduled", date: "2027-01-03", time_window: "上午" }],
+          },
+        ],
+      });
+      expect(vague?.scheduled_at).toBeNull();
+      expect(vague?.notes).toContain("上午");
+      expect(vague?.notes).toContain("2027-01-03");
+
+      // 3. Rejects invalid dates, duplicate roles, mixed outer fields, clock+before, and out-of-range clocks.
+      const badCases: IntakeStateWire[] = [
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Bad date",
+              area: "life",
+              times: [{ role: "due", date: "2027-02-29", before: true }],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Dup role",
+              area: "life",
+              times: [
+                { role: "scheduled", date: "2027-01-01", time_window: "09:00" },
+                { role: "scheduled", date: "2027-01-01", time_window: "10:00" },
+              ],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Mixed",
+              area: "life",
+              date: "2027-01-02",
+              times: [{ role: "due", date: "2027-01-01" }],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Clock before",
+              area: "life",
+              times: [{ role: "due", date: "2027-03-01", time_window: "11:00", before: true }],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Bad clock",
+              area: "life",
+              times: [{ role: "due", date: "2027-01-09", time_window: "25:70" }],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Bad hour",
+              area: "life",
+              times: [{ role: "scheduled", date: "2027-01-09", time_window: "29:30" }],
+            },
+          ],
+        },
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Bad min",
+              area: "life",
+              times: [{ role: "due", date: "2027-01-09", time_window: "08:70" }],
+            },
+          ],
+        },
+      ];
+      for (const bad of badCases) {
+        expect(() => compile(bad)).toThrow();
+      }
+
+      // 4. Default relaxed deliverable omits optional scope/due_date without asking.
+      const defaultDeliv = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "deliverable",
+        items: [{ archetype: "deliverable", title: "Revise conclusion", area: "research" }],
+      });
+      expect(evaluateIntakeState(defaultDeliv, spec, config, "en", 0, new Set()).ready).toBe(true);
+
+      // 5. Custom strict YAML asks due_date when only scheduled is given, and asks time_window when omitted.
+      const scheduledOnlyDeliv = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "deliverable",
+        items: [
+          {
+            archetype: "deliverable",
+            title: "Write report",
+            area: "research",
+            scope: "one PDF draft",
+            times: [{ role: "scheduled", date: "2027-01-02", time_window: "09:30" }],
+          },
+        ],
+      });
+      const delivEval = evaluateIntakeState(
+        scheduledOnlyDeliv,
+        strictCustomSpec,
+        config,
+        "en",
+        0,
+        new Set(),
+      );
+      expect(delivEval.ready).toBe(false);
+      expect(delivEval.questions.map((q) => q.slotKey)).toEqual(["due_date"]);
+
+      // Quick-pick skip writes TBD back into times[] without mixing outer slots.
+      const skippedDeliv = resolveSkippedIntakeState(scheduledOnlyDeliv, strictCustomSpec, config);
+      expect(skippedDeliv.items[0]?.slots.date.state).toBe("missing");
+      expect(skippedDeliv.items[0]?.times?.map((t) => [t.role, t.date])).toEqual([
+        ["scheduled", "2027-01-02"],
+        ["due", "tbd"],
+      ]);
+      const skippedDelivTask = compileIntakeToStagedPlan(
+        skippedDeliv,
+        strictCustomSpec,
+        db,
+        config,
+        now,
+        "en",
+      ).create_tasks[0];
+      expect(skippedDelivTask?.scheduled_at).toBe(new Date(2027, 0, 2, 9, 30, 0).toISOString());
+      expect(skippedDelivTask?.due_at).toBeNull();
+      expect(skippedDelivTask?.notes).toContain("due date TBD");
+
+      const eventNoClock = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "event",
+        items: [
+          {
+            archetype: "event",
+            title: "Visit",
+            area: "life",
+            prep_steps: "tbd",
+            times: [{ role: "scheduled", date: "2027-01-02" }],
+          },
+        ],
+      });
+      const eventEval = evaluateIntakeState(
+        eventNoClock,
+        strictCustomSpec,
+        config,
+        "en",
+        0,
+        new Set(),
+      );
+      expect(eventEval.ready).toBe(false);
+      expect(eventEval.questions.map((q) => q.slotKey)).toEqual(["time_window"]);
+
+      // Skipped event time_window marks entry.time_window='tbd' in times[], leaving outer slots clean.
+      const skippedEvent = resolveSkippedIntakeState(eventNoClock, strictCustomSpec, config);
+      expect(skippedEvent.items[0]?.slots.time_window.state).toBe("missing");
+      expect(skippedEvent.items[0]?.times?.[0]?.time_window).toBe("tbd");
+      const skippedEventTask = compileIntakeToStagedPlan(
+        skippedEvent,
+        strictCustomSpec,
+        db,
+        config,
+        now,
+        "en",
+      ).create_tasks[0];
+      expect(skippedEventTask?.notes).toContain("time TBD");
+      expect(skippedEventTask?.notes).not.toContain("；tbd");
+
+      // Explicit time_window='tbd' is resolved and does NOT re-ask.
+      const eventExplicitTbd = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "event",
+        items: [
+          {
+            archetype: "event",
+            title: "Visit",
+            area: "life",
+            prep_steps: "tbd",
+            times: [{ role: "scheduled", date: "2027-01-02", time_window: "tbd" }],
+          },
+        ],
+      });
+      expect(
+        evaluateIntakeState(eventExplicitTbd, strictCustomSpec, config, "en", 0, new Set()).ready,
+      ).toBe(true);
+
+      // 6. mergeIntakeReply enables itemTimes prompt and round-trips times[].
+      let mergePromptText = "";
+      const mergeModel = new MockLanguageModelV4({
+        doGenerate: async (o) => {
+          mergePromptText = JSON.stringify(o.prompt);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  shape: "single_card",
+                  archetype: "chore",
+                  items: [
+                    {
+                      archetype: "chore",
+                      title: "Submit form",
+                      area: "life",
+                      times: [
+                        { role: "scheduled", date: "2027-01-02", time_window: "09:00" },
+                        { role: "due", date: "2027-01-04", before: true },
+                      ],
+                    },
+                  ],
+                }),
+              },
+            ],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: makeUsage(),
+            warnings: [],
+          };
+        },
+      });
+      const merged = await mergeIntakeReply({
+        model: mergeModel,
+        currentIntake: normalizeIntakeWireState({
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "Submit form",
+              area: "life",
+              times: [{ role: "scheduled", date: "2027-01-02", time_window: "09:00" }],
+            },
+          ],
+        }),
+        askedQuestions: ["When is it due?"],
+        userReply: "Before Jan 4",
+        spec,
+        config,
+        now,
+        lang: "en",
+        skeleton: "",
+      });
+      expect(mergePromptText).toContain("times");
+      expect(merged.items[0]?.times).toEqual([
+        { role: "scheduled", date: "2027-01-02", time_window: "09:00" },
+        { role: "due", date: "2027-01-04", before: true },
+      ]);
     } finally {
       db.close();
     }

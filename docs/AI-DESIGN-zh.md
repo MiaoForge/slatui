@@ -210,22 +210,79 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | 工具名 | 职责 | 关键入参 |
 | :--- | :--- | :--- |
 | `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
-| `query_tasks` | 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `status?`, `kind?`, `include_deferred?`, `search?`, `limit?` |
+| `query_tasks` | 基于 `src/core/services/query.ts` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `kind?`, `include_deferred?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
-| `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询今日及未来 N 天日程、截止与未来延后项（避免 DST 按 24h 偏移及漏掉末日傍晚，排除昨天及更早旧项） | `days?`, `event_type?`, `area_key?` |
+| `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询今日及未来 N 天日程、截止与未来延后项 | `days?`, `event_type?`, `area_key?` |
 | `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
+
+**`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
+
+- `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，`enableTerminalResults: true`）
+  开放，支持 `count`、`ids`、`list`、`id_time` 四种模式；只有当模型选用了能完整表达请求条件
+  的结构化 `query_tasks` 调用时，程序才直接输出精确结果并结束（不承诺任意自然语言都能
+  精确回答）。
+- `start` / `before` 构成左闭右开的本地半开区间 `[start, before)`；`YYYY-MM-DD` 与
+  `today` / `tomorrow` / `tmr` 按本地 `00:00:00.000` 解析，绝不使用 `23:59:59` 作为日界下界。
+  `precise_time_only` 仅保留含明确钟点的任务；日期占位哨兵（`23:59:59.000`）在同日排序中
+  置于明确钟点之后，展示时不显示伪钟点。
+- `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，终态 `ids` / `list` / `id_time`
+  返回全部匹配行，空集合输出本地化说明。`query_agenda` 同样采用本地自然日边界，避免 DST
+  按 24 小时偏移及漏掉末日傍晚。
+- 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，防止
+  早一步猜测污染最终精确输出；触发终态查询则丢弃暂存文字，否则在回合结束时正常输出。
+  同轮混杂终态查询与写/问/无效工具/第二个终态时整轮拒绝，并经 `stopWhen`（依据执行期锁定的
+  `stepTerminalCount`）立即停止，避免多余请求。
 
 ### 5.2 统一暂存写工具（Staging Write Tool，仅写意图可用）
 
-**安全红线：绝不暴露 `delete_node` 或批量删除工具；新建录入优先经声明式 `intake.yaml` + `submit_intake` 三态槽位状态机与确定性编译器产出计划，既有任务更新经 `propose_changes` 暂存，经用户审查后单事务原子落盘。**
+**安全红线：绝不暴露 `delete_node` 或批量删除工具；纯新建优先经 `submit_intake` 严格三态槽位校验与确定性编译器产出计划，修改或混合新建+修改仅交一份 `propose_changes`，经用户审查后单事务原子落盘。**
 
 | 工具名 | 职责 | 事务与审计 |
 | :--- | :--- | :--- |
-| `submit_intake` | 按 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、`slt config intake show\|path\|init\|edit` 管理）提交严格校验的扁平三态槽位（`.strict()` 拒收未知/混用键如 `due_at`/`due_date` 防止静默丢时间；提示词将配置键 `due_date` 映射为 wire 键 `date`，项目 `deadline` 保持独立）与形状（`single_card` 严格限 1 项并绑定显式 `project.existing_ref`；多独立目标用 `standalone_list`，同一目标步骤放入 `checklist`，明确多阶段计划用 `tree`）；零猜测时刻与范围 | 确定性槽位评估器仅追问缺失必填项及首轮 `ask_if_missing` 项（TTY 下支持内联 `↑/↓ + Space + Enter` 选项快选，`deterministicOnly` 0ms 跳过合并 LLM 调用），跳过则按范式作用域置 `tbd` 并编译为单卡+`[x]`/`[ ]`清单或 `Project → Stage → Task` 树形计划；未进入清单且非占位的明确 `prep_steps` 原样保留在备注（去重、不设闹钟）；冲突/不可见/无效项目引用在落盘与入箱前拒绝 |
-| `propose_changes` | 一次性暂存完整变更计划（可选 `note`、`create_project`、`create_tasks[]` 含 `target_stage_title`/`scheduled_at`/`blocked_by_refs`、`update_tasks[]` 含 `add_blocked_by_refs`、`create_milestones[]`），执行零写盘与零 stdin 提示，校验失败返回 `{ status: "error", errors }` 供模型自纠 | TTY 内联预览支持 `↑/↓` 移动、`Space` 勾选 `[ ]`↔`[x]`、`d`/`Backspace` 剔除/恢复条目（自动更新计数并清理空项目）、`Enter` 原子提交（支持 `slt undo`）、`i` 存 Inbox、`r` 或直接输入反馈重新修订/重编译、`n`/`Esc` 零落盘取消 |
-| `ask_user` | 仅在交互式 TTY 且请求确实过于模糊/缺关键信息时提出 1–3 个简短平实问题（最多 2 轮；非 TTY / 只读模式不注册） | 回车跳过并直接生成最小方案；输入回答后继续暂存；`q`/`取消`/EOF 零写入退出 |
+| `submit_intake` | 提交纯新建任务的扁平三态槽位与形状（`single_card` / `standalone_list` / `tree`） | 经 `intake.yaml` 校验、编译与 `validateWritePlan` 预审 |
+| `propose_changes` | 一次性暂存修改或混合新建+修改的完整变更计划（项目/任务/更新/里程碑） | 经 `src/core/write-plan.ts` 统一校验并在 `.immediate()` 事务中落盘 |
+| `ask_user` | 仅在交互式 TTY 且缺关键信息或需用户确认时提出 1–3 个简短问题（最多 2 轮） | 回车跳过生成最小方案；回答后继续暂存；`q`/取消/EOF 零写入 |
+
+**`submit_intake` 时间（`items[].times[]`）与兼容规则**：
+
+- 配置文件为 `~/.config/slatui/intake.yaml`（可用 `SLATUI_INTAKE_SPEC` 覆盖、
+  `slt config intake show|path|init|edit` 管理）。模型入口启用 `.strict()` 校验，拒收
+  `due_at` / `due_date` 等未知或旧名键以防静默丢时间。
+- 纯新建优先使用 `items[].times[]`（每项至多一个 `scheduled` 和一个 `due`，含 `date`、
+  `time_window`、`before`、`evidence`），允许日程与截止独立并存；禁止与外层
+  `date` / `time_window` 混用。`before: true` 仅用于 `role: "due"` 的排他日期上界（保留
+  原日期，由程序减 1 天至前一日末），带钟点或越界钟点（超出 `00:00–23:59`）直接拒绝
+  供模型自纠。旧版外层 `date` + `time_window` 仅作兼容保留。
+- 默认 `intake.yaml` 将 `event.prep_steps`、`deliverable.scope`、`deliverable.due_date`、
+  `plan.deadline` 设为非必填且默认不追问；显式自定义配置中的 `required` / `ask_if_missing`
+  仍按用途生效（`due_date` 仅由 `role: "due"` 满足，缺失 `time_window` 与明确 `'tbd'`
+  严格区分，快选/跳过直接写回同一份 `times[]` 而不混入外层槽位）。
+- `single_card` 严格限 1 项并绑定显式 `project.existing_ref`（支持可见范围内唯一的精确
+  项目标题，冲突/不可见/无效引用拒绝）；多独立目标用 `standalone_list`，同一目标步骤放入
+  `checklist`，明确多阶段计划用 `tree`。未进入清单且非占位的明确 `prep_steps` 原样保留
+  在备注（去重、不触发闹钟）。
+
+**`propose_changes` 合并边界、身份绑定、冲突恢复与撤销粒度**：
+
+- 输入 Schema 严格 `.strict()` 并拒收空白清单项；本地自动绑定 `target_id` /
+  `expected_revision` / `expected_project_id` / `expected_refs`（不允许模型提供）。
+- **同轮写入与合并**：Skill 提示要求一次提交完整单份计划；执行器允许经 `mergeStagedPlans`
+  合并同轮多个互不冲突的 `propose_changes`（合并后仍须通过完整 `validateWritePlan` 校验），
+  而同轮多次 `submit_intake`、混用 `submit_intake` 与 `propose_changes`、互不兼容的计划
+  冲突（如双 `create_project`、未指定归属的合并改挂、同目标重复修改）、`ask_user` 混写入，
+  以及有效写混杂无效/未知工具，均整轮拒绝、零落盘（跨轮重试仍支持）。
+- **审批与 `smart` 例外**：CLI 确认与 Inbox 接受共用 `src/core/write-plan.ts`
+  （`db.transaction(...).immediate()` 原子校验范围、版本、依赖与环）。仅 `cli_write_mode = "smart"`
+  且交互 TTY 下，1–2 张纯新建卡片（无项目/更新/里程碑）可直接落盘，其余操作均需预览确认；
+  混合或多项更新以单条 `proposal_type: "write_plan"`（`schema_version: 1`）原子入箱。
+- **冲突恢复**：冲突时保留数据库最新卡片与待审提案。TUI Inbox 支持按 `R` 载入最新卡片与
+  提案对照后再按 `y` 应用；若 `#编号` 或 `@slug` 项目/阻塞目标已被撤销重建为新记录，须重新
+  选择或重新提交草稿。
+- **撤销粒度区分**：接受 Inbox 或拆解草稿支持整批撤销（`draft-batch.ts` 记录多目标快照与
+  新增依赖边，`slt undo` 仅撤销本批新增的边，不误删既有依赖）；直接 CLI 写入按记录的操作步
+  撤销，不保证所有多条直接写入均整批撤回。
 
 ---
 
@@ -300,10 +357,10 @@ export const ChecklistSplitSchema = z.object({
 
 `src/ai/skills.ts` 以静态编译的 TypeScript 模块按入口/能力组合中英文规则（零磁盘读取、零额外 LLM 路由调用、不按题目做正则分流），替代原先散落在多处且含硬编码示例的重复提示词：
 
-- **`read_query`（`slt ask` / 只读查询）**：仅注入事实核验、全局排序（`query_tasks(sort="priority")` 同级按 `#seq_id` 升序，仅在明示按截止排序时用 `priority_due`）与候选推荐规则；**绝不**注入建卡规则或 `submit_intake` / `propose_changes` / `ask_user` 等写工具说明。
-- **`capture_and_revise`（可写 `slt <text>` / `slt do`）**：按 `allowClarification` 开关切换澄清规则（非 TTY 与续轮/修订轮不指令调用 `ask_user`），与动态 `intake.yaml` 槽位说明拼装；无指定时区用本地 `YYYY-MM-DD` + 明确 `HH:mm`，明确 UTC/GMT 或固定偏移时保留原区日期与 `HH:mm UTC` / `HH:mm GMT±HH:mm` 由程序换算，模糊时段/时长留 `notes`，回执由程序生成。
+- **`read_query`（`slt ask` / 只读查询）**：仅注入事实核验、全局排序（`query_tasks(sort="priority")` 同级按 `#seq_id` 升序，仅在明示按截止排序时用 `priority_due`）与候选推荐规则，并按 `queryAccountingRule(lang, { terminalResults })` 仅在支持终态输出的入口说明 `result` 模式；**绝不**注入建卡规则或 `submit_intake` / `propose_changes` / `ask_user` 等写工具说明，且不加载 `intake.yaml`（损坏的录入配置不阻塞只读查询）。
+- **`capture_and_revise`（可写 `slt <text>` / `slt do`）**：按 `allowClarification` 开关切换澄清规则（非 TTY 与续轮/修订轮不指令调用 `ask_user`），启用 `captureItemCheckRule(lang, { itemTimes: true })` 并与动态 `intake.yaml` 槽位说明拼装；明确纯新建走 `submit_intake`（优先 `items[].times[]`）、修改或混合新建+修改仅交一份 `propose_changes`。无指定时区用本地 `YYYY-MM-DD` + 明确 `HH:mm`，明确 UTC/GMT 或固定偏移时保留原区日期与 `HH:mm UTC` / `HH:mm GMT±HH:mm` 由程序换算，模糊时段/时长留 `notes`，回执由程序生成。
 - **`decompose_ingest` / `checklist_split` / `daily_triage` / `report_polish`**：各自使用最小必要规则集合与安全边界，不暴露不可用工具。
-- **`composeIntakeMergePrompt`**：供澄清/修订 JSON 合并专用，复用共享排版/领域/时间规则且不提及任何工具名。
+- **`composeIntakeMergePrompt`**：供澄清/修订 JSON 合并专用，启用 `{ itemTimes: true }` 复用共享排版/领域/时间规则且不提及任何工具名。
 
 每次调用 AI 前，由 `src/ai/context.ts` 构造一份控制在 **~350–500 tokens** 的轻量工作区骨架注入 System Prompt（包含当前本机日期与时区，确保“下周三 / 明天”时间换算精准）：
 

@@ -1,0 +1,252 @@
+import { describe, expect, test } from "bun:test";
+import { workspaceScope } from "../../src/ai/scope.ts";
+import { ConfigSchema } from "../../src/config/schema.ts";
+import { openDatabase } from "../../src/core/db.ts";
+import { addChecklistItem } from "../../src/core/repos/checklists.ts";
+import { createNode } from "../../src/core/repos/nodes.ts";
+import { executeTaskQuery, formatTerminalQueryResult } from "../../src/core/services/query.ts";
+
+const config = ConfigSchema.parse({});
+const now = new Date(2026, 11, 26, 6, 0, 0);
+
+describe("core/services/query", () => {
+  test("exclude_project_ref keeps other projects and unassigned tasks, distinct from unassigned=true", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const nest = createNode(db, {
+        node_type: "project",
+        area_key: "life",
+        slug: "nest",
+        title: "Nest",
+      });
+      const cove = createNode(db, {
+        node_type: "project",
+        area_key: "life",
+        slug: "cove",
+        title: "Cove",
+      });
+      createNode(db, { node_type: "task", area_key: "life", parent_id: nest.id, title: "In nest" });
+      createNode(db, {
+        node_type: "task",
+        area_key: "life",
+        parent_id: cove.id,
+        title: "In cove",
+        defer_until: new Date(2027, 1, 1).toISOString(),
+      });
+      createNode(db, { node_type: "task", area_key: "life", title: "Loose" });
+
+      const scope = workspaceScope(db, config);
+      const excl = executeTaskQuery(
+        db,
+        {
+          exclude_project_ref: "@nest",
+          include_deferred: true,
+          limit: 1,
+          result: "count",
+        },
+        { now, areaKey: "life", scope },
+      );
+      expect(excl.total).toBe(2);
+      expect(formatTerminalQueryResult(excl, "count")).toBe("2");
+
+      const unassigned = executeTaskQuery(
+        db,
+        { unassigned: true, include_deferred: true, result: "count" },
+        { now, areaKey: "life", scope },
+      );
+      expect(unassigned.total).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("supports half-open time bounds, precise_time_only, same-day sentinel ordering, and has_open_steps", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const clock = createNode(db, {
+        node_type: "task",
+        area_key: "life",
+        title: "Clock 11:59",
+        scheduled_at: new Date(2026, 11, 27, 11, 59, 0, 0).toISOString(),
+      });
+      const lateClock = createNode(db, {
+        node_type: "task",
+        area_key: "life",
+        title: "Clock 23:59",
+        scheduled_at: new Date(2026, 11, 27, 23, 59, 0, 0).toISOString(),
+      });
+      const dayOnly = createNode(db, {
+        node_type: "task",
+        area_key: "life",
+        title: "Date only",
+        scheduled_at: new Date(2026, 11, 27, 23, 59, 59, 0).toISOString(),
+      });
+      createNode(db, {
+        node_type: "task",
+        area_key: "life",
+        title: "No date",
+      });
+      addChecklistItem(db, clock.id, "Open step", false);
+      addChecklistItem(db, lateClock.id, "Done step", true);
+
+      const scope = workspaceScope(db, config);
+      const beforeNoon = executeTaskQuery(
+        db,
+        {
+          time_field: "scheduled",
+          start: "2026-12-27",
+          before: "2026-12-27 12:00",
+          precise_time_only: true,
+          sort: "scheduled",
+          result: "ids",
+        },
+        { now, areaKey: "life", scope },
+      );
+      expect(formatTerminalQueryResult(beforeNoon, "ids")).toBe(`#${clock.seq_id}`);
+
+      const allDec27 = executeTaskQuery(
+        db,
+        {
+          time_field: "scheduled",
+          start: "2026-12-27",
+          before: "2026-12-28",
+          sort: "scheduled",
+          result: "id_time",
+        },
+        { now, areaKey: "life", scope },
+      );
+      expect(allDec27.items.map((t) => t.seq_id)).toEqual([
+        clock.seq_id,
+        lateClock.seq_id,
+        dayOnly.seq_id,
+      ]);
+      const idTimeText = formatTerminalQueryResult(allDec27, "id_time");
+      expect(idTimeText).toContain(`#${lateClock.seq_id} 2026-12-27 23:59`);
+      expect(idTimeText).toContain(`#${dayOnly.seq_id} 2026-12-27`);
+      expect(idTimeText).not.toContain("23:59:59");
+
+      const sortedWithNulls = executeTaskQuery(
+        db,
+        { sort: "scheduled", result: "ids" },
+        { now, areaKey: "life", scope },
+      );
+      expect(sortedWithNulls.items).toHaveLength(4);
+
+      const openSteps = executeTaskQuery(
+        db,
+        { has_open_steps: true, result: "ids" },
+        { now, areaKey: "life", scope },
+      );
+      expect(openSteps.items.map((t) => t.seq_id)).toEqual([clock.seq_id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rejects unknown projects, invalid dates, reversed ranges, missing time_field, and out-of-scope exclusions", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const priv = createNode(db, {
+        node_type: "project",
+        area_key: "oss",
+        slug: "hidden",
+        title: "Hidden",
+        privacy: "private",
+      });
+      const pub = createNode(db, {
+        node_type: "project",
+        area_key: "oss",
+        slug: "open",
+        title: "Open",
+        privacy: "public",
+      });
+      const cloudScope = workspaceScope(db, config, "oss", true);
+
+      expect(() =>
+        executeTaskQuery(
+          db,
+          { exclude_project_ref: `@${priv.slug}` },
+          { now, areaKey: "oss", scope: cloudScope },
+        ),
+      ).toThrow(/Project not found/);
+      expect(() =>
+        executeTaskQuery(
+          db,
+          { project_ref: `@${pub.slug}`, exclude_project_ref: `@${pub.slug}` },
+          { now, areaKey: "oss", scope: cloudScope },
+        ),
+      ).toThrow(/Conflicting filters/);
+      expect(() =>
+        executeTaskQuery(
+          db,
+          { project_ref: `@${pub.slug}`, unassigned: true },
+          { now, areaKey: "oss", scope: cloudScope },
+        ),
+      ).toThrow(/Conflicting filters/);
+      expect(() =>
+        executeTaskQuery(
+          db,
+          { time_field: "scheduled", start: "2026-12-27", before: "2026-02-30" },
+          { now, scope: cloudScope },
+        ),
+      ).toThrow(/Invalid before/);
+      expect(() =>
+        executeTaskQuery(
+          db,
+          { time_field: "scheduled", start: "2026-12-27", before: "2026-12-26" },
+          { now, scope: cloudScope },
+        ),
+      ).toThrow(/half-open time range/);
+      expect(() =>
+        executeTaskQuery(db, { before: "2026-12-27" }, { now, scope: cloudScope }),
+      ).toThrow(/time_field is required/);
+      expect(() => executeTaskQuery(db, { result: "id_time" }, { now, scope: cloudScope })).toThrow(
+        /time_field is required/,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  test("returns all matching terminal items past 100, localizes empty/list output, and treats relative day bounds as local midnight", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      for (let i = 1; i <= 110; i += 1) {
+        createNode(db, {
+          node_type: "task",
+          area_key: "life",
+          title: `Report ${i}`,
+          scheduled_at: i === 1 ? new Date(2026, 11, 27, 9, 0, 0, 0).toISOString() : null,
+        });
+      }
+      const scope = workspaceScope(db, config);
+      const allIds = executeTaskQuery(db, { result: "ids", sort: "newest" }, { now, scope });
+      expect(allIds.items).toHaveLength(110);
+
+      const empty = executeTaskQuery(db, { result: "ids" }, { now, areaKey: "oss", scope });
+      expect(formatTerminalQueryResult(empty, "ids", { lang: "zh" })).toBe("无匹配任务。");
+      expect(formatTerminalQueryResult(empty, "id_time", { lang: "en" })).toBe(
+        "No matching tasks.",
+      );
+
+      const zhList = formatTerminalQueryResult(
+        executeTaskQuery(db, { result: "list", limit: 2 }, { now, areaKey: "life", scope }),
+        "list",
+        { lang: "zh", formatArea: () => "生活", formatPriority: () => "中" },
+      );
+      expect(zhList).toContain("共 110 条");
+      expect(zhList).toContain("[生活 · 中]");
+      expect(zhList).not.toMatch(/Total|life|med/);
+
+      // `tomorrow` must map to local 00:00 (not 23:59:59 sentinel) so 09:00 tomorrow is included.
+      const fromTomorrow = executeTaskQuery(
+        db,
+        { time_field: "scheduled", start: "tomorrow", result: "count" },
+        { now, scope },
+      );
+      expect(fromTomorrow.total).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+});

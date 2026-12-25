@@ -72,7 +72,13 @@ export interface AiTuiRunners {
 export const defaultAiTuiRunners: AiTuiRunners = {
   async ask(db, config, question, opts) {
     const { runNaturalLanguageCli } = await import("../../ai/workflows.ts");
-    return (await runNaturalLanguageCli(db, config, question, { ...opts, readOnly: true })).text;
+    return (
+      await runNaturalLanguageCli(db, config, question, {
+        ...opts,
+        readOnly: true,
+        enableTerminalResults: true,
+      })
+    ).text;
   },
   async decompose(db, config, rawText, opts = {}) {
     const { runDecompose } = await import("../../ai/workflows.ts");
