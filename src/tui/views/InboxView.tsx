@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import type { SlatuiConfig } from "../../config/schema.ts";
 import type { InboxDraftRecord } from "../../core/repos/inbox.ts";
-import { DecomposeDraftSchema, UpdateTaskProposalSchema } from "../../core/schemas/draft.ts";
+import {
+  DecomposeDraftSchema,
+  normalizeDraftChecklistItem,
+  UpdateTaskProposalSchema,
+} from "../../core/schemas/draft.ts";
 import { DraftPreview } from "../components/DraftPreview.tsx";
 import { truncateDisplay } from "../state/board-model.ts";
 import { areaColor, areaShort, PALETTE, type ThemeSurfaces } from "../theme.ts";

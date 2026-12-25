@@ -1,12 +1,9 @@
-  view?: ViewId;
-  width: number;
-  height: number;
-  surfaces: ThemeSurfaces;
-  keymap: ResolvedKeymap;
+import { useState } from "react";
+import { formatKeyLabel, type ResolvedKeymap } from "../state/keymap.ts";
 import { PALETTE, type ThemeSurfaces } from "../theme.ts";
 
 export interface HelpOverlayProps {
-  view: string;
+  view?: string;
   width: number;
   height: number;
   surfaces: ThemeSurfaces;
@@ -106,19 +103,22 @@ export function HelpOverlay({ view, width, height, surfaces, keymap }: HelpOverl
         <input focused placeholder="Search all actions..." value={query} onInput={setQuery} />
         <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
           {rows
-            .filter(([k, d]) => !query.trim() || `${k} ${d}`.toLowerCase().includes(query.trim().toLowerCase()))
+            .filter(
+              ([k, d]) =>
+                !query.trim() || `${k} ${d}`.toLowerCase().includes(query.trim().toLowerCase()),
+            )
             .map(([keys, desc]) =>
-            desc === "" ? (
-              <text key={keys} fg={PALETTE.teal}>
-                {keys}
-              </text>
-            ) : (
-              <box key={keys} flexDirection="row" justifyContent="space-between" width="100%">
-                <text fg={PALETTE.yellow}>{keys.padEnd(20)}</text>
-                <text fg={PALETTE.text}>{desc}</text>
-              </box>
-            ),
-          )}
+              desc === "" ? (
+                <text key={keys} fg={PALETTE.teal}>
+                  {keys}
+                </text>
+              ) : (
+                <box key={keys} flexDirection="row" justifyContent="space-between" width="100%">
+                  <text fg={PALETTE.yellow}>{keys.padEnd(20)}</text>
+                  <text fg={PALETTE.text}>{desc}</text>
+                </box>
+              ),
+            )}
         </scrollbox>
       </box>
     </box>

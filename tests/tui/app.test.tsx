@@ -699,6 +699,7 @@ for (const width of [80, 100, 140]) {
       await setup.renderOnce();
       expect(setup.captureCharFrame()).toContain("a:add");
       expect(setup.captureCharFrame()).toContain("Add your first task");
+      expect(setup.captureCharFrame()).toContain("Ctrl+K");
       expect(setup.captureCharFrame()).toContain("Ctrl+R");
       await act(async () => setup.mockInput.pressKey("a"));
       await setup.renderOnce();
@@ -711,7 +712,8 @@ for (const width of [80, 100, 140]) {
       await act(async () => setup.mockInput.pressKey("?"));
       await act(async () => setup.mockInput.typeText("archive"));
       await setup.renderOnce();
-      expect(setup.captureCharFrame()).toContain("archive Done");
+      expect(setup.captureCharFrame()).toContain("archive-done");
+      expect(setup.captureCharFrame()).toContain("Archive completed tasks");
       expect(setup.captureCharFrame()).not.toContain("Fuzzy Jump");
     } finally {
       await setup.dispose();
@@ -744,7 +746,10 @@ test("112-column cards keep progress and priority readable in one line", async (
   );
   try {
     await setup.renderOnce();
-    expect(setup.captureCharFrame()).toMatch(/@paper27.*0\/3 +!H/);
+    const frame = setup.captureCharFrame();
+    expect(frame).toContain("@paper27");
+    expect(frame).toMatch(/核对消融表 +!H/);
+    expect(frame).toMatch(/\[exp\].*0\/3/);
   } finally {
     await setup.dispose();
     db.close();
@@ -767,7 +772,7 @@ for (const width of [80, 100, 140]) {
     try {
       await setup.renderOnce();
       for (let i = 0; i < 11; i++) {
-        await act(async () => setup.mockInput.pressKey("j"));
+        await act(async () => setup.mockInput.pressKey("k"));
         await setup.renderOnce();
       }
       const current = setup.captureCharFrame();
@@ -783,3 +788,84 @@ for (const width of [80, 100, 140]) {
     }
   });
 }
+
+for (const width of [80, 100, 140]) {
+  test(`board follows keyboard focus inside grouped project card at ${width}x24`, async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const proj = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "grp27",
+      title: "Grouped Project",
+    });
+    for (let i = 0; i < 24; i++) {
+      createNode(db, {
+        parent_id: proj.id,
+        area_key: "research",
+        node_type: "task",
+        title: `Task${i}`,
+      });
+    }
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={ConfigSchema.parse({})} onQuit={() => {}} />,
+      { width, height: 24 },
+    );
+    try {
+      await setup.renderOnce();
+      for (let i = 0; i < 23; i++) {
+        await act(async () => setup.mockInput.pressArrow("down"));
+        await setup.renderOnce();
+      }
+      expect(setup.captureCharFrame()).toContain("Task23");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+}
+
+test("100-column waiting and project cards omit low-priority tokens instead of clipping mid-token", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  const now = new Date();
+  const due4d = new Date(now.getTime() + 4 * 86_400_000).toISOString();
+  const waitingTask = createNode(db, {
+    area_key: "research",
+    node_type: "task",
+    kind: "exp",
+    priority: "high",
+    status: "waiting",
+    title: "核对消融表与定稿内容",
+    due_at: due4d,
+  });
+  addChecklistItem(db, waitingTask.id, "Step 1", true);
+  addChecklistItem(db, waitingTask.id, "Step 2", false);
+  const proj = createNode(db, {
+    area_key: "research",
+    node_type: "project",
+    slug: "atlas",
+    title: "星图论文",
+  });
+  createNode(db, {
+    parent_id: proj.id,
+    area_key: "research",
+    node_type: "task",
+    kind: "paper",
+    priority: "urgent",
+    title: "更新对照实验表格",
+    due_at: new Date(now.getTime() + 3 * 86_400_000).toISOString(),
+  });
+  const setup = await testRender(
+    <App db={db} dbPath=":memory:" config={ConfigSchema.parse({})} onQuit={() => {}} />,
+    { width: 100, height: 24 },
+  );
+  try {
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame();
+    expect(frame).not.toContain("wait:<…");
+    expect(frame).toContain("1/2");
+    expect(frame).not.toMatch(/· \d…/);
+  } finally {
+    await setup.dispose();
+    db.close();
+  }
+});

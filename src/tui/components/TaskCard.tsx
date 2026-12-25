@@ -60,7 +60,6 @@ export function TaskCard({
     card.status === "waiting" ? formatWaitingDuration(card.waiting_since, now) : "";
   // Subtract card's own border (2) + paddingLeft/Right (2) = 4 cols.
   const cardInnerWidth = Math.max(10, colInnerWidth - 4);
-  const available = Math.max(1, cardInnerWidth - Bun.stringWidth(prio.label) - 1);
 
   const borderColor = selected ? PALETTE.blue : surfaces.borderMuted;
   const bgColor = selected ? surfaces.selectedCardBg : surfaces.cardBg;
@@ -78,8 +77,6 @@ export function TaskCard({
   const checklistLabelCompact =
     card.checklist_total > 0 ? `${card.checklist_done}/${card.checklist_total}` : "";
 
-  const available = Math.max(1, cardInnerWidth - Bun.stringWidth(prio.label) - 1);
-  void available;
   const inheritedToken = inheritedDdl.text ? `◆ ${inheritedDdl.text}` : "";
   const inheritedWidth = inheritedToken ? Bun.stringWidth(inheritedToken) + 1 : 0;
 
@@ -148,6 +145,31 @@ export function TaskCard({
       timeText: ownCountdownOnly,
       includeWait: true,
       checklist: checklistLabelCompact,
+    }).join(" · "),
+    // Prefer complete short tokens over mid-token truncation like `wait:<…`.
+    buildMetaParts({
+      slug: null,
+      timeText: ownCountdownOnly,
+      includeWait: false,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+    buildMetaParts({
+      slug: null,
+      timeText: ownCountdownOnly,
+      includeWait: true,
+      checklist: "",
+    }).join(" · "),
+    buildMetaParts({
+      slug: null,
+      timeText: "",
+      includeWait: false,
+      checklist: checklistLabelCompact,
+    }).join(" · "),
+    buildMetaParts({
+      slug: null,
+      timeText: ownCountdownOnly,
+      includeWait: false,
+      checklist: "",
     }).join(" · "),
   ];
 

@@ -140,12 +140,27 @@ export function ProjectGroupCard({
                   `${cursor} ${statusInfo.icon} #${task.seq_id} ${task.title}`,
                   maxTitleWidth,
                 );
-                const metaLine = truncateDisplay(
-                  `  [${task.kind}]${badgeParts.length > 0 ? ` · ${badgeParts.join(" · ")}` : ""}`,
-                  Math.max(4, cardInnerWidth - 1),
-                );
+                const compactTime = ownTime.text.includes(" · ")
+                  ? (ownTime.text.split(" · ")[1] ?? ownTime.text)
+                  : ownTime.text;
+                const metaMaxWidth = Math.max(4, cardInnerWidth - 1);
+                const fullMeta = `  [${task.kind}]${badgeParts.length > 0 ? ` · ${badgeParts.join(" · ")}` : ""}`;
+                const compactParts = [`[${task.kind}]`];
+                if (compactTime) compactParts.push(compactTime);
+                if (waitingAge && !compactTime) compactParts.push(`wait:${waitingAge}`);
+                else if (task.checklist_total > 0 && !ownTime.text) {
+                  compactParts.push(`${task.checklist_done}/${task.checklist_total}`);
+                }
+                const compactMeta = `  ${compactParts.join(" · ")}`;
+                const metaLine =
+                  Bun.stringWidth(fullMeta) <= metaMaxWidth
+                    ? fullMeta
+                    : Bun.stringWidth(compactMeta) <= metaMaxWidth
+                      ? compactMeta
+                      : truncateDisplay(`  [${task.kind}]`, metaMaxWidth);
                 return (
                   <box
+                    id={task.id}
                     key={task.id}
                     flexDirection="column"
                     width="100%"
@@ -196,6 +211,7 @@ export function ProjectGroupCard({
 
               return (
                 <box
+                  id={task.id}
                   key={task.id}
                   flexDirection="row"
                   justifyContent="space-between"

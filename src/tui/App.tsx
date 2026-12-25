@@ -3069,6 +3069,8 @@ export function App({
           columns={columns}
           agenda={radarData.agenda}
           showSummary={height >= 22 && boardCards.length > 0}
+          addKeyLabel={formatKeyLabel(keymap.add)}
+          aiDraftKeyLabel={formatKeyLabel(keymap.ai_decompose)}
           isFirstBoard={
             scope.kind === "all" &&
             groupMode === "area" &&
@@ -3325,7 +3327,7 @@ export function App({
           }}
         />
       ) : null}
-            {overlay === "command_palette" ? (
+      {overlay === "command_palette" ? (
         <CommandPaletteOverlay
           query={paletteQuery}
           commands={filteredCommands}

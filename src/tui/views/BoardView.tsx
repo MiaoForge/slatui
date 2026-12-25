@@ -18,6 +18,8 @@ export interface BoardViewProps {
   isFirstBoard: boolean;
   agenda: RadarAgendaItem[];
   showSummary: boolean;
+  addKeyLabel?: string;
+  aiDraftKeyLabel?: string;
   captureOpen: boolean;
   captureText: string;
   captureTargetLabel: string;
@@ -38,6 +40,8 @@ export function BoardView({
   isFirstBoard,
   agenda,
   showSummary,
+  addKeyLabel = "a",
+  aiDraftKeyLabel = "Ctrl+K",
   captureText,
   captureTargetLabel,
   onCaptureInput,
@@ -82,8 +86,10 @@ export function BoardView({
           paddingLeft={1}
         >
           <text fg={PALETTE.blue}>Add your first task</text>
-          <text fg={PALETTE.text}>a Quick capture Write notes !high due:3d</text>
-          <text fg={PALETTE.subtext1}>i Draft with AI then Ctrl+R to ask about your board</text>
+          <text fg={PALETTE.text}>{`${addKeyLabel} Quick capture Write notes !high due:3d`}</text>
+          <text fg={PALETTE.subtext1}>
+            {`${aiDraftKeyLabel} Draft with AI then Ctrl+R to ask about your board`}
+          </text>
         </box>
       ) : null}
       {showSummary && !captureOpen ? (
@@ -208,7 +214,7 @@ export function BoardView({
                       selected={isColFocused && cardIdx === focusedRow && !captureOpen}
                       groupMode={groupMode}
                       layoutMode={layoutMode}
-                      colInnerWidth={Math.max(6, perColWidth - 4)}
+                      colInnerWidth={perColWidth}
                       config={config}
                       surfaces={surfaces}
                     />

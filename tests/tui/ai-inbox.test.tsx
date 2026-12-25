@@ -575,13 +575,13 @@ test("narrow Enter reviews first, v edits selection, undo restores draft, Ctrl+S
     expect(listBoardTasks(db).map((t) => t.title)).toEqual(["Secondx"]);
     await key("u");
     expect(getInboxDraftById(db, original.id)?.status).toBe("pending");
-    await key("i");
+    await key("k", { ctrl: true });
     await key("a");
     await key("return", { shift: true });
     await key("b");
     await key("s", { ctrl: true });
     expect(listInboxDrafts(db).map((d) => d.raw_text)).toContain("a\nb");
-    await key("i");
+    await key("k", { ctrl: true });
     await key("r", { ctrl: true });
     await key("a");
     await key("return");
