@@ -154,6 +154,19 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | Switch pane / browse, unwatch, bind, retarget, lock, ack, sync, triage |
 | Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | Navigate / accept / AI parse / area override / raw toggle / discard |
 
+### Review and AI shortcuts
+
+Press `a` for local capture. Use `?` to search actions across views. In the AI
+overlay (`i`), `Ctrl+R` toggles between a draft and a read-only question.
+`Tab` switches routes, `Shift+Enter` inserts a line, and `Ctrl+S` stores the raw
+material locally for later parsing with `p` in Inbox.
+
+In a draft preview, press `v` to select items with Space and edit the title
+(`e`), project (`p`), stage (`g`) or date (`d`). Press `s` to keep the selected
+items or Esc to cancel. Enter or `y` applies the preview. In narrow Inbox lists,
+Enter opens the preview first. Undo (`u`) restores an accepted draft to Inbox
+and rolls back its changes together. If affected records changed, undo stops.
+
 ## Configuration (`~/.config/slatui/config.toml`)
 
 You can configure `slatui` without editing TOML by hand using `slt config`:
@@ -243,6 +256,34 @@ trust = "cloud"
 model = "gemini-2.5-pro"
 api_key_env = "GEMINI_API_KEY"
 ```
+
+### Optional OMP Kimi K3.2 Flash profile
+
+Sign into Kimi Code in OMP. Check the exact selector and add a cloud profile.
+
+```sh
+omp models find k3.2-flash
+slt config ai add --preset omp-kimi
+slt config ai list
+slt ask "Which public OSS tasks are due?" --area oss --profile omp-kimi
+slt "Add a task to check CSV export in OSS tomorrow" --profile omp-kimi
+```
+
+The last two commands send the supplied text to Kimi Code (`kimi-code/k3.2-flash`).
+The preset stores the command `omp token kimi-code` and resolves it at runtime.
+The app runs its own board tools. Use only public text with this profile.
+Free text without a separate `--profile` flag still requires a private model.
+
+In a terminal, smart mode writes small, clear tasks directly. An inferred edit
+without a card number needs confirmation. Piped commands save drafts to Inbox.
+Use `slt ask` for read-only access. Set `SLATUI_TRACE_TOOLS=1` to see tool names
+on stderr without printing arguments or results.
+
+For natural-language capture, give a time for appointments. Vague windows such
+as “early Monday” stay in the notes. A date-only deadline ends at the end of
+the local day. Recurring tasks without a schedule or deadline repeat on
+completion. Weekdays in notes do not trigger reminders. Each command is
+independent, so include the card number or restate the task when following up.
 
 ## Desktop Integration (Arch / Hyprland)
 

@@ -147,6 +147,16 @@ bun run build:bin
 | Radar | `Tab` / `c` `w` `b` `R` `L` `x` `s` `t` | 切分区 / 浏览、取关、绑定、改投、锁定、确认、同步、Triage |
 | Inbox | `j` `k` / `y` `Enter` / `p` `e` `r` `d` | 移动 / 验收 / AI 解析 / 改 Area / 切原文 / 丢弃 |
 
+### 审阅草稿和使用 AI
+
+按 `a` 本地快录，按 `?` 搜索各视图操作。按 `i` 打开 AI 浮窗，`Ctrl+R` 在起草和只读提问
+之间切换，`Tab` 切换路由，`Shift+Enter` 换行。按 `Ctrl+S` 将原文保存在本地，稍后可到
+Inbox 按 `p` 使用私有模型解析。
+
+在草稿预览中按 `v`，用空格勾选条目，按 `e` 改标题、`p` 改项目、`g` 改阶段、`d` 改日期。
+按 `s` 只保留勾选项，或按 Esc 取消。预览中按 Enter 或 `y` 写入。窄屏 Inbox 列表中首次按
+Enter 打开预览。按 `u` 整批撤销并恢复已接受的 Inbox 草稿。相关记录有后续修改时会停止撤销。
+
 ## 配置管理（`~/.config/slatui/config.toml`）
 
 无需手写 TOML，可直接使用 `slt config` 管理配置与 AI Profile：
@@ -236,6 +246,31 @@ trust = "cloud"
 model = "gemini-2.5-pro"
 api_key_env = "GEMINI_API_KEY"
 ```
+
+### 可选云端模型 OMP Kimi K3.2 Flash
+
+在 OMP 登录 Kimi Code 后，先确认模型标识，再添加云端配置。
+
+```sh
+omp models find k3.2-flash
+slt config ai add --preset omp-kimi
+slt config ai list
+slt ask "哪些公开 OSS 任务即将到期？" --area oss --profile omp-kimi
+slt "帮我在开源那栏记一下明天复测 CSV 导出" --profile omp-kimi
+```
+
+最后两条命令会将输入内容发往 Kimi Code（`kimi-code/k3.2-flash`），请仅用公开文本。
+预设只保存取凭据的命令 `omp token kimi-code`，看板工具由 slt 自己调用。
+未单独传入 `--profile` 的自然语言输入仍走私有模型。
+
+在交互终端的 smart 模式下，少量明确任务可直接写入。修改已有卡片时，如果没有给出
+卡号，程序会先要求确认。管道输入先进入收件箱。只想查询时用 `slt ask`。
+设置 `SLATUI_TRACE_TOOLS=1` 可在标准错误中查看工具名，追踪信息不包含参数和结果。
+
+自然语言创建任务时，明确的预约时刻会写入日程。像“下周一一早”这样的模糊时段会保留在
+备注中。只给日期的截止时间按当地当天结束计算。未设置日程或截止的循环任务在完成后
+生成下一项，备注中的星期不会触发定时提醒。想查某张卡或补充上一条指令时，请带上
+卡号或完整事项，每次 `slt` 调用都是独立的。
 
 ## 桌面集成（Arch / Hyprland）
 
