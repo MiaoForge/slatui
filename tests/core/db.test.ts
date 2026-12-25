@@ -43,6 +43,10 @@ describe("core/db", () => {
 
       const fk = db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys;").get();
       expect(fk?.foreign_keys).toBe(1);
+      const timeout = db.query<{ timeout: number }, []>("PRAGMA busy_timeout;").get();
+      expect(timeout?.timeout).toBe(5000);
+      const journal = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
+      expect(journal?.journal_mode.toLowerCase()).toBe("memory");
     } finally {
       db.close();
     }
@@ -61,6 +65,12 @@ describe("core/db", () => {
           .query<{ journal_mode: string }, []>("PRAGMA journal_mode;")
           .get()?.journal_mode;
         expect(journal?.toLowerCase()).toBe("wal");
+        const timeout = dbA.query<{ timeout: number }, []>("PRAGMA busy_timeout;").get();
+        expect(timeout?.timeout).toBe(5000);
+        const sync = dbA.query<{ synchronous: number }, []>("PRAGMA synchronous;").get();
+        expect(sync?.synchronous).toBe(1); // NORMAL
+        const fk = dbA.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys;").get();
+        expect(fk?.foreign_keys).toBe(1);
 
         const vBefore = getDataVersion(dbA);
         const now = new Date().toISOString();

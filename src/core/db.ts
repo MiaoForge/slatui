@@ -17,12 +17,12 @@ export function openDatabase(options: OpenDatabaseOptions): Database {
 
   const db = new Database(dbPath, { create: true });
 
-  // Enable multi-process safety and referential integrity
+  // Set busy_timeout before WAL so concurrent writers don't trigger SQLITE_BUSY on open.
+  db.exec("PRAGMA busy_timeout = 5000;");
   if (dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
   }
-  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
 
   runMigrations(db);
