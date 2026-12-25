@@ -13,6 +13,17 @@ import {
 } from "../../core/repos/inbox.ts";
 
 export interface AiTuiRunners {
+  ask: (
+    db: Database,
+    config: SlatuiConfig,
+    question: string,
+    opts: {
+      areaKey?: string;
+      scopeNodeId?: string;
+      explicitRoute: ExplicitRouteChoice;
+      abortSignal: AbortSignal;
+    },
+  ) => Promise<string>;
   decompose: (
     db: Database,
     config: SlatuiConfig,
@@ -20,6 +31,7 @@ export interface AiTuiRunners {
     opts?: {
       explicitRoute?: ExplicitRouteChoice;
       areaKey?: string;
+      scopeNodeId?: string;
       abortSignal?: AbortSignal;
     },
   ) => Promise<DecomposeResult>;
@@ -58,12 +70,17 @@ export interface AiTuiRunners {
  * `ai` / `@ai-sdk/*` at TUI startup.
  */
 export const defaultAiTuiRunners: AiTuiRunners = {
+  async ask(db, config, question, opts) {
+    const { runNaturalLanguageCli } = await import("../../ai/workflows.ts");
+    return (await runNaturalLanguageCli(db, config, question, { ...opts, readOnly: true })).text;
+  },
   async decompose(db, config, rawText, opts = {}) {
     const { runDecompose } = await import("../../ai/workflows.ts");
     return runDecompose(db, config, rawText, {
       task: "decompose",
       explicitRoute: opts.explicitRoute,
       areaKey: opts.areaKey,
+      scopeNodeId: opts.scopeNodeId,
       abortSignal: opts.abortSignal,
     });
   },
@@ -77,7 +94,7 @@ export const defaultAiTuiRunners: AiTuiRunners = {
     try {
       const res = await runDecompose(db, config, draft.raw_text, {
         task: "ingest",
-        explicitRoute: opts.explicitRoute,
+        explicitRoute: opts.explicitRoute ?? "local",
         areaKey: draft.area_key ?? undefined,
         abortSignal: opts.abortSignal,
       });

@@ -1,10 +1,13 @@
+import type { Database } from "bun:sqlite";
 import type { SlatuiConfig } from "../../config/schema.ts";
 import type { InboxDraftRecord } from "../../core/repos/inbox.ts";
 import { DecomposeDraftSchema, UpdateTaskProposalSchema } from "../../core/schemas/draft.ts";
+import { DraftPreview } from "../components/DraftPreview.tsx";
 import { truncateDisplay } from "../state/board-model.ts";
 import { areaColor, areaShort, PALETTE, type ThemeSurfaces } from "../theme.ts";
 
 export interface InboxViewProps {
+  db: Database;
   drafts: InboxDraftRecord[];
   selectedIndex: number;
   width: number;
@@ -61,6 +64,7 @@ function draftTitlePreview(draft: InboxDraftRecord): string {
 }
 
 export function InboxView({
+  db,
   drafts,
   selectedIndex,
   width,
@@ -98,7 +102,17 @@ export function InboxView({
           <text fg={PALETTE.overlay0}>No pending drafts. Press i / Ctrl+K to decompose text.</text>
         </box>
       ) : (
-        <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+        <scrollbox
+          ref={(box) => {
+            const id = selected?.id;
+            if (id) box?.scrollChildIntoView(id);
+          }}
+          flexDirection="column"
+          flexGrow={1}
+          width="100%"
+          scrollY
+          gap={0}
+        >
           {drafts.map((draft, idx) => {
             const active = idx === selectedIndex;
             const st = parseStateBadge(draft.parse_state);
@@ -111,6 +125,7 @@ export function InboxView({
             return (
               <box
                 key={draft.id}
+                id={draft.id}
                 flexDirection="column"
                 width="100%"
                 backgroundColor={active ? surfaces.selectedCardBg : undefined}
@@ -235,72 +250,8 @@ export function InboxView({
     if (!dec.success) {
       return <text fg={PALETTE.red}>Invalid draft payload. Press p to re-parse.</text>;
     }
-    const payload = dec.data;
-    return (
-      <box flexDirection="column" gap={1}>
-        <text fg={PALETTE.lavender}>{truncateDisplay(`Summary: ${payload.summary}`, innerW)}</text>
-        {payload.create_project ? (
-          <text fg={PALETTE.peach}>
-            {truncateDisplay(
-              `+ Project: @${payload.create_project.slug} "${payload.create_project.title}" [${payload.create_project.area_key}]`,
-              innerW,
-            )}
-          </text>
-        ) : null}
-        <box flexDirection="column" gap={0}>
-          <text fg={PALETTE.teal}>{`Tasks (${payload.tasks.length}):`}</text>
-          {payload.tasks.length === 0 ? (
-            <text fg={PALETTE.overlay0}> (none)</text>
-          ) : (
-            payload.tasks.map((t, i) => {
-              const key = `${draft.id}:task:${i}`;
-              const meta = [
-                `[${areaShort(config, t.area_key)}]`,
-                t.target_project_ref ?? "",
-                t.kind,
-                t.priority,
-                t.due_at ? `due:${t.due_at}` : "",
-              ]
-                .filter(Boolean)
-                .join(" ");
-              return (
-                <box key={key} flexDirection="column">
-                  <text fg={PALETTE.text}>
-                    {truncateDisplay(`  • ${t.title}  ${meta}`, innerW)}
-                  </text>
-                  {t.checklist.map((step, j) => {
-                    const ckey = `${key}:c:${j}`;
-                    return (
-                      <text key={ckey} fg={PALETTE.subtext0}>
-                        {truncateDisplay(`      [ ] ${step}`, innerW)}
-                      </text>
-                    );
-                  })}
-                </box>
-              );
-            })
-          )}
-        </box>
-        {payload.milestones.length > 0 ? (
-          <box flexDirection="column">
-            <text fg={PALETTE.sky}>{`Milestones (${payload.milestones.length}):`}</text>
-            {payload.milestones.map((ms, i) => {
-              const key = `${draft.id}:ms:${i}`;
-              return (
-                <text key={key} fg={PALETTE.text}>
-                  {truncateDisplay(
-                    `  ◆ [${areaShort(config, ms.area_key)}] ${ms.venue} (${ms.phase}) ${ms.deadline_at}`,
-                    innerW,
-                  )}
-                </text>
-              );
-            })}
-          </box>
-        ) : null}
-      </box>
-    );
+    return <DraftPreview db={db} draft={dec.data} config={config} />;
   };
-
   const renderPreviewPane = () => {
     const innerW = Math.max(20, previewWidth - 4);
     const st = selected ? parseStateBadge(selected.parse_state) : null;

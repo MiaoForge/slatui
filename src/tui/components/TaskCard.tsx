@@ -42,7 +42,7 @@ export function TaskCard({
   const prio = priorityBadge(card.priority);
   const due = formatCountdown(card.due_at);
   const waitingAge = card.status === "waiting" ? formatWaitingDuration(card.waiting_since) : "";
-  const maxTitleWidth = Math.max(8, colInnerWidth - 10);
+  const available = Math.max(1, colInnerWidth - Bun.stringWidth(prio.label) - 1);
 
   const borderColor = selected ? PALETTE.blue : surfaces.borderMuted;
   const bgColor = selected ? surfaces.selectedCardBg : surfaces.cardBg;
@@ -68,9 +68,16 @@ export function TaskCard({
   } else if (due.text) {
     metaParts.push(due.text);
   }
-  if (checklistLabel) {
-    metaParts.push(checklistLabel);
-  }
+  // Keep the checklist count intact when the slug or kind is long.
+  const progress =
+    Bun.stringWidth(checklistLabel) < available
+      ? checklistLabel
+      : card.checklist_total
+        ? `${card.checklist_done}/${card.checklist_total}`
+        : "";
+  const detailsWidth = available - (progress ? Bun.stringWidth(progress) + 1 : 0);
+  const detailed = metaParts.join(" · ");
+  const label = Bun.stringWidth(detailed) <= detailsWidth ? detailed : metaParts.join(" ");
 
   const showThirdLine =
     layoutMode === "wide" &&
@@ -84,16 +91,14 @@ export function TaskCard({
   const titlePrefix = `${badgeText} #${card.seq_id} `;
   const titleText = truncateDisplay(
     card.title,
-    Math.max(6, colInnerWidth - Bun.stringWidth(titlePrefix) - 1),
+    Math.max(1, colInnerWidth - Bun.stringWidth(titlePrefix)),
   );
-  const metaLine = truncateDisplay(
-    metaParts.join(" · "),
-    Math.max(8, colInnerWidth - (prio.label ? 4 : 0) - 2),
-  );
-  const thirdLine = truncateDisplay(thirdParts.join(" · "), Math.max(8, maxTitleWidth + 8));
+  const metaLine = [truncateDisplay(label, detailsWidth), progress].filter(Boolean).join(" ");
+  const thirdLine = truncateDisplay(thirdParts.join(" · "), colInnerWidth);
 
   return (
     <box
+      id={card.id}
       flexDirection="column"
       width="100%"
       border

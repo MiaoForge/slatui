@@ -44,7 +44,16 @@ export function RadarView({
         paddingLeft={1}
         paddingRight={1}
       >
-        <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+        <scrollbox
+          ref={(box) => {
+            if (focused) box?.scrollChildIntoView(`milestones-${indices.milestones}`);
+          }}
+          flexDirection="column"
+          flexGrow={1}
+          width="100%"
+          scrollY
+          gap={0}
+        >
           {data.milestones.length === 0 ? (
             <text fg={PALETTE.overlay0}>(no upcoming hard deadlines)</text>
           ) : (
@@ -56,7 +65,13 @@ export function RadarView({
               const projTag = row.project_slug ? ` @${row.project_slug}` : "";
               const line = `${selected ? ">" : " "} [${aShort}] ${row.title}${projTag}: ${row.pipelineSummary}${lockTag}${leftLabel}`;
               return (
-                <box key={row.id} flexDirection="row" justifyContent="space-between" width="100%">
+                <box
+                  key={row.id}
+                  id={`milestones-${idx}`}
+                  flexDirection="row"
+                  justifyContent="space-between"
+                  width="100%"
+                >
                   <text
                     fg={selected ? PALETTE.blue : areaColor(config, row.area_key)}
                     bg={selected ? PALETTE.surface0 : undefined}
@@ -93,7 +108,16 @@ export function RadarView({
         paddingLeft={1}
         paddingRight={1}
       >
-        <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+        <scrollbox
+          ref={(box) => {
+            if (focused) box?.scrollChildIntoView(`watched-${indices.watched}`);
+          }}
+          flexDirection="column"
+          flexGrow={1}
+          width="100%"
+          scrollY
+          gap={0}
+        >
           {data.watched.length === 0 ? (
             <text fg={PALETTE.overlay0}>Press c to browse & watch conferences.</text>
           ) : (
@@ -115,7 +139,12 @@ export function RadarView({
                 cat && cat.round_key !== "main" ? ` (${cat.round_label || cat.round_key})` : "";
               const text = `${selected ? ">" : " "} ${item.watch.conf_key}${editionYear}${roundSuffix}${rank}${core}${bound}${updated}${tbd}`;
               return (
-                <box key={item.watch.conf_key} flexDirection="column" width="100%">
+                <box
+                  key={item.watch.conf_key}
+                  id={`watched-${idx}`}
+                  flexDirection="column"
+                  width="100%"
+                >
                   <box flexDirection="row" justifyContent="space-between" width="100%">
                     <text
                       fg={selected ? PALETTE.blue : PALETTE.text}
@@ -156,7 +185,16 @@ export function RadarView({
         paddingLeft={1}
         paddingRight={1}
       >
-        <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+        <scrollbox
+          ref={(box) => {
+            if (focused) box?.scrollChildIntoView(`agenda-${indices.agenda}`);
+          }}
+          flexDirection="column"
+          flexGrow={1}
+          width="100%"
+          scrollY
+          gap={0}
+        >
           {data.agenda.length === 0 ? (
             <text fg={PALETTE.overlay0}>(nothing due or scheduled in next 7d)</text>
           ) : (
@@ -176,6 +214,7 @@ export function RadarView({
               return (
                 <box
                   key={entry.task.id}
+                  id={`agenda-${idx}`}
                   flexDirection="row"
                   justifyContent="space-between"
                   width="100%"
@@ -206,6 +245,9 @@ export function RadarView({
       paddingRight={1}
       gap={0}
     >
+      <text
+        fg={PALETTE.teal}
+      >{`Today: ${data.agenda.filter((i) => i.bucket === "TODAY").length} · Overdue: ${data.agenda.filter((i) => i.bucket === "OVERDUE").length} · t:AI plan`}</text>
       {isWide ? (
         <>
           <box flexGrow={1} flexBasis={0} width="100%">

@@ -2,6 +2,7 @@ import type { SlatuiConfig } from "../../config/schema.ts";
 import type { BoardGroupMode, BoardLayoutMode } from "../../core/types.ts";
 import { TaskCard } from "../components/TaskCard.tsx";
 import { type BoardColumn, getVisibleColumnWindow, truncateDisplay } from "../state/board-model.ts";
+import type { RadarAgendaItem } from "../state/radar-model.ts";
 import { PALETTE, type ThemeSurfaces } from "../theme.ts";
 
 export interface BoardViewProps {
@@ -13,6 +14,9 @@ export interface BoardViewProps {
   width: number;
   config: SlatuiConfig;
   surfaces: ThemeSurfaces;
+  isFirstBoard: boolean;
+  agenda: RadarAgendaItem[];
+  showSummary: boolean;
   captureOpen: boolean;
   captureText: string;
   captureTargetLabel: string;
@@ -30,6 +34,9 @@ export function BoardView({
   config,
   surfaces,
   captureOpen,
+  isFirstBoard,
+  agenda,
+  showSummary,
   captureText,
   captureTargetLabel,
   onCaptureInput,
@@ -43,10 +50,16 @@ export function BoardView({
       ? (windowInfo.hiddenLeft > 0 ? 4 : 0) + (windowInfo.hiddenRight > 0 ? 4 : 0)
       : 0;
   const usableWidth = Math.max(24, width - sideRailCols - 2);
-  const perColWidth = Math.max(
-    18,
-    Math.floor(usableWidth / Math.max(1, visibleColumns.length)) - 2,
-  );
+  // Deduct inter-column gaps, then each column's border and horizontal padding.
+  const count = Math.max(1, visibleColumns.length);
+  const perColWidth = Math.max(8, Math.floor((usableWidth - count + 1) / count) - 4);
+  const intro = isFirstBoard && !captureOpen;
+  const visibleTasks = columns.flatMap((col) => col.cards).filter((c) => c.status !== "done");
+  const visibleIds = new Set(visibleTasks.map((t) => t.id));
+  const events = agenda.filter((event) => visibleIds.has(event.task.id));
+  const overdue = events.filter((e) => e.bucket === "OVERDUE").length;
+  const today = events.filter((e) => e.bucket === "TODAY").length;
+  const waiting = visibleTasks.filter((t) => t.status === "waiting").length;
 
   return (
     <box
@@ -57,6 +70,28 @@ export function BoardView({
       paddingLeft={1}
       paddingRight={1}
     >
+      {intro ? (
+        <box
+          flexDirection="column"
+          height={3}
+          flexShrink={0}
+          marginTop={1}
+          marginBottom={1}
+          paddingLeft={1}
+        >
+          <text fg={PALETTE.blue}>Add your first task</text>
+          <text fg={PALETTE.text}>a Quick capture Write notes !high due:3d</text>
+          <text fg={PALETTE.subtext1}>i Draft with AI then Ctrl+R to ask about your board</text>
+        </box>
+      ) : null}
+      {showSummary && !captureOpen ? (
+        <box flexDirection="row" height={1} flexShrink={0} paddingLeft={1} gap={2}>
+          <text fg={PALETTE.blue}>Today {today}</text>
+          <text fg={overdue ? PALETTE.red : PALETTE.overlay1}>Overdue {overdue}</text>
+          <text fg={PALETTE.subtext1}>Waiting {waiting}</text>
+          <text fg={PALETTE.overlay1}>Active {visibleTasks.length}</text>
+        </box>
+      ) : null}
       {layoutMode === "narrow" ? (
         <box flexDirection="row" gap={1} height={1} width="100%">
           {columns.map((col, idx) => {
@@ -119,9 +154,21 @@ export function BoardView({
                 </text>
               </box>
 
-              <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+              <scrollbox
+                ref={(box) => {
+                  const id = isColFocused ? col.cards[focusedRow]?.id : undefined;
+                  if (id) box?.scrollChildIntoView(id);
+                }}
+                flexDirection="column"
+                flexGrow={1}
+                width="100%"
+                scrollY
+                gap={0}
+              >
                 {col.cards.length === 0 ? (
-                  <text fg={PALETTE.overlay0}>(empty)</text>
+                  intro ? null : (
+                    <text fg={PALETTE.overlay0}>No visible tasks</text>
+                  )
                 ) : (
                   col.cards.map((card, cardIdx) => (
                     <TaskCard
@@ -130,7 +177,7 @@ export function BoardView({
                       selected={isColFocused && cardIdx === focusedRow && !captureOpen}
                       groupMode={groupMode}
                       layoutMode={layoutMode}
-                      colInnerWidth={perColWidth}
+                      colInnerWidth={Math.max(6, perColWidth - 4)}
                       config={config}
                       surfaces={surfaces}
                     />
@@ -179,7 +226,7 @@ export function BoardView({
           <input
             focused
             value={captureText}
-            placeholder="e.g. Fix ablation table #exp @cvpr27 !high due:3d"
+            placeholder="e.g. Write notes !high due:3d"
             backgroundColor={surfaces.inputBg}
             textColor={PALETTE.text}
             onInput={onCaptureInput}

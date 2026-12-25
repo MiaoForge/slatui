@@ -65,6 +65,8 @@ describe("tui/App headless rendering & interactions", () => {
     expect(wideFrame).toContain("Life");
     expect(wideFrame).toContain("wide");
     expect(wideFrame).toContain("Run ablation");
+    expect(wideFrame).toContain("Active 2");
+    expect(wideFrame).toContain("Overdue 0");
     await wide.dispose();
 
     const medium = await testRender(
@@ -378,3 +380,99 @@ describe("tui/App headless rendering & interactions", () => {
     }
   });
 });
+
+for (const width of [80, 100, 140]) {
+  test(`first capture and searchable help at ${width}x24`, async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={ConfigSchema.parse({})} onQuit={() => {}} />,
+      { width, height: 24 },
+    );
+    try {
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain("a:add");
+      expect(setup.captureCharFrame()).toContain("Add your first task");
+      expect(setup.captureCharFrame()).toContain("Ctrl+R");
+      await act(async () => setup.mockInput.pressKey("a"));
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).not.toContain("@cvpr27");
+      await act(async () => setup.mockInput.typeText("Write notes"));
+      await act(async () => setup.mockInput.pressEnter());
+      await setup.renderOnce();
+      expect(listBoardTasks(db)[0]?.title).toBe("Write notes");
+      expect(setup.captureCharFrame()).not.toContain("Add your first task");
+      await act(async () => setup.mockInput.pressKey("?"));
+      await act(async () => setup.mockInput.typeText("archive"));
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain("archive Done");
+      expect(setup.captureCharFrame()).not.toContain("Fuzzy Jump");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+}
+
+test("112-column cards keep progress and priority readable in one line", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  const project = createNode(db, {
+    area_key: "research",
+    node_type: "project",
+    slug: "paper27",
+    title: "Paper",
+  });
+  const task = createNode(db, {
+    parent_id: project.id,
+    area_key: "research",
+    node_type: "task",
+    kind: "exp",
+    title: "核对消融表",
+    priority: "high",
+    due_at: new Date(Date.now() + 6 * 3600_000).toISOString(),
+  });
+  for (const title of ["First", "Second", "Third"]) addChecklistItem(db, task.id, title);
+  const setup = await testRender(
+    <App db={db} dbPath=":memory:" config={ConfigSchema.parse({})} onQuit={() => {}} />,
+    { width: 112, height: 24 },
+  );
+  try {
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).toMatch(/@paper27.*0\/3 +!H/);
+  } finally {
+    await setup.dispose();
+    db.close();
+  }
+});
+
+for (const width of [80, 100, 140]) {
+  test(`board follows keyboard focus with long CJK titles at ${width}x24`, async () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    for (let i = 0; i < 12; i++)
+      createNode(db, {
+        node_type: "task",
+        title: `条目${i} 跨页面长任务标题与中文显示宽度测试`,
+        area_key: "research",
+      });
+    const setup = await testRender(
+      <App db={db} dbPath=":memory:" config={ConfigSchema.parse({})} onQuit={() => {}} />,
+      { width, height: 24 },
+    );
+    try {
+      await setup.renderOnce();
+      for (let i = 0; i < 11; i++) {
+        await act(async () => setup.mockInput.pressKey("j"));
+        await setup.renderOnce();
+      }
+      const current = setup.captureCharFrame();
+      expect(current).toContain("条目11");
+      await act(async () => setup.mockInput.pressKey("2"));
+      await setup.renderOnce();
+      await act(async () => setup.mockInput.pressKey("1"));
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain("条目11");
+    } finally {
+      await setup.dispose();
+      db.close();
+    }
+  });
+}

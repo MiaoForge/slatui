@@ -23,7 +23,10 @@ export function BottomBar({
   layoutMode,
   surfaces,
 }: BottomBarProps) {
-  const statusText = `DB:WAL  AI:${defaultPrivacy.toUpperCase()}  ${width}x${height} ${layoutMode}`;
+  const statusText =
+    width < 115
+      ? layoutMode
+      : `DB:WAL  AI:${defaultPrivacy.toUpperCase()}  ${width}x${height} ${layoutMode}`;
   const maxLeft = Math.max(12, width - Bun.stringWidth(statusText) - 5);
   const leftText = truncateDisplay(toast ?? hints, maxLeft);
 

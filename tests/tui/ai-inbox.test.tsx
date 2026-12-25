@@ -61,6 +61,9 @@ function sampleDraft(summary: string, taskTitle: string, areaKey = "research"): 
 
 function makeMockRunners(overrides: Partial<AiTuiRunners> = {}): AiTuiRunners {
   return {
+    async ask() {
+      return "Read-only result";
+    },
     async decompose(_db, _config, rawText, opts) {
       return {
         draft: sampleDraft(`Parsed: ${rawText}`, "Decomposed task", opts?.areaKey ?? "research"),
@@ -419,6 +422,9 @@ describe("tui/AI & Inbox headless interactions", () => {
           "Prepare script",
           "Run benchmark",
         ]);
+        await step(() => setup.mockInput.pressKey("u"));
+        expect(listChecklists(db, firstCard.id)).toHaveLength(0);
+        expect(getNodeById(db, firstCard.id)?.title).toBe("Other card");
       }
 
       // Radar -> t (Triage) -> r (refresh) -> Enter (jump to Target triage task)
@@ -523,4 +529,66 @@ describe("tui/AI & Inbox headless interactions", () => {
       db.close();
     }
   });
+});
+
+test("narrow Enter reviews first, v edits selection, undo restores draft, Ctrl+S saves multiline input offline", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  const payload = sampleDraft("Review", "First");
+  payload.tasks.push(...sampleDraft("Review", "Second").tasks);
+  const original = createInboxDraft(db, {
+    source: "manual",
+    parse_state: "parsed",
+    raw_text: "original",
+    parsed_payload: payload,
+  });
+  const setup = await testRender(
+    <App
+      db={db}
+      dbPath=":memory:"
+      config={ConfigSchema.parse({})}
+      aiRunners={makeMockRunners()}
+      onQuit={() => {}}
+    />,
+    { width: 80, height: 24, kittyKeyboard: true },
+  );
+  const key = async (name: string, mods = {}) => {
+    await act(async () =>
+      name === "return" ? setup.mockInput.pressEnter(mods) : setup.mockInput.pressKey(name, mods),
+    );
+    await setup.renderOnce();
+  };
+  try {
+    await key("4");
+    await key("return");
+    expect(getInboxDraftById(db, original.id)?.status).toBe("pending");
+    expect(setup.captureCharFrame()).toContain("First");
+    await key("v");
+    await key(" ");
+    await key("j");
+    await key("e");
+    await key("x");
+    await key("return");
+    await key("s");
+    await key("return");
+    expect(listBoardTasks(db).map((t) => t.title)).toEqual(["Secondx"]);
+    await key("u");
+    expect(getInboxDraftById(db, original.id)?.status).toBe("pending");
+    await key("i");
+    await key("a");
+    await key("return", { shift: true });
+    await key("b");
+    await key("s", { ctrl: true });
+    expect(listInboxDrafts(db).map((d) => d.raw_text)).toContain("a\nb");
+    await key("i");
+    await key("r", { ctrl: true });
+    await key("a");
+    await key("return");
+    await flushMicrotasks();
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).toContain("Read-only result");
+    expect(listBoardTasks(db)).toHaveLength(0);
+  } finally {
+    await setup.dispose();
+    db.close();
+  }
 });

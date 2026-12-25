@@ -245,7 +245,17 @@ export function TreeView({
           paddingLeft={1}
           paddingRight={1}
         >
-          <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={0}>
+          <scrollbox
+            ref={(box) => {
+              const id = rows[selectedIndex]?.id;
+              if (id) box?.scrollChildIntoView(id);
+            }}
+            flexDirection="column"
+            flexGrow={1}
+            width="100%"
+            scrollY
+            gap={0}
+          >
             {rows.length === 0 ? (
               <text fg={PALETTE.overlay0}>(empty workspace)</text>
             ) : (
@@ -289,6 +299,7 @@ export function TreeView({
                 return (
                   <text
                     key={row.id}
+                    id={row.id}
                     fg={isSelected ? PALETTE.blue : fg}
                     bg={isSelected ? PALETTE.surface0 : undefined}
                   >

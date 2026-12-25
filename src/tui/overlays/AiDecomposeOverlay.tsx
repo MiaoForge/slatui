@@ -1,11 +1,21 @@
+import type { Database } from "bun:sqlite";
+import type { TextareaRenderable } from "@opentui/core";
+import { useRef } from "react";
+import { resolveAiRoute } from "../../ai/route.ts";
 import type { SlatuiConfig } from "../../config/schema.ts";
 import type { DecomposeDraft } from "../../core/schemas/draft.ts";
+import { DraftPreview } from "../components/DraftPreview.tsx";
 import { truncateDisplay } from "../state/board-model.ts";
-import { areaShort, PALETTE, type ThemeSurfaces } from "../theme.ts";
+import { PALETTE, type ThemeSurfaces } from "../theme.ts";
 
-export type AiDecomposePhase = "input" | "loading" | "error" | "preview";
+export type AiDecomposePhase = "input" | "loading" | "error" | "preview" | "answer";
 
 export interface AiDecomposeOverlayProps {
+  asking: boolean;
+  answer: string | null;
+  scopeLabel: string;
+  db: Database;
+  areaKey?: string;
   phase: AiDecomposePhase;
   routeMode: "local" | "cloud";
   inputText: string;
@@ -22,6 +32,11 @@ export interface AiDecomposeOverlayProps {
 }
 
 export function AiDecomposeOverlay({
+  asking,
+  answer,
+  scopeLabel,
+  db,
+  areaKey,
   phase,
   routeMode,
   inputText,
@@ -36,6 +51,20 @@ export function AiDecomposeOverlay({
   onInputChange,
   onInputSubmit,
 }: AiDecomposeOverlayProps) {
+  const editor = useRef<TextareaRenderable>(null);
+  let model = routeLabel;
+  if (phase !== "preview") {
+    try {
+      const route = resolveAiRoute(config, {
+        task: asking ? "cli_nl" : "decompose",
+        areaKey,
+        explicitRoute: routeMode,
+      });
+      model = `${route.profileName} / ${route.profile.model}`;
+    } catch {
+      model = "unconfigured · slt doctor --ai";
+    }
+  }
   const modalWidth = Math.max(46, Math.min(90, width - 6));
   const maxHeight = Math.max(12, height - 4);
   const innerW = modalWidth - 4;
@@ -62,13 +91,13 @@ export function AiDecomposeOverlay({
         borderStyle="rounded"
         borderColor={phase === "error" ? PALETTE.red : routeColor}
         backgroundColor={surfaces.overlayBg}
-        title={` AI Decompose ${routeBadge} `}
+        title={` ${asking ? "Ask · read only" : "AI Decompose"} ${routeBadge} `}
         padding={1}
         gap={1}
       >
         <text fg={routeColor}>
           {truncateDisplay(
-            `Route: ${routeBadge}${routeLabel ? ` (${routeLabel})` : ""}  ·  Tab: switch local/cloud`,
+            `${routeBadge} ${routeMode === "cloud" && scopeLabel === "All" ? "Public areas" : scopeLabel} · ${model ?? "loading"}`,
             innerW,
           )}
         </text>
@@ -76,34 +105,57 @@ export function AiDecomposeOverlay({
         {phase === "input" ? (
           <box flexDirection="column" gap={1}>
             <box
-              height={3}
+              height={5}
               border
               borderStyle="rounded"
               borderColor={PALETTE.green}
-              title=" Paste task notes / email / idea (Enter decompose · Esc close) "
+              title={asking ? " Ask a question · no writes " : " Paste task notes / email / idea "}
               paddingLeft={1}
               paddingRight={1}
               justifyContent="center"
             >
-              <input
+              <textarea
+                ref={editor}
                 focused
-                value={inputText}
-                placeholder="e.g. Prepare CVPR rebuttal experiments and email coauthors by Friday"
+                initialValue={inputText}
+                keyBindings={[
+                  { name: "return", action: "submit" },
+                  { name: "return", shift: true, action: "newline" },
+                ]}
+                placeholder={
+                  asking
+                    ? "What is due this week?"
+                    : "Prepare experiments and email coauthors by Friday"
+                }
                 backgroundColor={surfaces.inputBg}
                 textColor={PALETTE.text}
-                onInput={onInputChange}
-                onSubmit={onInputSubmit}
+                onContentChange={() => {
+                  if (editor.current) onInputChange(editor.current.plainText);
+                }}
+                onSubmit={() => onInputSubmit(editor.current?.plainText ?? inputText)}
               />
             </box>
             <text fg={PALETTE.overlay1}>
-              {truncateDisplay("Enter:decompose  Tab:local/cloud  Esc:close", innerW)}
+              {truncateDisplay(
+                asking
+                  ? "Enter:ask Ctrl+R:draft Tab:route Esc:close"
+                  : "Enter:decompose Ctrl+R:ask Shift+Enter:line Tab:route Ctrl+S:save raw",
+                innerW,
+              )}
             </text>
           </box>
         ) : null}
 
+        {phase === "answer" ? (
+          <scrollbox flexGrow={1} scrollY>
+            <text fg={PALETTE.text}>{answer}</text>
+          </scrollbox>
+        ) : null}
         {phase === "loading" ? (
           <box flexDirection="column" gap={1}>
-            <text fg={PALETTE.yellow}>Decomposing with AI...</text>
+            <text fg={PALETTE.yellow}>
+              {asking ? "Reading tasks..." : "Decomposing with AI..."}
+            </text>
             <text fg={PALETTE.subtext0}>
               {routeMode === "local"
                 ? "Local lazy-loaded models may take longer on cold start."
@@ -135,61 +187,7 @@ export function AiDecomposeOverlay({
         {phase === "preview" && draft ? (
           <>
             <scrollbox flexDirection="column" flexGrow={1} width="100%" scrollY gap={1}>
-              <text fg={PALETTE.lavender}>
-                {truncateDisplay(`Summary: ${draft.summary}`, innerW)}
-              </text>
-              {draft.create_project ? (
-                <text fg={PALETTE.peach}>
-                  {truncateDisplay(
-                    `+ Project: @${draft.create_project.slug} "${draft.create_project.title}" [${draft.create_project.area_key}]`,
-                    innerW,
-                  )}
-                </text>
-              ) : null}
-              <box flexDirection="column">
-                <text fg={PALETTE.teal}>{`Tasks (${draft.tasks.length}):`}</text>
-                {draft.tasks.length === 0 ? (
-                  <text fg={PALETTE.overlay0}> (none)</text>
-                ) : (
-                  draft.tasks.map((t, idx) => {
-                    const key = `dec-t-${idx}-${t.title}`;
-                    return (
-                      <box key={key} flexDirection="column">
-                        <text fg={PALETTE.text}>
-                          {truncateDisplay(
-                            `  • [${areaShort(config, t.area_key)}] ${t.title} (${t.kind}/${t.priority})`,
-                            innerW,
-                          )}
-                        </text>
-                        {t.checklist.map((step, j) => {
-                          const ckey = `${key}-c-${j}`;
-                          return (
-                            <text key={ckey} fg={PALETTE.subtext0}>
-                              {truncateDisplay(`      [ ] ${step}`, innerW)}
-                            </text>
-                          );
-                        })}
-                      </box>
-                    );
-                  })
-                )}
-              </box>
-              {draft.milestones.length > 0 ? (
-                <box flexDirection="column">
-                  <text fg={PALETTE.sky}>{`Milestones (${draft.milestones.length}):`}</text>
-                  {draft.milestones.map((ms, idx) => {
-                    const key = `dec-m-${idx}-${ms.venue}`;
-                    return (
-                      <text key={key} fg={PALETTE.text}>
-                        {truncateDisplay(
-                          `  ◆ [${areaShort(config, ms.area_key)}] ${ms.venue} (${ms.phase}) ${ms.deadline_at}`,
-                          innerW,
-                        )}
-                      </text>
-                    );
-                  })}
-                </box>
-              ) : null}
+              <DraftPreview db={db} draft={draft} config={config} />
             </scrollbox>
             <text fg={PALETTE.overlay1}>
               {truncateDisplay("Enter/y:apply to Board  Ctrl+I/s:save to Inbox  Esc:edit", innerW)}

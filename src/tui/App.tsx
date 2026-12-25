@@ -14,11 +14,14 @@ import {
   unwatchConference,
   watchConference,
 } from "../core/repos/conferences.ts";
+import { beginDraftBatch } from "../core/repos/draft-batch.ts";
 import {
   acceptInboxDraft,
   applyDecomposeDraft,
   createInboxDraft,
   discardInboxDraft,
+  getInboxDraftById,
+  type InboxDraftRecord,
   listInboxDrafts,
   updateInboxDraft,
 } from "../core/repos/inbox.ts";
@@ -62,6 +65,7 @@ import {
   DetailOverlay,
   type DetailSplitState,
 } from "./overlays/DetailOverlay.tsx";
+import { DraftEditOverlay } from "./overlays/DraftEditOverlay.tsx";
 import { type FuzzyJumpEntry, FuzzyJumpOverlay } from "./overlays/FuzzyJumpOverlay.tsx";
 import { HelpOverlay } from "./overlays/HelpOverlay.tsx";
 import { type ProjectBindOption, ProjectBindOverlay } from "./overlays/ProjectBindOverlay.tsx";
@@ -211,6 +215,12 @@ export function App({
   const [inboxEditAreaOpen, setInboxEditAreaOpen] = useState(false);
   const [inboxEditAreaText, setInboxEditAreaText] = useState("");
 
+  const [editingDraft, setEditingDraft] = useState<{
+    draft: DecomposeDraft;
+    source?: InboxDraftRecord;
+  } | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [answer, setAnswer] = useState<string | null>(null);
   const [decomposePhase, setDecomposePhase] = useState<AiDecomposePhase>("input");
   const [decomposeRouteMode, setDecomposeRouteMode] = useState<"local" | "cloud">("local");
   const [decomposeText, setDecomposeText] = useState("");
@@ -616,7 +626,7 @@ export function App({
         }
         closeCapture();
         bump();
-        showToast(`Added #${created.seq_id} ${created.title}`);
+        showToast(`Added #${created.seq_id} · Enter:details · Space:move · u:undo`);
       } catch (error) {
         showToast(error instanceof Error ? error.message : String(error), "error");
       }
@@ -1006,6 +1016,8 @@ export function App({
     decomposeAbortRef.current?.abort();
     decomposeAbortRef.current = null;
     setDecomposePhase("input");
+    setAsking(false);
+    setAnswer(null);
     setDecomposeRouteMode("local");
     setDecomposeText("");
     setDecomposeDraft(null);
@@ -1033,11 +1045,26 @@ export function App({
 
       try {
         const areaHint = scope.kind === "area" || scope.kind === "node" ? scope.areaKey : undefined;
-        const res = await aiRunners.decompose(db, config, trimmed, {
+        if (
+          mode === "cloud" &&
+          scope.kind === "node" &&
+          getNodeById(db, scope.nodeId)?.privacy !== "public"
+        )
+          throw new Error("Private scope requires local AI");
+        const opts = {
           explicitRoute: mode,
           areaKey: areaHint,
+          scopeNodeId: scope.kind === "node" ? scope.nodeId : undefined,
           abortSignal: controller.signal,
-        });
+        };
+        if (asking) {
+          const text = await aiRunners.ask(db, config, trimmed, opts);
+          if (controller.signal.aborted || !mountedRef.current) return;
+          setAnswer(text);
+          setDecomposePhase("answer");
+          return;
+        }
+        const res = await aiRunners.decompose(db, config, trimmed, opts);
         if (controller.signal.aborted || !mountedRef.current) return;
         setDecomposeDraft(res.draft);
         setDecomposeRouteLabel(`${res.route.profileName} · ${res.route.profile.model}`);
@@ -1056,7 +1083,7 @@ export function App({
         }
       }
     },
-    [aiRunners, config, db, decomposeRouteMode, scope, showToast],
+    [aiRunners, asking, config, db, decomposeRouteMode, scope, showToast],
   );
 
   const applyDecomposeToBoard = useCallback(() => {
@@ -1284,10 +1311,40 @@ export function App({
       return;
     }
 
+    if (editingDraft) return;
     const ch = getPlainChar(key);
 
     // 1. Overlays own keyboard input.
     if (overlay === "ai_decompose") {
+      if (decomposePhase === "input" && key.ctrl && key.name === "r") {
+        setAsking((v) => !v);
+        return;
+      }
+      if (decomposePhase === "answer") {
+        if (key.name === "escape") setDecomposePhase("input");
+        return;
+      }
+      if (
+        key.ctrl &&
+        key.name === "s" &&
+        (decomposePhase === "input" || decomposePhase === "error")
+      ) {
+        if (!decomposeText.trim()) {
+          showToast("Enter material to save", "error");
+          return;
+        }
+        createInboxDraft(db, {
+          source: "manual",
+          area_key: scope.kind === "all" ? null : scope.areaKey,
+          route_used: "private",
+          parse_state: "unparsed",
+          raw_text: decomposeText,
+        });
+        setOverlay(null);
+        bump();
+        showToast("Saved locally · 4:Inbox · p:parse");
+        return;
+      }
       if (key.name === "escape") {
         if (decomposePhase === "loading") {
           decomposeAbortRef.current?.abort();
@@ -1316,6 +1373,10 @@ export function App({
         return;
       }
       if (decomposePhase === "preview") {
+        if (ch === "v" && decomposeDraft) {
+          setEditingDraft({ draft: decomposeDraft });
+          return;
+        }
         if (key.name === "return" || key.name === "enter" || ch === "y") {
           applyDecomposeToBoard();
           return;
@@ -1523,10 +1584,12 @@ export function App({
         }
         if ((key.name === "return" || key.name === "enter" || ch === "y") && detailData) {
           db.transaction(() => {
+            const finish = beginDraftBatch(db, null, detailData.node.id);
             for (const itemTitle of detailSplitState.items) {
               const trimmed = itemTitle.trim();
               if (trimmed) addChecklistItem(db, detailData.node.id, trimmed);
             }
+            finish();
           })();
           const count = detailSplitState.items.length;
           setDetailSplitState({ phase: "idle" });
@@ -2033,13 +2096,34 @@ export function App({
         return;
       }
       if (!selectedInboxDraft) return;
+      if (ch === "v") {
+        const parsed = DecomposeDraftSchema.safeParse(selectedInboxDraft.parsed_payload);
+        if (parsed.success && selectedInboxDraft.parse_state === "parsed") {
+          setInboxNarrowPane("preview");
+          setInboxShowRaw(false);
+          setEditingDraft({ draft: parsed.data, source: selectedInboxDraft });
+        }
+        return;
+      }
+      if (
+        width < 110 &&
+        inboxNarrowPane === "list" &&
+        (key.name === "return" || key.name === "enter")
+      ) {
+        setInboxShowRaw(false);
+        setInboxNarrowPane("preview");
+        return;
+      }
       if (ch === "y" || key.name === "return" || key.name === "enter") {
         if (selectedInboxDraft.parse_state !== "parsed") {
           showToast("Draft not parsed yet — press p to parse with AI first", "error");
           return;
         }
         try {
-          const applied = acceptInboxDraft(db, selectedInboxDraft.id, config);
+          const applied = acceptInboxDraft(db, selectedInboxDraft.id, config, {
+            expectedDraft: selectedInboxDraft,
+          });
+          setInboxNarrowPane("list");
           bump();
           showToast(
             `Accepted: ${applied.tasks.length} task(s), ${applied.milestones.length} milestone(s), ${applied.checklistCount} step(s)`,
@@ -2230,12 +2314,14 @@ export function App({
   const bottomHints =
     overlay === "ai_decompose"
       ? decomposePhase === "input"
-        ? "AI Decompose: Enter submit · Tab local/cloud · Esc close"
-        : decomposePhase === "loading"
-          ? "AI Decompose: running... Esc cancel"
-          : decomposePhase === "error"
-            ? "AI Decompose: Enter retry · Tab switch route · Esc back"
-            : "AI Decompose: Enter/y apply · Ctrl+I/s save to Inbox · Esc edit"
+        ? "Ctrl+R:ask/draft · Enter:send · Tab:route · Ctrl+S:save raw"
+        : decomposePhase === "answer"
+          ? "Read only · Esc:back"
+          : decomposePhase === "loading"
+            ? "AI Decompose: running... Esc cancel"
+            : decomposePhase === "error"
+              ? "AI Decompose: Enter retry · Tab switch route · Esc back"
+              : "AI Decompose: Enter/y apply · Ctrl+I/s save to Inbox · Esc edit"
       : overlay === "triage"
         ? "Triage: j/k select · Enter jump to Board · r refresh · Esc close"
         : overlay === "detail"
@@ -2259,12 +2345,14 @@ export function App({
                       : inboxEditAreaOpen
                         ? "Draft Area: Enter save · empty clears · Esc cancel"
                         : activeView === "board"
-                          ? "h/j/k/l:nav g:group Space:step H/L:move a:add i:AI Enter:detail f:scope D:done V:defer u:undo /:jump ?:help q:quit"
+                          ? "a:add Enter:detail Space:move f:scope i:AI u:undo ?:help q:quit"
                           : activeView === "tree"
-                            ? "j/k:nav h/l:fold Enter:scope/detail Space:step n:child a:add i:AI o:open u:undo /:jump ?:help q:quit"
+                            ? "n:child Enter:open h/l:fold a:add i:AI ?:help q:quit"
                             : activeView === "radar"
-                              ? "Tab:pane j/k:nav Enter:open c:browse w:unwatch b:bind R:retarget L:lock x:ack s:sync t:triage i:AI o:url ?:help"
-                              : "j/k:nav y/Enter:accept p:parse e:area r:raw Tab:pane d:discard i:AI u:undo ?:help q:quit";
+                              ? "Tab:pane Enter:open c:browse s:sync t:triage ?:help q:quit"
+                              : width < 110 && inboxNarrowPane === "list"
+                                ? "Enter:review j/k:select p:parse r:raw ?:help q:quit"
+                                : "y:accept p:parse e:area r:raw Tab:pane d:discard u:undo ?:help";
 
   const bindTitle =
     projectBindState?.kind === "bind"
@@ -2297,6 +2385,15 @@ export function App({
       {activeView === "board" ? (
         <BoardView
           columns={columns}
+          agenda={radarData.agenda}
+          showSummary={height >= 22 && boardCards.length > 0}
+          isFirstBoard={
+            scope.kind === "all" &&
+            groupMode === "area" &&
+            boardCards.length === 0 &&
+            inboxPendingCount === 0 &&
+            columns.every((col) => col.deferredCount === 0)
+          }
           focusedCol={safeFocusedCol}
           focusedRow={safeFocusedRow}
           groupMode={groupMode}
@@ -2335,6 +2432,7 @@ export function App({
         />
       ) : (
         <InboxView
+          db={db}
           drafts={inboxDrafts}
           selectedIndex={safeInboxIndex}
           width={width}
@@ -2367,7 +2465,7 @@ export function App({
           <input
             focused
             value={captureText}
-            placeholder="e.g. Fix ablation table #exp @cvpr27 !high due:3d"
+            placeholder="e.g. Write notes !high due:3d"
             backgroundColor={surfaces.inputBg}
             textColor={PALETTE.text}
             onInput={setCaptureText}
@@ -2406,6 +2504,11 @@ export function App({
 
       {overlay === "ai_decompose" ? (
         <AiDecomposeOverlay
+          db={db}
+          areaKey={scope.kind === "all" ? undefined : scope.areaKey}
+          asking={asking}
+          answer={answer}
+          scopeLabel={scopeLabel}
           phase={decomposePhase}
           routeMode={decomposeRouteMode}
           inputText={decomposeText}
@@ -2495,8 +2598,29 @@ export function App({
         />
       ) : null}
 
+      {editingDraft ? (
+        <DraftEditOverlay
+          draft={editingDraft.draft}
+          surfaces={surfaces}
+          onCancel={() => setEditingDraft(null)}
+          onSave={(draft) => {
+            const original = editingDraft.source;
+            if (original) {
+              const saved = db.transaction(() => {
+                if (JSON.stringify(getInboxDraftById(db, original.id)) !== JSON.stringify(original))
+                  return false;
+                updateInboxDraft(db, original.id, { parsed_payload: draft });
+                return true;
+              })();
+              if (!saved) showToast("Draft changed elsewhere. Review again.", "error");
+              bump();
+            } else setDecomposeDraft(draft);
+            setEditingDraft(null);
+          }}
+        />
+      ) : null}
       {overlay === "help" ? (
-        <HelpOverlay width={width} height={height} surfaces={surfaces} />
+        <HelpOverlay view={activeView} width={width} height={height} surfaces={surfaces} />
       ) : null}
     </box>
   );
