@@ -47,7 +47,7 @@ import {
   type ExplicitRouteChoice,
 } from "./schemas.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
-import { composeSkillPrompt } from "./skills.ts";
+import { captureItemCheckRule, composeSkillPrompt, queryAccountingRule } from "./skills.ts";
 import { createThinkStreamFilter, generateStructuredObject, stripThinkTags } from "./structured.ts";
 import {
   buildReadTools,
@@ -321,6 +321,8 @@ export async function runNaturalLanguageCli(
       "",
       "Workspace snapshot:",
       skeleton,
+      queryAccountingRule(lang),
+      ...(options.readOnly ? [] : [captureItemCheckRule(lang)]),
     ].join("\n");
 
   const runTurn = async (

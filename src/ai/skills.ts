@@ -203,6 +203,18 @@ export function composeSkillPrompt(skill: BuiltinSkillId, options: SkillPromptOp
   }
 }
 
+export function captureItemCheckRule(lang: PromptLanguage): string {
+  return lang === "zh"
+    ? "录入时逐项核对：原文明确点名已有项目（含中文项目名）才将其代号写入对应 item.project_ref，不按领域猜项目。对有明确执行时刻的安排或提醒用 event，交付期限用 deliverable 或 chore；每项只用自己的时间。某日之前不含当天，日期取前一天；某时刻前保留原时刻。只说今天记录不等于今天到期。保留模糊时段和条件到 notes，不将讨论或备选方案当作任务。"
+    : "Check each item when capturing: set item.project_ref only when the text explicitly names an existing project (including localized titles); never guess a project from area. Use event for scheduled times or reminders and deliverable or chore for deadlines; give each item only its own time. 'Before' a date excludes that date (use the previous day); 'before' a clock keeps that clock. Capturing today does not mean due today. Keep vague windows and conditions in notes, and do not turn discussions or alternatives into tasks.";
+}
+
+export function queryAccountingRule(lang: PromptLanguage): string {
+  return lang === "zh"
+    ? "按领域排除项目或统计未挂项目时，用 get_workspace_overview 的 area_counts、projects[].task_count 和 unassigned_by_area 按实际关联核算，不凭标题猜。区分日程与截止，按所问字段查询并保留符合要求的工具顺序，同日仅日期的占位排在明确钟点之后。"
+    : "When excluding projects or counting unassigned tasks by area, compute from actual associations using area_counts, projects[].task_count, and unassigned_by_area from get_workspace_overview; never guess from titles. Separate schedules from deadlines, query the requested field, preserve the tool order when it matches, and list date-only placeholders after explicit clock times on the same day.";
+}
+
 export function composeIntakeMergePrompt(lang: PromptLanguage): string {
   return [
     lang === "zh"

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { buildIntakeSchemaPrompt, IntakeItemWireSchema } from "../../src/ai/intake.ts";
 import { composeIntakeMergePrompt, composeSkillPrompt } from "../../src/ai/skills.ts";
+import { buildStagingTool } from "../../src/ai/tools.ts";
 import { runChecklistSplit, runNaturalLanguageCli } from "../../src/ai/workflows.ts";
 import { DEFAULT_INTAKE_YAML, parseIntakeYaml } from "../../src/config/intake.ts";
 import { ConfigSchema } from "../../src/config/schema.ts";
@@ -120,14 +121,22 @@ describe("ai/skills built-in prompt composition", () => {
         title: "Write method section",
       });
 
-      const captureSystem = async (opts: { readOnly?: boolean; isTTY?: boolean }) => {
+      const captureSystem = async (opts: {
+        readOnly?: boolean;
+        isTTY?: boolean;
+        askUser?: () => Promise<{ action: "skip" }>;
+      }) => {
         let seenSystem = "";
-        let seenTools: string[] = [];
+        let seenTools: Array<{ name: string; description: string }> = [];
         const model = new MockLanguageModelV4({
           doStream: async (o) => {
             const sys = o.prompt.find((m) => m.role === "system");
             seenSystem = typeof sys?.content === "string" ? sys.content : "";
-            seenTools = (o.tools ?? []).map((t) => t.name);
+            seenTools = (o.tools ?? []).map((t) => ({
+              name: t.name,
+              description:
+                "description" in t && typeof t.description === "string" ? t.description : "",
+            }));
             return {
               stream: simulateReadableStream({
                 chunks: [
@@ -153,17 +162,51 @@ describe("ai/skills built-in prompt composition", () => {
       };
 
       const readRes = await captureSystem({ readOnly: true, isTTY: true });
-      expect(readRes.seenTools).not.toContain("submit_intake");
-      expect(readRes.seenTools).not.toContain("propose_changes");
-      expect(readRes.seenTools).not.toContain("ask_user");
+      const readToolNames = readRes.seenTools.map((t) => t.name);
+      expect(readToolNames).not.toContain("submit_intake");
+      expect(readToolNames).not.toContain("propose_changes");
+      expect(readToolNames).not.toContain("ask_user");
       expect(readRes.seenSystem).not.toContain("submit_intake");
+      expect(readRes.seenSystem).not.toContain("item.project_ref");
       expect(readRes.seenSystem).toContain('sort="priority"');
       expect(readRes.seenSystem).toContain("get_workspace_overview");
+      expect(readRes.seenSystem.indexOf("unassigned_by_area")).toBeGreaterThan(
+        readRes.seenSystem.indexOf("Workspace snapshot:"),
+      );
+      expect(readRes.seenSystem).toContain("date-only placeholders");
+
+      const ttyRes = await captureSystem({
+        readOnly: false,
+        isTTY: true,
+        askUser: async () => ({ action: "skip" }),
+      });
+      const snapIdx = ttyRes.seenSystem.indexOf("Workspace snapshot:");
+      const ruleBIdx = ttyRes.seenSystem.indexOf("item.project_ref");
+      const ruleCIdx = ttyRes.seenSystem.indexOf("unassigned_by_area");
+      expect(snapIdx).toBeGreaterThanOrEqual(0);
+      expect(ruleCIdx).toBeGreaterThan(snapIdx);
+      expect(ruleBIdx).toBeGreaterThan(ruleCIdx);
+      const ttySubmitDesc =
+        ttyRes.seenTools.find((t) => t.name === "submit_intake")?.description ?? "";
+      const ttyAskDesc = ttyRes.seenTools.find((t) => t.name === "ask_user")?.description ?? "";
+      expect(ttySubmitDesc).toContain("EACH item MUST repeat its own archetype");
+      expect(ttySubmitDesc).toContain("standalone_list");
+      expect(ttyAskDesc).toContain("submit_intake");
+      expect(ttyAskDesc).toContain("propose_changes");
 
       const nonTtyRes = await captureSystem({ readOnly: false, isTTY: false });
-      expect(nonTtyRes.seenTools).not.toContain("ask_user");
+      expect(nonTtyRes.seenTools.map((t) => t.name)).not.toContain("ask_user");
       expect(nonTtyRes.seenSystem).toContain("Do not call `ask_user`");
       expect(nonTtyRes.seenSystem).not.toContain("avoid unnecessary read-tool calls");
+
+      // Without onSubmitIntake, ask_user must not point to an unavailable submit_intake tool.
+      const withoutIntake = buildStagingTool(db, config, {
+        allowClarification: true,
+        onStagePlan: () => {},
+        onAskUser: () => {},
+      });
+      expect(withoutIntake.ask_user?.description).not.toContain("submit_intake");
+      expect(withoutIntake.ask_user?.description).toContain("propose_changes");
 
       // Continuation after ask_user skip must preserve submit_intake option and disable ask_user in prompt.
       let contStep = 0;
@@ -243,6 +286,8 @@ describe("ai/skills built-in prompt composition", () => {
       });
       expect(splitSystem).toContain("never claim a write");
       expect(splitSystem).not.toContain("submit_intake");
+      expect(splitSystem).not.toContain("item.project_ref");
+      expect(splitSystem).not.toContain("unassigned_by_area");
     } finally {
       db.close();
     }

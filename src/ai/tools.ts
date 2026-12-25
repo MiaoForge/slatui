@@ -2067,7 +2067,7 @@ export function buildStagingTool(
     const intakeSpec = options.intakeSpec ?? parseIntakeYaml(DEFAULT_INTAKE_YAML);
     tools.submit_intake = tool({
       description:
-        "Submit flat 3-state intake fields (concrete string = known, 'tbd' = explicitly uncertain/none, null = unmentioned/missing) for ANY brand-new capture or planning request according to `intake.yaml`. Fill fields directly on each item (NO nested `slots` object). NEVER guess or fabricate clock times, scopes, or extra tasks. The deterministic engine will ask any missing questions and compile the final single-card or project tree plan.",
+        "Create new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
       inputSchema: IntakeStateWireSchema,
       execute: async (input) => {
         const normalized = normalizeIntakeWireState(input);
@@ -2109,8 +2109,9 @@ export function buildStagingTool(
   if (options.allowClarification && options.onAskUser) {
     const onAskUser = options.onAskUser;
     tools.ask_user = tool({
-      description:
-        "Proactively ask the user 1-3 short, plain-language clarifying questions (with NO preamble prose) whenever key planning details are missing or ambiguous: (1) a broad task lacks concrete scope or deliverable (e.g., 'do research' / 'run some experiments' without direction/output), (2) a meeting or important schedule lacks a rough time window, participants, or topic, or (3) it is unclear whether the request relates to an existing similar task or project. Skip `ask_user` and call `propose_changes` directly ONLY when the request is already concrete and self-contained (clear action + timeframe + no ambiguity). Users can skip with one Enter, so asking crisp questions beats inventing generic placeholders. Never expose internal field or tool names.",
+      description: options.onSubmitIntake
+        ? "Ask only when the user requests confirmation, the target or a required choice is unclear, or a safe action is impossible. Optional details are not blockers. For concrete new tasks use submit_intake; use propose_changes only for explicit edits. No preamble."
+        : "Ask only when the user requests confirmation, the target or a required choice is unclear, or a safe action is impossible. Optional details are not blockers. Use propose_changes for concrete actions. No preamble.",
       inputSchema: z.object({
         reason: z.string().optional(),
         questions: z.array(z.string().min(1)).min(1).max(3),
