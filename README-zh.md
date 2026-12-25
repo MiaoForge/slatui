@@ -118,6 +118,9 @@ bun run build:bin
 | `slt add "<text>" [flags]` | 行内快录创建任务/项目/阶段（`#kind @area/proj !prio due: defer: +weekly`） |
 | `slt ls [flags]` | 列表查询任务/项目/阶段（`-a`、`-p`、`--scope`、`-s`、`-k`、`--deferred`、`--json`） |
 | `slt show <#id\|slug>` | 查看节点完整详情、子清单、依赖、外链与备注 |
+| `slt card export <#id\|slug> [-o <path>]` | 导出单卡严格 v1 YAML（默认标准输出；拒绝覆盖已有文件，权限 `0600`） |
+| `slt card check <file>` | 只读校验 YAML schema、只读字段保护与 SHA-256 冲突令牌 |
+| `slt card apply <file>` | 单事务原子写回 SQLite（冲突时双边均不改动） |
 | `slt mv <#id> <status>` | 流转状态（`backlog` \| `wip` \| `waiting` \| `done`） |
 | `slt done <#id>` | 标记完成（周期任务自动滚动生成下一期） |
 | `slt undo` | 撤销最近一次可撤操作 |
@@ -136,6 +139,22 @@ bun run build:bin
 | `slt triage [--area <key>] [--refresh] [--json]` | 按日缓存的 Top-3 聚焦与风险提示 |
 | `slt "<natural language>"` | 自由自然语言入口（默认走私有本地模型） |
 | `slt doctor [--ai]` | 检查 XDG 路径、配置、WAL 状态与 AI 端点（仅 `GET /models`） |
+
+## 单卡 YAML 编辑（`slt card`）
+
+SQLite 保持唯一正式数据源，可将任意卡片导出为严格 v1 YAML，用任意编辑器修改并校验后原子写回：
+
+```bash
+slt card export '#12' -o card-12.yaml   # 拒绝覆盖已有文件（权限 0600）
+# 编辑 title / kind / priority / status / 时间 / notes / tags / links / checklist
+slt card check card-12.yaml             # 只读校验格式与并发冲突
+slt card apply card-12.yaml             # 单事务原子写回，不覆盖你的编辑文件
+```
+
+- **清单行为**：已有清单项请保留 `id`（重命名、勾选、排序均保留原身份）；新增项省略 `id`；删除条目即可移除该清单项。
+- **只读与标识字段**：请保持 `schema_version`、`revision`、`node_id`、`seq_id`、`node_type` 与 `readonly` 不变（归属领域/项目/阶段、隐私、归档与依赖请通过 CLI 或 TUI 修改）。
+- **允许的时间格式**：请使用绝对时间——含时区的 ISO8601（如 `2027-01-15T17:00:00Z`）或 `YYYY-MM-DD HH:mm`。`due_at` 与 `defer_until` 也可仅填 `YYYY-MM-DD`；`scheduled_at` 必须含明确钟点。拒绝 `tomorrow`、`2h`、`15:00` 等相对或易漂移表达。
+- **冲突恢复**：若导出后卡片正文或清单被其他进程修改，`check`/`apply` 会直接中止且不改动 SQLite 与本地编辑文件。请导出最新版到新路径（`slt card export '#12' -o card-12.latest.yaml`），以新导出的 `revision` 为准，把你的本地修改合并进新稿后再执行 `slt card apply card-12.latest.yaml`。
 
 ## 常用快捷键
 

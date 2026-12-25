@@ -3,6 +3,7 @@ export const RESERVED_COMMANDS = [
   "ls",
   "list",
   "show",
+  "card",
   "mv",
   "move",
   "done",

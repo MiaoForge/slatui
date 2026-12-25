@@ -27,6 +27,7 @@ Capture and organize
   slt add "<text>" [flags]   Create a task, project, or stage (quick-capture syntax)
   slt ls [flags]             List tasks, projects, or stages
   slt show <#id|slug>        Show full details for a node
+  slt card <cmd>             Export/check/apply a card as YAML (export|check|apply)
   slt mv <#id> <status>      Move node status (backlog|wip|waiting|done)
   slt done <#id>             Mark node done (rolls recurring tasks automatically)
   slt undo                   Undo the last reversible action
@@ -182,6 +183,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       case "show":
         runShowCommand(rest);
         return;
+
+      case "card": {
+        const { runCardCommand } = await import("./commands/card.ts");
+        runCardCommand(rest);
+        return;
+      }
 
       case "mv":
       case "move":

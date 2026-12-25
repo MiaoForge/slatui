@@ -129,6 +129,9 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | `slt add "<text>" [flags]` | Quick-capture task, project, or stage (`#kind @area/proj !prio due: defer: +weekly`) |
 | `slt ls [flags]` | List tasks, projects, or stages (`-a`, `-p`, `--scope`, `-s`, `-k`, `--deferred`, `--json`) |
 | `slt show <#id\|slug>` | Show full details, checklists, dependencies, links, and notes |
+| `slt card export <#id\|slug> [-o <path>]` | Export strict v1 YAML for a card (stdout default; refuses overwrite, mode `0600`) |
+| `slt card check <file>` | Validate YAML schema, readonly guards, and SHA-256 revision conflict (read-only) |
+| `slt card apply <file>` | Atomically apply card YAML edits back to SQLite (keeps both sides on conflict) |
 | `slt mv <#id> <status>` | Move status (`backlog` \| `wip` \| `waiting` \| `done`) |
 | `slt done <#id>` | Mark node done (automatically rolls recurring tasks) |
 | `slt undo` | Undo the last reversible action |
@@ -147,6 +150,31 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | `slt triage [--area <key>] [--refresh] [--json]` | Cached daily top-3 focus & warnings |
 | `slt "<natural language>"` | Free-text AI command (defaults to private local profile) |
 | `slt doctor [--ai]` | Check XDG paths, config, SQLite WAL health, and AI endpoints (`GET /models` only) |
+
+## Single-Card YAML Editing (`slt card`)
+
+SQLite remains the single source of truth; you can export any card to strict v1 YAML, edit it in
+your preferred editor, validate it, and apply it back atomically:
+
+```bash
+slt card export '#12' -o card-12.yaml   # refuses to overwrite an existing file (0600)
+# edit title, kind, priority, status, times, notes, tags, links, or checklist
+slt card check card-12.yaml             # read-only schema + conflict check
+slt card apply card-12.yaml             # atomic writeback; never overwrites your file
+```
+
+- **Checklist items**: keep `id` for existing items (so renames, toggles, and reorders preserve
+  identity), omit `id` when adding a new item, and remove an item from the list to delete it.
+- **Metadata & identity**: keep `schema_version`, `revision`, `node_id`, `seq_id`, `node_type`, and
+  `readonly` fields unchanged (use CLI or TUI commands to change area, project, stage, privacy,
+  archive state, or dependencies).
+- **Time formats**: use absolute times—ISO8601 with timezone (e.g. `2027-01-15T17:00:00Z`) or
+  `YYYY-MM-DD HH:mm`. `due_at` and `defer_until` also accept `YYYY-MM-DD`; `scheduled_at` requires
+  an explicit clock time. Relative or ambiguous values like `tomorrow`, `2h`, or `15:00` are rejected.
+- **Conflict recovery**: if another process edits the card or its checklist after export, `check`
+  and `apply` abort without modifying SQLite or your file. Export the latest copy to a new path
+  (`slt card export '#12' -o card-12.latest.yaml`), keep the newly exported `revision`, merge your
+  local edits into the new file, and run `slt card apply card-12.latest.yaml`.
 
 ## Keybindings Overview
 
