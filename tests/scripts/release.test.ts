@@ -119,7 +119,7 @@ describe("scripts/release", () => {
         stderr: "pipe",
       });
       expect(tarList.exitCode).toBe(0);
-      const entries = tarList.stdout.toString("utf8").trim().split("\n").sort();
+      const entries = tarList.stdout.toString("utf8").trim().split(/\r?\n/).sort();
       expect(entries).toEqual(["FFMPEG-SOURCE.md", "LICENSE-FFMPEG", "slt"]);
 
       const checksums = await readFile(staged.checksumsPath, "utf8");

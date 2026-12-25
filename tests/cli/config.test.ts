@@ -34,6 +34,23 @@ async function runCli(args: string[], envOverrides: Record<string, string>) {
 }
 
 describe("cli/config end-to-end", () => {
+  test("config edit passes the config path as one literal argument", async () => {
+    const tmp = makeTempEnv();
+    try {
+      const configFile = join(tmp.dir, "a & $b", "config.toml");
+      const result = await runCli(["config", "edit"], {
+        SLATUI_CONFIG: configFile,
+        SLATUI_DATA_DIR: tmp.dataDir,
+        SLATUI_CACHE_DIR: tmp.cacheDir,
+        VISUAL: `"${process.execPath}" -e 'console.log(process.argv.at(-1))'`,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim().split(/\r?\n/)).toEqual([configFile, `Validated ${configFile}`]);
+    } finally {
+      rmSync(tmp.dir, { recursive: true, force: true });
+    }
+  });
+
   test("supports path, init/--force, set/get/show, ai add auto-discover, ai list/use/rm, plaintext rejection, and confgi typo guard", async () => {
     const tmp = makeTempEnv();
     const seenRequests: string[] = [];

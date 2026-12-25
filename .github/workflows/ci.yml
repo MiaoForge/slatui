@@ -19,7 +19,10 @@ concurrency:
 jobs:
   check:
     name: Lint, Format, Typecheck & Test
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -34,6 +37,22 @@ jobs:
 
       - name: Run quality gate
         run: bun run check
+
+      - name: Build and smoke-test Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          bun run build:bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:SLATUI_DATA_DIR = "$env:RUNNER_TEMP\slt data"
+          $env:SLATUI_CONFIG = "$env:RUNNER_TEMP\config.toml"
+          $env:SLATUI_CACHE_DIR = "$env:RUNNER_TEMP\cache"
+          $doctor = .\dist\slt.exe doctor | Out-String
+          Write-Output $doctor
+          if ($LASTEXITCODE -or $doctor -notmatch '(?m)^journal_mode:\s+wal\s*$' -or
+              $doctor -notmatch '(?m)^schema_version:\s+v[1-9]\d*\s*$') {
+            throw "Windows standalone database check failed"
+          }
 
   build-binary:
     name: Build & Smoke-Test Standalone Binary

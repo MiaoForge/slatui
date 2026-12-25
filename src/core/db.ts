@@ -43,7 +43,7 @@ export function runMigrations(db: Database): number {
     .all();
   const applied = new Set(appliedRows.map((row) => row.version));
 
-  const insertMigration = db.prepare<void, [number, string, string]>(
+  const insertMigration = db.query<void, [number, string, string]>(
     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
   );
 

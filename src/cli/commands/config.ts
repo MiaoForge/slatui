@@ -19,6 +19,7 @@ import {
   useAiProfile,
   writeConfigObjectAtomic,
 } from "../../config/writer.ts";
+import { powershell } from "../../integrations/windows.ts";
 
 const VALID_PROTOCOLS = new Set<AiProfileConfig["protocol"]>([
   "openai-compatible",
@@ -163,8 +164,16 @@ async function runConfigEdit(): Promise<void> {
     writeFileSync(paths.configFile, DEFAULT_CONFIG_TOML_TEMPLATE, "utf8");
   }
 
-  const editor = process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || "vi";
-  const proc = Bun.spawn(["sh", "-c", `${editor} "$1"`, "sh", paths.configFile], {
+  const windows = process.platform === "win32";
+  const editor =
+    process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || (windows ? "notepad.exe" : "vi");
+  const command = windows
+    ? existsSync(editor) || editor === "notepad.exe"
+      ? [editor, paths.configFile]
+      : powershell(`& ${editor} $env:SLT_EDIT_FILE`)
+    : ["sh", "-c", `${editor} "$1"`, "sh", paths.configFile];
+  const proc = Bun.spawn(command, {
+    env: { ...process.env, SLT_EDIT_FILE: paths.configFile },
     stdio: ["inherit", "inherit", "inherit"],
   });
   const exitCode = await proc.exited;

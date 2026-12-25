@@ -66,7 +66,7 @@ describe("core/db", () => {
         const now = new Date().toISOString();
 
         dbB
-          .prepare(
+          .query(
             `INSERT INTO nodes (id, seq_id, node_type, title, created_at, updated_at)
              VALUES (?1, ?2, 'task', ?3, ?4, ?4)`,
           )
@@ -75,8 +75,8 @@ describe("core/db", () => {
         const vAfter = getDataVersion(dbA);
         expect(vAfter).toBeGreaterThan(vBefore);
       } finally {
-        dbA.close();
-        dbB.close();
+        dbA.close(true);
+        dbB.close(true);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

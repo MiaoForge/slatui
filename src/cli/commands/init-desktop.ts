@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolvePaths } from "../../config/paths.ts";
 import { buildDesktopTemplates } from "../../integrations/templates.ts";
 
 function defaultBinaryPath(): string {
+  if (process.platform === "win32") return "/usr/local/bin/slt";
   const execBase = process.execPath.split("/").pop() ?? "";
   if (execBase === "slt") {
     return process.execPath;
@@ -40,7 +41,9 @@ export function runInitDesktopCommand(argv: string[]): void {
   });
 
   const paths = resolvePaths();
-  const sltBinPath = resolve(values.bin?.trim() || defaultBinaryPath());
+  // Templates always run on Linux, including when exported from Windows.
+  const bin = values.bin?.trim();
+  const sltBinPath = bin && posix.isAbsolute(bin) ? bin : resolve(bin || defaultBinaryPath());
   const templates = buildDesktopTemplates(sltBinPath);
 
   if (values.print) {

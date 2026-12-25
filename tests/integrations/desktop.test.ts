@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { defaultNotifySendDispatcher } from "../../src/integrations/notify.ts";
+import { openExternalTarget } from "../../src/integrations/open.ts";
 import { buildDesktopTemplates } from "../../src/integrations/templates.ts";
 
 const CLI_PATH = resolve(import.meta.dir, "../../src/cli/index.ts");
@@ -118,3 +120,46 @@ describe("integrations/desktop & init-desktop", () => {
     }
   });
 });
+
+test.if(process.platform === "win32")(
+  "Windows passes links and notification text as data and reports spawn failures",
+  () => {
+    const target = "https://example.org/?q=$test&other='quoted'";
+    const title = "Research <a> & $b";
+    const fail = () => {
+      throw new Error("mock desktop unavailable");
+    };
+    const open = spyOn(Bun, "spawn").mockImplementation(fail);
+    const notify = spyOn(Bun, "spawnSync").mockImplementation(fail);
+    try {
+      const failure = { ok: false, error: "mock desktop unavailable" };
+      expect(openExternalTarget(target)).toEqual(failure);
+      expect(
+        defaultNotifySendDispatcher({
+          target_type: "node_due",
+          target_id: "1",
+          trigger_window: "24h",
+          urgency: "normal",
+          summary: title,
+          body: target,
+          area_key: null,
+        }),
+      ).toEqual(failure);
+      for (const mock of [open, notify]) {
+        const [cmd, options] = mock.mock.calls[0] ?? [];
+        expect(JSON.stringify(cmd)).toContain("powershell.exe");
+        expect(JSON.stringify(cmd)).not.toContain(target);
+        expect(JSON.stringify(cmd)).not.toContain(title);
+        if (mock === open) {
+          expect(options?.env?.SLT_TARGET).toBe(target);
+        } else {
+          expect(options?.env?.SLT_TITLE).toBe(title);
+          expect(options?.env?.SLT_BODY).toBe(target);
+        }
+      }
+    } finally {
+      open.mockRestore();
+      notify.mockRestore();
+    }
+  },
+);

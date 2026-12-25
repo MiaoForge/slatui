@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-面向 Linux（Arch / CachyOS + Hyprland / Wayland）科研与高并发工程工作流的本地优先、
+面向 Windows x64 和 Linux（Arch / CachyOS + Hyprland / Wayland）科研与高并发工程工作流的本地优先、
 **看板优先（Board-first）**终端任务管理与会议截稿雷达。
 
 ## 核心能力
@@ -26,7 +26,7 @@
   - **`[4] Inbox`**：36/64 分栏异步草稿审查队列（`[PIPE]`/`[CLIP]`/`[MANUAL]`、`[LOCAL]`/`[CLOUD]`、
     `[PARSED]`/`[UNPARSED]`/`[FAILED]`），支持原文切换（`r`）、覆盖 Area（`e`）、AI 解析/重解析
     （`p`）、事务验收（`y`/`Enter`）与丢弃（`d`）。
-  - **全局浮窗**：卡片详情（`Enter` — 交互子清单、依赖、`xdg-open` 外链、行内编辑、`C` AI
+  - **全局浮窗**：卡片详情（`Enter` — 交互子清单、依赖、系统默认应用打开外链、行内编辑、`C` AI
     拆子清单）、AI 拆解（`i` / `Ctrl+K`）、模糊跳转（`/` / `Ctrl+P`）、Scope 过滤（`f`）与帮助
     （`?`）。
 - **`ccf-ddl` + 自定义 `conferences.toml` 自动监测引擎**：
@@ -79,6 +79,27 @@ bun run check
 bun run build:bin
 bun run install:bin
 ```
+
+### Windows x64
+
+建议使用 Windows Terminal 和与 CI 一致的 Bun 1.4.5。Bun 1.3.14 无法读取本仓库的锁文件。
+在仓库根目录打开 PowerShell，依次运行以下命令。
+
+```powershell
+bun install --frozen-lockfile
+bun run build:bin
+.\dist\slt.exe doctor
+.\dist\slt.exe
+```
+
+`bun run install:bin` 会将程序复制到 `$HOME\.local\bin\slt.exe`。将该目录加入用户 PATH
+后即可在任意目录运行 `slt`。Windows 沿用 Linux 的用户目录布局和 XDG、SLATUI 环境变量，
+可用 `slt doctor` 查看实际路径。
+
+`config edit` 依次使用 VISUAL、EDITOR 和记事本。带参数的编辑器命令和 `api_key_cmd`
+由 Windows PowerShell 执行。外链使用系统默认应用，桌面提醒使用 Windows 通知。
+若需定时提醒，可用任务计划程序在用户登录时定期运行 `slt.exe notify`。
+`init-desktop` 仅生成 Linux 模板。PowerShell 中请给任务编号加引号，例如 `slt show '#1'`。
 
 ## CLI 速查表
 

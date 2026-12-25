@@ -6,6 +6,7 @@ import {
   type PendingNotification,
   recordNotificationSent,
 } from "../core/repos/notifications.ts";
+import { powershell, toastScript } from "./windows.ts";
 
 export interface DispatchResult {
   ok: boolean;
@@ -30,23 +31,33 @@ export interface DispatchReport {
 
 export const defaultNotifySendDispatcher: NotificationDispatcher = (notification) => {
   try {
+    const windows = process.platform === "win32";
     const proc = Bun.spawnSync(
-      [
-        "notify-send",
-        "-a",
-        "slatui",
-        "-u",
-        notification.urgency,
-        notification.summary,
-        notification.body,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
+      windows
+        ? powershell(toastScript)
+        : [
+            "notify-send",
+            "-a",
+            "slatui",
+            "-u",
+            notification.urgency,
+            notification.summary,
+            notification.body,
+          ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+        env: windows
+          ? { ...process.env, SLT_TITLE: notification.summary, SLT_BODY: notification.body }
+          : process.env,
+      },
     );
     if (proc.exitCode === 0) {
       return { ok: true };
     }
     const stderr = proc.stderr.toString("utf8").trim();
-    return { ok: false, error: stderr || `notify-send exited with code ${proc.exitCode}` };
+    return { ok: false, error: stderr || `Desktop notification exited with code ${proc.exitCode}` };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

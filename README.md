@@ -3,7 +3,7 @@
 English | [简体中文](README-zh.md)
 
 Local-first, **Board-first** terminal task kanban & conference deadline radar built for researchers
-and high-concurrency engineering workflows on Linux (Arch / CachyOS + Hyprland / Wayland).
+and high-concurrency engineering workflows on Windows x64 and Linux (Arch / CachyOS + Hyprland / Wayland).
 
 ## Features
 
@@ -27,7 +27,7 @@ and high-concurrency engineering workflows on Linux (Arch / CachyOS + Hyprland /
   - **`[4] Inbox`**: 36/64 split AI draft review queue (`[PIPE]`/`[CLIP]`/`[MANUAL]`,
     `[LOCAL]`/`[CLOUD]`, `[PARSED]`/`[UNPARSED]`/`[FAILED]`), raw/structured toggle (`r`), area
     override (`e`), AI parse/re-parse (`p`), transactional accept (`y`/`Enter`), and discard (`d`).
-  - **Global overlays**: Card Detail (`Enter` — interactive checklists, dependencies, `xdg-open`
+  - **Global overlays**: Card Detail (`Enter` — interactive checklists, dependencies, system
     links, inline edits, `C` AI checklist split), AI Decompose (`i` / `Ctrl+K`), Fuzzy Jump (`/` /
     `Ctrl+P`), Scope filter (`f`), and Help (`?`).
 - **Automated conference monitoring (`ccf-ddl` + custom TOML)**:
@@ -85,6 +85,28 @@ bun run check
 bun run build:bin
 bun run install:bin
 ```
+
+### Windows x64
+
+Use Windows Terminal and Bun 1.4.5 (the CI version). Bun 1.3.14 cannot read this
+repository's lockfile. In PowerShell, run the following from the repository root.
+
+```powershell
+bun install --frozen-lockfile
+bun run build:bin
+.\dist\slt.exe doctor
+.\dist\slt.exe
+```
+
+`bun run install:bin` copies the executable to `$HOME\.local\bin\slt.exe`. Add that
+directory to your user PATH to run `slt` anywhere. Use `slt doctor` to see the active
+paths. Windows keeps the same home-relative directories and XDG/SLATUI overrides as Linux.
+
+`config edit` uses VISUAL, EDITOR, then Notepad. Editor commands with arguments and
+`api_key_cmd` use Windows PowerShell. Links open with the system handler. Desktop
+notifications use Windows toast notifications. For periodic reminders, schedule
+`slt.exe notify` in Task Scheduler while signed in. The `init-desktop` templates
+target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 
 ## CLI Quick Reference
 

@@ -1,10 +1,12 @@
+import { powershell } from "./windows.ts";
+
 export interface OpenExternalResult {
   ok: boolean;
   error?: string;
 }
 
 /**
- * Non-blocking wrapper around `xdg-open` for opening URLs or local files.
+ * Non-blocking wrapper around the system opener for opening URLs or local files.
  * Kept strictly under `src/integrations/` so `src/core/` stays platform-pure.
  */
 export function openExternalTarget(target: string): OpenExternalResult {
@@ -14,7 +16,13 @@ export function openExternalTarget(target: string): OpenExternalResult {
   }
 
   try {
-    const proc = Bun.spawn(["xdg-open", trimmed], {
+    const windows = process.platform === "win32";
+    const command = windows
+      ? powershell("Start-Process -FilePath $env:SLT_TARGET")
+      : ["xdg-open", trimmed];
+    const proc = Bun.spawn(command, {
+      env: windows ? { ...process.env, SLT_TARGET: trimmed } : process.env,
+      windowsHide: true,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",

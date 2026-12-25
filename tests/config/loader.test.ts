@@ -15,9 +15,9 @@ describe("config/loader", () => {
       SLATUI_CACHE_DIR: "/tmp/custom-cache",
     });
 
-    expect(paths.configFile).toBe("/tmp/cfg/slatui/config.toml");
-    expect(paths.customConferencesFile).toBe("/tmp/cfg/slatui/conferences.toml");
-    expect(paths.dbFile).toBe("/tmp/custom-data/slatui.db");
+    expect(paths.configFile).toBe(join("/tmp/cfg/slatui/config.toml"));
+    expect(paths.customConferencesFile).toBe(join("/tmp/cfg/slatui/conferences.toml"));
+    expect(paths.dbFile).toBe(join("/tmp/custom-data/slatui.db"));
     expect(paths.cacheDir).toBe("/tmp/custom-cache");
   });
 

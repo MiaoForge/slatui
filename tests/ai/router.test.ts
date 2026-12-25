@@ -101,7 +101,7 @@ describe("AI privacy router", () => {
       protocol: "openai",
       trust: "cloud",
       model: "m",
-      api_key_cmd: "printf 'cmd-secret'",
+      api_key_cmd: "echo cmd-secret",
     });
     expect(cmdKey).toBe("cmd-secret");
   });

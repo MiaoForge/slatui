@@ -224,6 +224,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   }
 }
 
-if (import.meta.main) {
+// Bun can report import.meta.main as false in compiled Windows bundles.
+declare const SLATUI_STANDALONE: boolean;
+if (import.meta.main || (typeof SLATUI_STANDALONE !== "undefined" && SLATUI_STANDALONE)) {
   await main();
 }

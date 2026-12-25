@@ -7,14 +7,21 @@ const args = new Set(process.argv.slice(2));
 const shouldInstall = args.has("--install");
 const libc = process.env.SLATUI_LIBC ?? "glibc";
 const target =
-  process.env.SLATUI_TARGET ?? (libc === "musl" ? "bun-linux-x64-musl" : "bun-linux-x64");
+  process.env.SLATUI_TARGET ??
+  (process.platform === "win32"
+    ? "bun-windows-x64"
+    : libc === "musl"
+      ? "bun-linux-x64-musl"
+      : "bun-linux-x64");
 
 const outDir = join(process.cwd(), "dist");
-const outFile = join(outDir, "slt");
+const windows = target.startsWith("bun-windows-");
+const filename = windows ? "slt.exe" : "slt";
+const outFile = join(outDir, filename);
 
 await mkdir(outDir, { recursive: true });
 
-console.log(`Building slatui standalone binary (${target}, libc=${libc})...`);
+console.log(`Building slatui standalone binary (${target})...`);
 
 const result = await Bun.build({
   entrypoints: ["./src/cli/index.ts"],
@@ -23,7 +30,12 @@ const result = await Bun.build({
     outfile: outFile,
   },
   define: {
-    "process.env.OPENTUI_LIBC": JSON.stringify(libc),
+    SLATUI_STANDALONE: "true",
+    ...(windows
+      ? {}
+      : {
+          "process.env.OPENTUI_LIBC": JSON.stringify(libc),
+        }),
   },
   minify: false,
   sourcemap: "none",
@@ -36,14 +48,14 @@ if (!result.success) {
   process.exit(1);
 }
 
-await chmod(outFile, 0o755);
+if (!windows) await chmod(outFile, 0o755);
 console.log(`Built: ${outFile}`);
 
 if (shouldInstall) {
   const binDir = join(homedir(), ".local", "bin");
-  const dest = join(binDir, "slt");
+  const dest = join(binDir, filename);
   await mkdir(binDir, { recursive: true });
   await copyFile(outFile, dest);
-  await chmod(dest, 0o755);
+  if (!windows) await chmod(dest, 0o755);
   console.log(`Installed: ${dest}`);
 }

@@ -5,6 +5,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
 import { type AiProfileConfig, resolveAreaPrivacy, type SlatuiConfig } from "../config/schema.ts";
 import type { NodeRecord, PrivacyLevel } from "../core/types.ts";
+import { powershell } from "../integrations/windows.ts";
 import type { FetchLike } from "../sync/ccfddl.ts";
 import type { AiTaskRouteKey, ExplicitRouteChoice } from "./schemas.ts";
 
@@ -49,11 +50,17 @@ export function resolveProfileApiKey(
   }
 
   if (profile.api_key_cmd) {
-    const proc = Bun.spawnSync(["sh", "-c", profile.api_key_cmd], {
-      stdout: "pipe",
-      stderr: "pipe",
-      env,
-    });
+    const proc = Bun.spawnSync(
+      process.platform === "win32"
+        ? powershell(profile.api_key_cmd)
+        : ["sh", "-c", profile.api_key_cmd],
+      {
+        windowsHide: true,
+        stdout: "pipe",
+        stderr: "pipe",
+        env,
+      },
+    );
     if (proc.exitCode === 0) {
       const secret = proc.stdout.toString("utf8").trim();
       if (secret) return secret;
