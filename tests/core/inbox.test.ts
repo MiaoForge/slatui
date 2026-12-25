@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ConfigSchema } from "../../src/config/schema.ts";
 import { openDatabase } from "../../src/core/db.ts";
-import { listChecklists } from "../../src/core/repos/checklists.ts";
+import { addChecklistItem, listChecklists } from "../../src/core/repos/checklists.ts";
 import {
   acceptInboxDraft,
   applyDecomposeDraft,
@@ -12,7 +15,13 @@ import {
   updateInboxDraft,
 } from "../../src/core/repos/inbox.ts";
 import { listMilestones } from "../../src/core/repos/milestones.ts";
-import { createNode, getNodeById, listNodes, listProjects } from "../../src/core/repos/nodes.ts";
+import {
+  createNode,
+  getNodeById,
+  listNodes,
+  listProjects,
+  undoLastActivity,
+} from "../../src/core/repos/nodes.ts";
 
 function makeDbAndConfig() {
   const db = openDatabase({ dbPath: ":memory:" });
@@ -221,6 +230,11 @@ describe("inbox repository", () => {
       expect(reloaded?.status).toBe("in_progress");
       expect(reloaded?.priority).toBe("urgent");
       expect(listChecklists(db, existing.id)).toHaveLength(1);
+      expect(undoLastActivity(db)?.action).toBe("apply_draft");
+      expect(getNodeById(db, existing.id)).toEqual(existing);
+      expect(listChecklists(db, existing.id)).toHaveLength(0);
+      expect(getInboxDraftById(db, updateDraft.id)?.status).toBe("pending");
+      acceptInboxDraft(db, updateDraft.id, config);
       expect(getInboxDraftById(db, updateDraft.id)?.status).toBe("accepted");
 
       const multiAreaDraft = createInboxDraft(db, {
@@ -276,4 +290,130 @@ describe("inbox repository", () => {
       db.close();
     }
   });
+});
+
+test("draft references preserve stage ancestry and unresolved references keep drafts pending", () => {
+  const { db, config } = makeDbAndConfig();
+  try {
+    const project = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "paper27",
+      title: "Paper",
+    });
+    for (const ref of ["@paper27", "paper27", "@missing"]) {
+      const draft = createInboxDraft(db, {
+        source: "pipe",
+        route_used: "private",
+        raw_text: "draft",
+        parse_state: "parsed",
+        parsed_payload: {
+          summary: "Draft",
+          suggested_area: "research",
+          tasks: [
+            {
+              title: "Write",
+              area_key: "research",
+              target_stage_title: "Review",
+              target_project_ref: ref,
+            },
+          ],
+        },
+      });
+      if (ref === "@missing") {
+        expect(() => acceptInboxDraft(db, draft.id, config)).toThrow(/Project not found/);
+        expect(getInboxDraftById(db, draft.id)?.status).toBe("pending");
+      } else {
+        const result = acceptInboxDraft(db, draft.id, config);
+        expect(getNodeById(db, result.tasks[0]?.parent_id ?? "")?.parent_id).toBe(project.id);
+      }
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("undo restores a pending batch, preserves reused projects and refuses changed checklists", () => {
+  const { db, config } = makeDbAndConfig();
+  try {
+    const project = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      slug: "paper27",
+      title: "Paper",
+    });
+    const draft = createInboxDraft(db, {
+      source: "pipe",
+      route_used: "private",
+      raw_text: "draft",
+      parse_state: "parsed",
+      parsed_payload: {
+        summary: "Draft",
+        suggested_area: "research",
+        tasks: ["One", "Two"].map((title) => ({
+          title,
+          area_key: "research",
+          target_stage_title: "Review",
+          target_project_ref: "@paper27",
+          checklist: ["Test"],
+        })),
+        milestones: [
+          {
+            area_key: "research",
+            target_project_ref: "paper27",
+            venue: "Conference",
+            phase: "full",
+            deadline_at: "2030-01-01",
+          },
+        ],
+      },
+    });
+    acceptInboxDraft(db, draft.id, config);
+    expect(undoLastActivity(db)?.action).toBe("apply_draft");
+    expect(listNodes(db).map((n) => n.id)).toEqual([project.id]);
+    expect(listMilestones(db)).toHaveLength(0);
+    expect(getInboxDraftById(db, draft.id)?.status).toBe("pending");
+    const result = acceptInboxDraft(db, draft.id, config);
+    addChecklistItem(db, result.tasks[0]?.id ?? "", "Another edit");
+    expect(undoLastActivity(db)?.message).toContain("changed");
+    expect(listNodes(db)).toHaveLength(4);
+    expect(getInboxDraftById(db, draft.id)?.status).toBe("accepted");
+  } finally {
+    db.close();
+  }
+});
+
+test("acceptance rejects a stale preview after another WAL writer edits the draft", () => {
+  const dir = mkdtempSync(join(tmpdir(), "slt-review-"));
+  const dbPath = join(dir, "review.db");
+  const db = openDatabase({ dbPath });
+  const other = openDatabase({ dbPath });
+  try {
+    const draft = createInboxDraft(db, {
+      raw_text: "notes",
+      source: "manual",
+      parse_state: "parsed",
+      parsed_payload: {
+        summary: "One",
+        suggested_area: "oss",
+        tasks: [{ title: "Original", area_key: "oss" }],
+      },
+    });
+    updateInboxDraft(other, draft.id, {
+      parsed_payload: {
+        summary: "Two",
+        suggested_area: "oss",
+        tasks: [{ title: "Replacement", area_key: "oss" }],
+      },
+    });
+    expect(() =>
+      acceptInboxDraft(db, draft.id, ConfigSchema.parse({}), { expectedDraft: draft }),
+    ).toThrow(/changed/);
+    expect(listNodes(db)).toHaveLength(0);
+    expect(getInboxDraftById(other, draft.id)?.status).toBe("pending");
+  } finally {
+    db.close(true);
+    other.close(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

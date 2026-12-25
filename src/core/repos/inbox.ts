@@ -6,9 +6,10 @@ import {
   DecomposeDraftSchema,
   UpdateTaskProposalSchema,
 } from "../schemas/draft.ts";
-import { parseConferenceDeadline, parseTimeInput } from "../services/time.ts";
+import { formatLocalDateTime, parseConferenceDeadline, parseTimeInput } from "../services/time.ts";
 import type { InboxParseState, MilestoneRecord, NodeRecord } from "../types.ts";
 import { addChecklistItem } from "./checklists.ts";
+import { beginDraftBatch } from "./draft-batch.ts";
 import { createMilestone } from "./milestones.ts";
 import {
   createNode,
@@ -80,6 +81,7 @@ export interface ListInboxDraftsOptions {
 export interface ApplyDecomposeDraftOptions {
   areaKeyOverride?: string;
   projectRefOverride?: string;
+  expectedDraft?: InboxDraftRecord;
   actor?: string;
   now?: Date;
 }
@@ -119,13 +121,50 @@ function mapDraftRow(row: InboxDraftRow): InboxDraftRecord {
   };
 }
 
-function normalizeOptionalTime(raw: string | null, now: Date): string | null {
+export function normalizeOptionalTime(raw: string | null | undefined, now: Date): string | null {
   if (!raw?.trim()) return null;
   try {
     return parseTimeInput(raw, now);
-  } catch {
-    return parseConferenceDeadline(raw, "AoE");
+  } catch (error) {
+    const parsed = parseConferenceDeadline(raw, "AoE");
+    if (!parsed) throw error;
+    return parsed;
   }
+}
+
+function dayOnly(raw: string | null | undefined): boolean {
+  return /^(?:today|tomorrow|tmr|\d{4}-\d{2}-\d{2})$/i.test(raw?.trim() ?? "");
+}
+
+// A day alone is a valid deadline, but converting it into an appointment
+// creates a fictitious 23:59:59 event and may trigger a late notification.
+export function normalizeDraftTaskTimes(
+  task: {
+    due_at?: string | null;
+    scheduled_at?: string | null;
+    defer_until?: string | null;
+    notes?: string;
+  },
+  now: Date,
+) {
+  let scheduled = normalizeOptionalTime(task.scheduled_at, now);
+  let notes = task.notes ?? "";
+  if (scheduled && dayOnly(task.scheduled_at)) {
+    const day = formatLocalDateTime(scheduled).slice(0, 10);
+    if (!notes.includes(day)) notes = [notes, day].filter(Boolean).join("\n");
+    scheduled = null;
+  }
+  return {
+    notes,
+    scheduled_at: scheduled,
+    due_at: normalizeOptionalTime(task.due_at, now),
+    defer_until: normalizeOptionalTime(task.defer_until, now),
+  };
+}
+
+export function normalizeScheduleUpdate(raw: string | null, now: Date): string | null {
+  if (dayOnly(raw)) throw new Error("Specify a time before changing an existing appointment.");
+  return normalizeOptionalTime(raw, now);
 }
 
 function normalizeAreaKey(config: SlatuiConfig, raw: string | null | undefined): string {
@@ -142,7 +181,7 @@ export function createInboxDraft(db: Database, input: CreateInboxDraftInput): In
   const parseState = input.parse_state ?? "parsed";
   const payload = input.parsed_payload ?? {};
 
-  db.prepare(
+  db.query(
     `INSERT INTO inbox_drafts (
       id, area_key, source, route_used, model_used, parse_state,
       raw_text, parsed_payload_json, status, created_at, resolved_at
@@ -219,7 +258,7 @@ export function updateInboxDraft(
   const nextParseState = patch.parse_state ?? existing.parse_state;
   const nextPayload = patch.parsed_payload ?? existing.parsed_payload;
 
-  db.prepare(
+  db.query(
     `UPDATE inbox_drafts
      SET area_key = ?1, route_used = ?2, model_used = ?3, parse_state = ?4, parsed_payload_json = ?5
      WHERE id = ?6`,
@@ -242,7 +281,7 @@ export function discardInboxDraft(db: Database, id: string): InboxDraftRecord {
   }
 
   const now = new Date().toISOString();
-  db.prepare("UPDATE inbox_drafts SET status = 'discarded', resolved_at = ?1 WHERE id = ?2").run(
+  db.query("UPDATE inbox_drafts SET status = 'discarded', resolved_at = ?1 WHERE id = ?2").run(
     now,
     id,
   );
@@ -259,6 +298,19 @@ export function applyDecomposeDraft(
   draftPayload: DecomposeDraft,
   config: SlatuiConfig,
   opts: ApplyDecomposeDraftOptions = {},
+): ApplyDecomposeDraftResult {
+  return db.transaction(() => {
+    const finish = beginDraftBatch(db);
+    const result = applyItems(db, draftPayload, config, opts);
+    finish();
+    return result;
+  })();
+}
+function applyItems(
+  db: Database,
+  draftPayload: DecomposeDraft,
+  config: SlatuiConfig,
+  opts: ApplyDecomposeDraftOptions,
 ): ApplyDecomposeDraftResult {
   const draft = DecomposeDraftSchema.parse(draftPayload);
   const now = opts.now ?? new Date();
@@ -301,9 +353,8 @@ export function applyDecomposeDraft(
       let targetProject: NodeRecord | null = overrideProject;
       if (!targetProject && taskDraft.target_project_ref) {
         const resolved = resolveProjectRef(db, taskDraft.target_project_ref);
-        if (resolved) {
-          targetProject = resolved;
-        }
+        if (!resolved) throw new Error(`Project not found: ${taskDraft.target_project_ref}`);
+        targetProject = resolved;
       }
       if (!targetProject && createdOrReusedProject) {
         targetProject = createdOrReusedProject;
@@ -313,6 +364,8 @@ export function applyDecomposeDraft(
         ? targetProject.area_key
         : normalizeAreaKey(config, opts.areaKeyOverride ?? taskDraft.area_key);
 
+      if (!targetProject && taskDraft.target_stage_title?.trim())
+        throw new Error("A stage requires a project.");
       let parentId: string | null = targetProject?.id ?? null;
 
       if (targetProject && taskDraft.target_stage_title?.trim()) {
@@ -345,15 +398,13 @@ export function applyDecomposeDraft(
         parent_id: parentId,
         node_type: "task",
         title: taskDraft.title,
-        notes: taskDraft.notes,
+        ...normalizeDraftTaskTimes(taskDraft, now),
         kind: taskDraft.kind || "misc",
         status: taskDraft.status,
         priority: taskDraft.priority,
         privacy: parentPrivacy ?? resolveAreaPrivacy(config, areaKey),
         external_ref: taskDraft.external_ref,
         blocker_note: taskDraft.blocker_note,
-        defer_until: normalizeOptionalTime(taskDraft.defer_until, now),
-        due_at: normalizeOptionalTime(taskDraft.due_at, now),
         recurrence: taskDraft.recurrence,
       });
 
@@ -371,7 +422,8 @@ export function applyDecomposeDraft(
       let targetProject: NodeRecord | null = overrideProject;
       if (!targetProject && msDraft.target_project_ref) {
         const resolved = resolveProjectRef(db, msDraft.target_project_ref);
-        if (resolved) targetProject = resolved;
+        if (!resolved) throw new Error(`Project not found: ${msDraft.target_project_ref}`);
+        targetProject = resolved;
       }
       if (!targetProject && createdOrReusedProject) {
         targetProject = createdOrReusedProject;
@@ -418,6 +470,8 @@ export function acceptInboxDraft(
     if (!draft) {
       throw new Error(`Inbox draft not found: ${id}`);
     }
+    if (opts.expectedDraft && JSON.stringify(draft) !== JSON.stringify(opts.expectedDraft))
+      throw new Error("Draft changed elsewhere. Review again.");
     if (draft.status !== "pending") {
       throw new Error(`Inbox draft ${id} is already ${draft.status}.`);
     }
@@ -428,13 +482,15 @@ export function acceptInboxDraft(
     }
 
     let result: ApplyDecomposeDraftResult;
+    let finish: () => void;
     if (draft.parsed_payload.proposal_type === "update_task") {
       const proposal = UpdateTaskProposalSchema.parse(draft.parsed_payload);
       const target = resolveNodeRef(db, proposal.ref);
-      if (!target) {
+      if (target?.node_type !== "task") {
         throw new Error(`Task not found for inbox update proposal: ${proposal.ref}`);
       }
       const now = opts.now ?? new Date();
+      finish = beginDraftBatch(db, id, target.id);
       const input = proposal.patch;
       const hasFieldPatch =
         input.title !== undefined ||
@@ -457,7 +513,7 @@ export function acceptInboxDraft(
             ? { defer_until: normalizeOptionalTime(input.defer_until, now) }
             : {}),
           ...(input.scheduled_at !== undefined
-            ? { scheduled_at: normalizeOptionalTime(input.scheduled_at, now) }
+            ? { scheduled_at: normalizeScheduleUpdate(input.scheduled_at, now) }
             : {}),
           ...(input.notes !== undefined ? { notes: input.notes } : {}),
         });
@@ -489,15 +545,17 @@ export function acceptInboxDraft(
       const parsedPayload = DecomposeDraftSchema.parse(draft.parsed_payload);
       // Only force-override task/milestone areas when caller explicitly passes areaKeyOverride;
       // preserve per-item area_key inside multi-area drafts.
-      result = applyDecomposeDraft(db, parsedPayload, config, opts);
+      finish = beginDraftBatch(db, id);
+      result = applyItems(db, parsedPayload, config, opts);
     }
 
     const now = new Date().toISOString();
-    db.prepare("UPDATE inbox_drafts SET status = 'accepted', resolved_at = ?1 WHERE id = ?2").run(
+    db.query("UPDATE inbox_drafts SET status = 'accepted', resolved_at = ?1 WHERE id = ?2").run(
       now,
       id,
     );
 
+    finish();
     return result;
   });
 

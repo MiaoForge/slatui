@@ -16,6 +16,7 @@ import type {
 import { listRecentActivity, markActivityUndone, recordActivity } from "./activity.ts";
 import { listChecklists } from "./checklists.ts";
 import { countUnresolvedBlockers, listBlockers, listDependents } from "./deps.ts";
+import { undoDraftBatch } from "./draft-batch.ts";
 import { mapNodeRow, type NodeRow } from "./node-mapper.ts";
 
 export interface CreateNodeInput {
@@ -89,6 +90,7 @@ export interface ListNodesOptions {
 }
 
 export interface ListBoardTasksOptions {
+  searchChecklist?: boolean;
   areaKey?: string;
   scopeNodeId?: string;
   status?: NodeStatus;
@@ -236,7 +238,7 @@ export function resolveNodeRef(db: Database, ref: string): NodeRecord | null {
 }
 
 export function resolveProjectRef(db: Database, ref: string): NodeRecord | null {
-  const node = resolveNodeRef(db, ref);
+  const node = resolveNodeRef(db, ref.trim().replace(/^@/, ""));
   if (node?.node_type !== "project") {
     return null;
   }
@@ -744,6 +746,7 @@ export function archiveDoneTasks(
 
 export function undoLastActivity(db: Database): UndoResult | null {
   const undoableActions = new Set([
+    "apply_draft",
     "create",
     "update",
     "move",
@@ -756,7 +759,10 @@ export function undoLastActivity(db: Database): UndoResult | null {
   const tx = db.transaction(() => {
     const recent = listRecentActivity(db, { limit: 100 });
     const target = recent.find(
-      (entry) => undoableActions.has(entry.action) && entry.payload.undone !== true,
+      (entry) =>
+        undoableActions.has(entry.action) &&
+        !entry.payload.draft_member &&
+        entry.payload.undone !== true,
     );
     if (!target) {
       return null;
@@ -766,6 +772,15 @@ export function undoLastActivity(db: Database): UndoResult | null {
     let message = `Undid ${target.action}`;
 
     switch (target.action) {
+      case "apply_draft":
+        if (!undoDraftBatch(db, target.payload))
+          return {
+            action: target.action,
+            node_id: null,
+            message: "Cannot undo: draft items changed since acceptance.",
+          };
+        message = "Undid draft batch";
+        break;
       case "create": {
         if (target.node_id) {
           db.prepare("DELETE FROM nodes WHERE id = ?1").run(target.node_id);
@@ -1072,10 +1087,14 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
   if (options.search?.trim()) {
     const rawQuery = options.search.trim();
     const pattern = `%${rawQuery.replace(/^#/, "")}%`;
+    const checklist = options.searchChecklist
+      ? " OR EXISTS (SELECT 1 FROM checklists c WHERE c.node_id = nodes.id AND c.title LIKE ?)"
+      : "";
     clauses.push(
-      "(title LIKE ? OR notes LIKE ? OR tags_json LIKE ? OR external_ref LIKE ? OR CAST(seq_id AS TEXT) = ?)",
+      `(title LIKE ? OR notes LIKE ? OR tags_json LIKE ? OR external_ref LIKE ? OR CAST(seq_id AS TEXT) = ?${checklist})`,
     );
     params.push(pattern, pattern, pattern, pattern, rawQuery.replace(/^#/, ""));
+    if (options.searchChecklist) params.push(pattern);
   }
 
   const rows = db

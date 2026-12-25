@@ -9,6 +9,7 @@ export const DraftTaskSchema = z.object({
   priority: z.enum(["low", "med", "high", "urgent"]).default("med"),
   status: z.enum(["backlog", "in_progress", "waiting"]).default("backlog"),
   due_at: z.string().nullable().default(null),
+  scheduled_at: z.string().nullable().optional(),
   defer_until: z.string().nullable().default(null),
   external_ref: z.string().nullable().default(null),
   recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).nullable().default(null),
