@@ -179,6 +179,7 @@ misc    = { color = "#a6adc8" }
 [sync]
 ccfddl_url = "https://ccfddl.com/conference/allconf.yml"
 auto_sync_interval_hours = 24
+ai_conference_lookup = true
 notify_on_conf_change = true
 
 [notifications]
@@ -472,6 +473,16 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 1. 请求 `ccfddl_url` 携带 `If-None-Match` (ETag)；`304` 时跳过上游 YAML 解析（仍合并检查本地 `conferences.toml`）。
 2. 事务内逐条对比 `conference_catalog` 旧快照，若该 `conf_key` 在 `conference_watches` 中，识别 `NEW_EDITION` / `TBD_RESOLVED` / `DEADLINE_MOVED` / `MILESTONE_ADDED` 并写入 `conference_changes`。
 3. 联动更新已绑定项目里程碑：仅更新 `source = 'conference' AND locked = 0` 的行，**严禁覆盖用户锁定的里程碑**。
+
+**AI 按需查询**走独立的只读路径。CLI 和 Radar 共用本地会议库检索，支持将 `ISSTA 2027`
+拆成名称和届次筛选。AI 工具在本地未命中或上次同步超过 `auto_sync_interval_hours` 时，
+可按 `ccfddl_url` 拉取公开目录，复用同一套 YAML 和时区解析逻辑。指定会议和年份后，
+查不到截止时间或用户要求官网核实时，可在本地检索 Researchr 的公开索引，读取相符届次
+官网的研究论文日程。网络请求限制响应大小、超时和重定向，不接受模型指定的地址。
+
+查询结果在当前对话内供补问与计划预览复用。查询本身不调用同步事务，不修改会议库、
+同步时间、关注列表或已绑定的项目。设置 `sync.ai_conference_lookup = false` 可关闭 AI
+的在线查询，保留本地检索和显式同步。计划中采纳的时间是当次快照，后续联动须显式绑定。
 
 ### 7.3 一键改投（Re-target）事务
 将旧 `project_submissions` 置为 `is_active = 0`（`withdrawn`/`rejected`），旧会议派生的未完成里程碑置为 `skipped`，创建新 `project_submissions (is_active = 1)` 并从目标会议派生新里程碑；项目下全部 `stage`/`task`/`checklists` 原封不动保留。

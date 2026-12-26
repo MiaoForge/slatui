@@ -213,9 +213,26 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `remaining_after?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `rank_range?`, `limit?`, `offset?`, `answer_fields?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
-| `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
+| `query_conferences` | 检索会议届次、投稿轮次与各阶段时间，或查询关注会议的倒计时和未读变更 | `watched_only?`, `query?`, `year?`, `sub?`, `rank_ccf?`, `include_past?`, `verify_official?` |
 | `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询日历总览。省略 `event_type` 时会同时列出日程、截止和未来延后项 | `days?`, `event_type?`, `area_key?` |
 | `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
+
+**会议查询与投稿计划**
+
+1. 用户明确会议和届次后，问答和规划均可先调用 `query_conferences({query: "ISSTA", year: 2027})`。
+   工具也接受 `query: "ISSTA 2027"`。只查看关注列表时仅读本地数据，受限作用域沿用访问限制。
+2. 本地信息不足时可按需查询公开目录。明确要求官网核验时传 `verify_official: true`。
+   Web 检索范围为 Researchr 收录的届次及其研究论文日程。请求中不拼接用户原文或卡片内容，
+   私有模型路由保持不变。可在 `[sync]` 下设置 `ai_conference_lookup = false` 关闭联网。
+3. 区分已查到、未收录和来源不可用。答复写明来源、年份、轮次和时区，分清摘要、全文、
+   作者回复、最终通知和终稿。日期未公布时保留待定，遇到多轮或冲突时说明需选择的内容。
+   如果本轮只查询会议且唯一可信的结果需要配合补问展示，程序直接显示日程和来源，
+   并排给出本地时间与原时区时间。模型只提供需要用户回答的问题。
+4. 同一投稿项目包含多项交付物时，`submit_intake` 使用 `shape: "tree"` 并在
+   `project.conference_id` 中引用本次对话查到的记录。程序根据原始时间生成项目里程碑，
+   模型无需把日期抄到 `project.deadline` 或各任务。补问只收集缺失的个人目标或必要选择，
+   写入仍经过原有预览、确认或收件箱流程。后续官方核验如发现同一届的日期冲突，
+   先前的记录也会失去自动生成里程碑的资格。
 
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
 

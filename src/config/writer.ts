@@ -75,6 +75,7 @@ areas = ["all"]
 [sync]
 ccfddl_url = "https://ccfddl.com/conference/allconf.yml"
 auto_sync_interval_hours = 24
+ai_conference_lookup = true
 notify_on_conf_change = true
 
 [notifications]
@@ -120,7 +121,11 @@ const PLAINTEXT_KEY_PREFIX_RE = /^(sk-|aiza|gsk_|hf_|ghp_|gho_|xai-|ant-)/i;
 const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const PLAINTEXT_API_KEY_SEGMENT_RE = /^api[_-]?key$/i;
 
-const BOOLEAN_KEYS = new Set(["ui.transparent", "sync.notify_on_conf_change"]);
+const BOOLEAN_KEYS = new Set([
+  "ui.transparent",
+  "sync.ai_conference_lookup",
+  "sync.notify_on_conf_change",
+]);
 
 const INT_KEYS = new Set([
   "general.archive_done_after_days",

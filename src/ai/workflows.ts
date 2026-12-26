@@ -3,7 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 import { APICallError, type ModelMessage, stepCountIs, streamText } from "ai";
 import { loadIntakeSpec } from "../config/intake.ts";
 import { type CliWriteMode, getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
-import { getSyncMeta, setSyncMeta } from "../core/repos/conferences.ts";
+import {
+  getSyncMeta,
+  setSyncMeta,
+  type VerifiedConferenceEntry,
+} from "../core/repos/conferences.ts";
 import {
   createInboxDraft,
   type InboxDraftRecord,
@@ -25,6 +29,7 @@ import {
 } from "../core/services/query.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import type { NodeStatus } from "../core/types.ts";
+import type { FetchLike } from "../sync/ccfddl.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
 import {
   applyDeterministicSlotAnswers,
@@ -67,7 +72,9 @@ import {
   type ClarificationAnswer,
   type ClarificationRequest,
   commitStagedPlan,
+  conferenceEvidence,
   detectPromptLanguage,
+  formatConferenceSummary,
   formatPreviewTime,
   formatStagedPlanPreview,
   hasStagedMutations,
@@ -198,6 +205,7 @@ export interface NaturalLanguageCliOptions extends CommonAiWorkflowOptions {
   onToolCall?: (name: string) => void;
   onStartRoute?: (route: ResolvedAiRoute) => void;
   onTextDelta?: (delta: string) => void;
+  lookupFetchImpl?: FetchLike;
 }
 
 export interface NaturalLanguageCliResult {
@@ -419,8 +427,18 @@ export async function runNaturalLanguageCli(
 
   const intakeSchemaPrompt = intakeSpec ? buildIntakeSchemaPrompt(intakeSpec, lang) : undefined;
   const userTexts: string[] = [trimmed];
-  const buildTurnSystem = (allowClarification: boolean): string =>
-    [
+  const verifiedConferences = new Map<string, VerifiedConferenceEntry>();
+  const formatVerifiedConferencesBlock = (): string => {
+    if (verifiedConferences.size === 0) return "";
+    const items = Array.from(verifiedConferences.values(), (c) => conferenceEvidence(c, lang));
+    return [
+      "Verified conference records from this conversation (reference by project.conference_id; do not transcribe dates onto tasks or relabel local times as the source timezone):",
+      JSON.stringify(items),
+    ].join("\n");
+  };
+  const buildTurnSystem = (allowClarification: boolean): string => {
+    const confBlock = formatVerifiedConferencesBlock();
+    return [
       composeSkillPrompt(options.readOnly ? "read_query" : "capture_and_revise", {
         lang,
         allowClarification,
@@ -429,9 +447,11 @@ export async function runNaturalLanguageCli(
       "",
       "Workspace snapshot:",
       skeleton,
+      ...(confBlock ? ["", confBlock] : []),
       queryAccountingRule(lang, { terminalResults: enableTerminalResults }),
       ...(options.readOnly ? [] : [captureItemCheckRule(lang, { itemTimes: true })]),
     ].join("\n");
+  };
 
   const runTurn = async (
     messages: ModelMessage[],
@@ -456,6 +476,10 @@ export async function runNaturalLanguageCli(
     }
     let degradedTerminal = false;
     let stepReadCount = 0;
+    let turnReadCalls = 0;
+    let turnNonConfRead = false;
+    let turnConfLookupInvalid = false;
+    const turnConfIds = new Set<string>();
     let stepPlanCount = 0;
     let stepIntakeCount = 0;
     let stepClarifyCount = 0;
@@ -476,8 +500,15 @@ export async function runNaturalLanguageCli(
     const turnReadTools = buildReadTools(db, config, now, scope, {
       enableTerminalResults,
       lang,
-      onReadToolCall: () => {
+      verifiedConferences,
+      lookupFetchImpl: options.lookupFetchImpl,
+      abortSignal: options.abortSignal,
+      onReadToolCall: (toolName) => {
         stepReadCount += 1;
+        turnReadCalls += 1;
+        if (toolName !== "query_conferences") {
+          turnNonConfRead = true;
+        }
       },
       onToolError: () => {
         stepHasWriteError = true;
@@ -531,6 +562,7 @@ export async function runNaturalLanguageCli(
             scope,
             intakeSpec,
             userTexts,
+            verifiedConferences,
             allowClarification,
             onStagePlan: (plan) => {
               stepPlanCount += 1;
@@ -656,6 +688,11 @@ export async function runNaturalLanguageCli(
       for await (const part of stream.fullStream) {
         if (part.type === "tool-error") {
           stepHasWriteError = true;
+          if (part.toolName === "query_conferences") {
+            turnConfLookupInvalid = true;
+          } else if (readToolNames.includes(part.toolName)) {
+            turnNonConfRead = true;
+          }
           if (part.toolName === "query_tasks") {
             stepSawQueryToolError = true;
             if (inputRequestsOutputContract(part.input)) {
@@ -667,6 +704,30 @@ export async function runNaturalLanguageCli(
           }
         } else if (part.type === "tool-result") {
           collectAnswerLiterals(part.output, protectedLiterals);
+          if (part.toolName === "query_conferences") {
+            const out = part.output as {
+              status?: unknown;
+              has_conflict?: unknown;
+              conferences?: ReadonlyArray<{ id?: unknown }>;
+            } | null;
+            if (
+              !out ||
+              typeof out !== "object" ||
+              out.status !== "found" ||
+              out.has_conflict === true ||
+              !Array.isArray(out.conferences) ||
+              out.conferences.length !== 1
+            ) {
+              turnConfLookupInvalid = true;
+            } else {
+              const id = out.conferences[0]?.id;
+              if (typeof id === "string" && id.trim().length > 0) {
+                turnConfIds.add(id.trim());
+              } else {
+                turnConfLookupInvalid = true;
+              }
+            }
+          }
           if (
             (isWriteTool(part.toolName) || part.toolName === "query_tasks") &&
             part.output &&
@@ -801,6 +862,30 @@ export async function runNaturalLanguageCli(
         }
       }
       filter.flush();
+      const [onlyConfId] = turnConfIds;
+      const verifiedClarifyConf =
+        enableTerminalResults &&
+        allowClarification &&
+        !options.readOnly &&
+        pendingClarification !== null &&
+        terminalText === null &&
+        !hasStagedMutations(stagedPlan) &&
+        stagedIntake === null &&
+        turnReadCalls > 0 &&
+        !turnNonConfRead &&
+        !turnConfLookupInvalid &&
+        turnConfIds.size === 1 &&
+        onlyConfId
+          ? verifiedConferences.get(onlyConfId)
+          : undefined;
+      if (verifiedClarifyConf && pendingClarification !== null) {
+        clearBufferedText();
+        const prev: ClarificationRequest = pendingClarification;
+        pendingClarification = {
+          ...prev,
+          reason: formatConferenceSummary(verifiedClarifyConf, lang),
+        };
+      }
       const finalPlain = isFinalPlainText();
       if (terminalText !== null) {
         options.onTextDelta?.(terminalText);
@@ -873,6 +958,7 @@ export async function runNaturalLanguageCli(
         lang,
         round,
         askedSlotKeys,
+        verifiedConferences,
       );
 
       if (
@@ -896,6 +982,7 @@ export async function runNaturalLanguageCli(
             lang,
             scope,
             userTexts,
+            verifiedConferences,
           ),
           wasCancelled: false,
         };
@@ -925,6 +1012,7 @@ export async function runNaturalLanguageCli(
             lang,
             scope,
             userTexts,
+            verifiedConferences,
           ),
           wasCancelled: false,
         };
@@ -952,6 +1040,7 @@ export async function runNaturalLanguageCli(
         now,
         lang,
         skeleton,
+        verifiedConferenceSummary: formatVerifiedConferencesBlock() || undefined,
         temperature: route.profile.temperature,
         timeoutMs: config.ai.timeout_ms,
         abortSignal: options.abortSignal,
@@ -1203,6 +1292,7 @@ export async function runNaturalLanguageCli(
             now,
             lang,
             skeleton,
+            verifiedConferenceSummary: formatVerifiedConferencesBlock() || undefined,
             temperature: route.profile.temperature,
             timeoutMs: config.ai.timeout_ms,
             abortSignal: options.abortSignal,
@@ -1217,6 +1307,7 @@ export async function runNaturalLanguageCli(
             lang,
             scope,
             userTexts,
+            verifiedConferences,
           );
         } else {
           history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });

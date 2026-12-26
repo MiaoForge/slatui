@@ -333,6 +333,14 @@ function resolveTimezoneOffsetMinutes(timezone: string | null | undefined): numb
   return null;
 }
 
+export function formatConferenceSourceTime(iso: string, timezone: string): string | null {
+  if (!timezone.trim()) return null;
+  const offset = resolveTimezoneOffsetMinutes(timezone);
+  const timestamp = Date.parse(iso);
+  if (offset === null || !Number.isFinite(timestamp)) return null;
+  return new Date(timestamp + offset * 60_000).toISOString().slice(0, 19).replace("T", " ");
+}
+
 export function parseConferenceDeadline(
   rawDate: string | null | undefined,
   timezone?: string | null,

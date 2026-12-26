@@ -5229,3 +5229,437 @@ test("terminal Q&A conservatively unwraps one outer <answer> wrapper and gates e
     db.close();
   }
 });
+
+test("two-turn conference planning verifies dates read-only, preserves record across clarification, derives milestones, and rejects forged ids", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      sync: {
+        ccfddl_url: "https://ccfddl.invalid/allconf.yml",
+        ai_conference_lookup: true,
+        auto_sync_interval_hours: 24,
+      },
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        cli_write_mode: "confirm",
+        max_tool_steps: 4,
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "local-test",
+          },
+        },
+      },
+    });
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const ccfYaml = `
+- title: ISSTA
+  description: ACM SIGSOFT International Symposium on Software Testing and Analysis
+  sub: SE
+  rank:
+    ccf: A
+  confs:
+    - year: 2027
+      id: issta27
+      link: https://conf.researchr.org/home/issta-2027
+      timeline:
+        - abstract_deadline: '2027-01-08 23:59:59'
+          deadline: '2027-01-11 23:59:59'
+          rebuttal_deadline: '2027-03-25 23:59:59'
+          decision_deadline: '2027-06-17 23:59:59'
+      timezone: AoE
+      date: September 7-10, 2027
+      place: Singapore
+`;
+
+    let callIdx = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        const idx = callIdx++;
+        if (idx === 0) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                {
+                  type: "tool-call",
+                  toolCallId: "q1",
+                  toolName: "query_conferences",
+                  input: JSON.stringify({ query: "ISSTA 2027" }),
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        }
+        if (idx === 1) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                {
+                  type: "tool-call",
+                  toolCallId: "a1",
+                  toolName: "ask_user",
+                  input: JSON.stringify({
+                    reason: "已查到 ISSTA 2027 截止节点",
+                    questions: ["请补充你想拆分的交付物任务"],
+                  }),
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        }
+        if (idx === 2) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                {
+                  type: "tool-call",
+                  toolCallId: "bad-intake",
+                  toolName: "submit_intake",
+                  input: JSON.stringify({
+                    shape: "tree",
+                    archetype: "plan",
+                    project: {
+                      slug: "issta-2027",
+                      title: "ISSTA 2027",
+                      area: "research",
+                      conference_id: "forged:issta27",
+                    },
+                    items: [{ archetype: "deliverable", title: "论文" }],
+                  }),
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "ok-intake",
+                toolName: "submit_intake",
+                input: JSON.stringify({
+                  shape: "tree",
+                  archetype: "plan",
+                  project: {
+                    slug: "issta-2027",
+                    title: "ISSTA 2027",
+                    area: "research",
+                    conference_id: "ccfddl:issta27:main",
+                  },
+                  items: [
+                    { archetype: "deliverable", title: "实验", kind: "exp" },
+                    { archetype: "deliverable", title: "论文", kind: "paper" },
+                    { archetype: "deliverable", title: "给导师的 slide", kind: "doc" },
+                  ],
+                }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    let capturedPreview = "";
+    const res = await runNaturalLanguageCli(db, config, "我在冲击 ISSTA 2027", {
+      now,
+      lang: "zh",
+      isTTY: true,
+      writeMode: "confirm",
+      explicitRoute: "local",
+      lookupFetchImpl: async () => new Response(ccfYaml, { status: 200 }),
+      modelFactory: () => model,
+      askUser: async () => ({
+        action: "answer",
+        text: "实验、论文，包括给导师的 slide；截至日期你应该查询 ISSTA 2027 的截止时间",
+      }),
+      reviewPlan: async (_plan, preview) => {
+        capturedPreview = preview;
+        return { action: "yes" };
+      },
+    });
+
+    // Step 1 tool output pre-renders explicit local TZ + source TZ + distinct countdowns.
+    const step2Prompt = JSON.stringify(model.doStreamCalls[1]?.prompt ?? []);
+    expect(step2Prompt).toContain("原时区 AoE");
+    expect(step2Prompt).toContain("abstract_countdown");
+    expect(step2Prompt).toContain("full_paper_countdown");
+    // Turn 2 system carries the verified conference block across clarification.
+    const turn2System = JSON.stringify(model.doStreamCalls[2]?.prompt ?? []);
+    expect(turn2System).toContain("ccfddl:issta27:main");
+    expect(turn2System).toContain("原时区 AoE");
+    // Forged conference_id returned an error before valid retry succeeded.
+    const step4Prompt = JSON.stringify(model.doStreamCalls[3]?.prompt ?? []);
+    expect(step4Prompt).toContain("not verified in this conversation");
+
+    // Preview shows accurate local offset, source TZ, rebuttal="作者回复", and provenance.
+    expect(capturedPreview).toContain("摘要");
+    expect(capturedPreview).toContain("全文");
+    expect(capturedPreview).toContain("作者回复");
+    expect(capturedPreview).toContain("结果");
+    expect(capturedPreview).toContain("原时区 AoE");
+    expect(capturedPreview.match(/ccf-ddl/gi)).toHaveLength(1);
+    expect(capturedPreview).toContain("https://conf.researchr.org/home/issta-2027");
+
+    // Write receipt distinguishes each milestone phase.
+    expect(res.writeEffects.some((e) => e.includes("(摘要)"))).toBe(true);
+    expect(res.writeEffects.some((e) => e.includes("(全文)"))).toBe(true);
+    expect(res.writeEffects.some((e) => e.includes("(作者回复)"))).toBe(true);
+    expect(res.writeEffects.some((e) => e.includes("(结果)"))).toBe(true);
+
+    // DB has 1 project, 3 tasks with NO copied deadline, 4 exact milestones, and ZERO catalog writes.
+    const projects = db
+      .query<{ id: string }, []>("SELECT id FROM nodes WHERE node_type = 'project'")
+      .all();
+    expect(projects).toHaveLength(1);
+    const tasks = db
+      .query<{ title: string; due_at: string | null }, []>(
+        "SELECT title, due_at FROM nodes WHERE node_type = 'task'",
+      )
+      .all();
+    expect(tasks.map((t) => t.title).sort()).toEqual(["实验", "给导师的 slide", "论文"]);
+    expect(tasks.every((t) => t.due_at === null)).toBe(true);
+    const msRows = db
+      .query<{ phase: string; deadline_at: string; timezone: string }, []>(
+        "SELECT phase, deadline_at, timezone FROM milestones ORDER BY deadline_at ASC",
+      )
+      .all();
+    expect(msRows).toEqual([
+      { phase: "abstract", deadline_at: "2027-01-09T11:59:59.000Z", timezone: "AoE" },
+      { phase: "full", deadline_at: "2027-01-12T11:59:59.000Z", timezone: "AoE" },
+      { phase: "rebuttal", deadline_at: "2027-03-26T11:59:59.000Z", timezone: "AoE" },
+      { phase: "decision", deadline_at: "2027-06-18T11:59:59.000Z", timezone: "AoE" },
+    ]);
+    expect(db.query("SELECT COUNT(*) AS n FROM conference_catalog").get()).toEqual({ n: 0 });
+  } finally {
+    db.close();
+  }
+});
+
+test("unique verified conference suppresses ask_user preamble and replaces reason with program summary", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = ConfigSchema.parse({
+      sync: {
+        ccfddl_url: "https://ccfddl.invalid/allconf.yml",
+        ai_conference_lookup: true,
+        auto_sync_interval_hours: 24,
+      },
+      ai: {
+        default_privacy: "private",
+        default_private_profile: "local",
+        cli_write_mode: "confirm",
+        max_tool_steps: 4,
+        profiles: {
+          local: {
+            protocol: "openai-compatible",
+            trust: "private",
+            base_url: "http://127.0.0.1:8080/v1",
+            model: "local-test",
+          },
+        },
+      },
+    });
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const ccfYaml = `
+- title: ISSTA
+  description: ACM SIGSOFT International Symposium on Software Testing and Analysis
+  sub: SE
+  rank:
+    ccf: A
+  confs:
+    - year: 2027
+      id: issta27
+      link: https://conf.researchr.org/home/issta-2027
+      timeline:
+        - abstract_deadline: '2027-01-08 23:59:59'
+          deadline: '2027-01-11 23:59:59'
+          rebuttal_deadline: '2027-03-25 23:59:59'
+          decision_deadline: '2027-06-17 23:59:59'
+      timezone: AoE
+      date: September 7-10, 2027
+      place: Singapore
+`;
+
+    // Case 1: Unique verified conference replaces forged preamble & reason while keeping questions.
+    let step = 0;
+    const emitted: string[] = [];
+    const askedReqs: Array<{ reason: string | null; questions: string[] }> = [];
+    const res = await runNaturalLanguageCli(db, config, "我在冲击 ISSTA 2027", {
+      now,
+      lang: "zh",
+      enableTerminalResults: true,
+      isTTY: true,
+      writeMode: "confirm",
+      explicitRoute: "local",
+      lookupFetchImpl: async () => new Response(ccfYaml, { status: 200 }),
+      onTextDelta: (d) => emitted.push(d),
+      modelFactory: () =>
+        new MockLanguageModelV4({
+          doStream: async () => {
+            const idx = step++;
+            if (idx === 0) {
+              return {
+                stream: simulateReadableStream({
+                  chunks: [
+                    {
+                      type: "tool-call",
+                      toolCallId: "qc",
+                      toolName: "query_conferences",
+                      input: JSON.stringify({ query: "ISSTA 2027" }),
+                    },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                }),
+              };
+            }
+            return {
+              stream: simulateReadableStream({
+                chunks: [
+                  { type: "text-start", id: "t1" },
+                  {
+                    type: "text-delta",
+                    id: "t1",
+                    delta: "模型错算：2027-01-12 19:59 AoE（多加一天），来源官网",
+                  },
+                  { type: "text-end", id: "t1" },
+                  {
+                    type: "tool-call",
+                    toolCallId: "au",
+                    toolName: "ask_user",
+                    input: JSON.stringify({
+                      reason: "错误的模型 reason：19:59 AoE",
+                      questions: ["请补充你的交付物任务"],
+                    }),
+                  },
+                  {
+                    type: "finish",
+                    finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                    usage: makeUsage(),
+                  },
+                ],
+              }),
+            };
+          },
+        }),
+      askUser: async (req) => {
+        askedReqs.push(req);
+        return { action: "cancel" };
+      },
+    });
+    expect(res.cancelled).toBe(true);
+    expect(emitted.join("")).toBe("");
+    const askedReq = askedReqs[0];
+    expect(askedReq?.reason).toContain("ISSTA 2027 · CCF-DDL");
+    expect(askedReq?.reason).toContain("原时区 AoE 2027-01-11 23:59:59");
+    expect(askedReq?.reason).toContain("作者回复");
+    expect(askedReq?.reason).not.toContain("19:59 AoE");
+    expect(askedReq?.reason).not.toContain("来源官网");
+    expect(askedReq?.questions).toEqual(["请补充你的交付物任务"]);
+
+    // Case 2: Mixed read tool (query_tasks + query_conferences) preserves model preamble/reason.
+    let mixedStep = 0;
+    const mixedEmitted: string[] = [];
+    const mixedReqs: Array<{ reason: string | null; questions: string[] }> = [];
+    await runNaturalLanguageCli(db, config, "查任务和 ISSTA 2027", {
+      now,
+      lang: "zh",
+      enableTerminalResults: true,
+      isTTY: true,
+      writeMode: "confirm",
+      explicitRoute: "local",
+      lookupFetchImpl: async () => new Response(ccfYaml, { status: 200 }),
+      onTextDelta: (d) => mixedEmitted.push(d),
+      modelFactory: () =>
+        new MockLanguageModelV4({
+          doStream: async () => {
+            const idx = mixedStep++;
+            if (idx === 0) {
+              return {
+                stream: simulateReadableStream({
+                  chunks: [
+                    {
+                      type: "tool-call",
+                      toolCallId: "qt",
+                      toolName: "query_tasks",
+                      input: JSON.stringify({ area_key: "research" }),
+                    },
+                    {
+                      type: "tool-call",
+                      toolCallId: "qc2",
+                      toolName: "query_conferences",
+                      input: JSON.stringify({ query: "ISSTA 2027" }),
+                    },
+                    {
+                      type: "finish",
+                      finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                      usage: makeUsage(),
+                    },
+                  ],
+                }),
+              };
+            }
+            return {
+              stream: simulateReadableStream({
+                chunks: [
+                  { type: "text-start", id: "t2" },
+                  { type: "text-delta", id: "t2", delta: "混合读取前言" },
+                  { type: "text-end", id: "t2" },
+                  {
+                    type: "tool-call",
+                    toolCallId: "au2",
+                    toolName: "ask_user",
+                    input: JSON.stringify({
+                      reason: "原始 reason",
+                      questions: ["要新建哪些任务？"],
+                    }),
+                  },
+                  {
+                    type: "finish",
+                    finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                    usage: makeUsage(),
+                  },
+                ],
+              }),
+            };
+          },
+        }),
+      askUser: async (req) => {
+        mixedReqs.push(req);
+        return { action: "cancel" };
+      },
+    });
+    expect(mixedEmitted.join("")).toBe("混合读取前言");
+    expect(mixedReqs[0]?.reason).toBeNull();
+    expect(mixedReqs[0]?.questions).toEqual(["要新建哪些任务？"]);
+  } finally {
+    db.close();
+  }
+});

@@ -57,12 +57,88 @@ interface ConferenceChangeRow {
 
 export interface ListCatalogOptions {
   query?: string;
+  year?: number;
   sub?: string;
   rankCcf?: string;
   source?: ConferenceSource;
   upcomingOnly?: boolean;
   nowIso?: string;
   limit?: number;
+}
+
+export type VerifiedConferenceSource = ConferenceSource | "ccfddl_live" | "researchr";
+
+export interface VerifiedConferenceEntry {
+  id: string;
+  source: VerifiedConferenceSource;
+  conf_key: string;
+  title: string;
+  description: string;
+  sub: string;
+  rank_ccf: string | null;
+  year: number;
+  edition_id: string;
+  round_key: string;
+  round_label: string;
+  track?: string | null;
+  timezone: string | null;
+  abstract_at: string | null;
+  deadline_at: string | null;
+  rebuttal_at: string | null;
+  decision_at: string | null;
+  camera_ready_at?: string | null;
+  is_tbd: boolean;
+  date_text: string;
+  place: string;
+  link: string;
+  source_url: string;
+}
+
+export interface ParsedConferenceQuery {
+  text: string;
+  year: number | null;
+  tokens: string[];
+}
+
+const STANDALONE_YEAR_RE = /(?:^|[\s_-])((?:19|20)\d{2})(?=$|[\s_-])/;
+
+export function parseConferenceSearchQuery(rawQuery: string): ParsedConferenceQuery {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return { text: "", year: null, tokens: [] };
+
+  let year: number | null = null;
+  const yearMatch = STANDALONE_YEAR_RE.exec(trimmed);
+  let remainder = trimmed;
+  if (yearMatch?.[1]) {
+    year = Number(yearMatch[1]);
+    remainder =
+      trimmed.slice(0, yearMatch.index) +
+      " " +
+      trimmed.slice(yearMatch.index + yearMatch[0].length);
+  }
+  const normalized = remainder.replace(/\s+/g, " ").trim();
+  const tokens = normalized ? normalized.split(" ").filter(Boolean) : [];
+  return { text: normalized, year, tokens };
+}
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+export function formatConferenceVenueLabel(entry: {
+  conf_key: string;
+  year: number;
+  round_key: string;
+  round_label: string;
+}): string {
+  const shortYear = String(entry.year).slice(-2);
+  const roundSuffix =
+    entry.round_key !== "main" && entry.round_label
+      ? ` (${entry.round_label})`
+      : entry.round_key !== "main"
+        ? ` (${entry.round_key})`
+        : "";
+  return `${entry.conf_key} '${shortYear}${roundSuffix}`;
 }
 
 export interface WatchConferenceOptions {
@@ -172,10 +248,23 @@ export function listCatalog(
     clauses.push("(is_tbd = 1 OR (deadline_at IS NOT NULL AND deadline_at >= ?))");
     params.push(nowIso);
   }
-  if (options.query?.trim()) {
-    const q = `%${options.query.trim()}%`;
+  const parsedQuery = parseConferenceSearchQuery(options.query ?? "");
+  if (
+    options.year !== undefined &&
+    parsedQuery.year !== null &&
+    options.year !== parsedQuery.year
+  ) {
+    return [];
+  }
+  const resolvedYear = options.year ?? parsedQuery.year;
+  if (resolvedYear !== null) {
+    clauses.push("year = ?");
+    params.push(resolvedYear);
+  }
+  for (const token of parsedQuery.tokens) {
+    const q = `%${escapeLikePattern(token)}%`;
     clauses.push(
-      "(conf_key LIKE ? OR title LIKE ? OR description LIKE ? OR edition_id LIKE ? OR sub LIKE ?)",
+      "(conf_key LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR edition_id LIKE ? ESCAPE '\\' OR sub LIKE ? ESCAPE '\\')",
     );
     params.push(q, q, q, q, q);
   }
@@ -254,6 +343,18 @@ export function resolveCatalogRef(
     .all(trimmed);
   if (byKey.length > 0) {
     return pickBestEdition(byKey, nowIso);
+  }
+
+  const parsed = parseConferenceSearchQuery(trimmed);
+  if (parsed.text && parsed.year !== null) {
+    const byKeyAndYear = db
+      .query<ConferenceCatalogRow, [string, number]>(
+        "SELECT * FROM conference_catalog WHERE UPPER(conf_key) = UPPER(?1) AND year = ?2",
+      )
+      .all(parsed.text, parsed.year);
+    if (byKeyAndYear.length > 0) {
+      return pickBestEdition(byKeyAndYear, nowIso);
+    }
   }
 
   return null;
@@ -455,6 +556,55 @@ export function listWatchedConferences(
       latest_change_summary: changeInfo?.summary ?? null,
       bound_project_slugs: boundMap.get(watch.conf_key) ?? [],
     };
+  });
+}
+
+export interface FilterWatchedOptions {
+  query?: string;
+  year?: number;
+  sub?: string;
+  rankCcf?: string;
+  upcomingOnly?: boolean;
+  nowIso?: string;
+}
+
+export function filterWatchedConferences(
+  items: WatchedConferenceSummary[],
+  opts: FilterWatchedOptions = {},
+): WatchedConferenceSummary[] {
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const subFilter = opts.sub?.trim().toUpperCase();
+  const rankFilter = opts.rankCcf?.trim().toUpperCase();
+  const parsedQuery = parseConferenceSearchQuery(opts.query ?? "");
+  if (opts.year !== undefined && parsedQuery.year !== null && opts.year !== parsedQuery.year) {
+    return [];
+  }
+  const resolvedYear = opts.year ?? parsedQuery.year;
+
+  return items.filter((item) => {
+    const cat = item.catalog;
+    if (subFilter && cat?.sub.toUpperCase() !== subFilter) return false;
+    if (rankFilter && cat?.rank_ccf?.toUpperCase() !== rankFilter) return false;
+    if (resolvedYear !== null && cat?.year !== resolvedYear) return false;
+    if (opts.upcomingOnly) {
+      if (!cat) return false;
+      if (!cat.is_tbd && (!cat.deadline_at || cat.deadline_at < nowIso)) return false;
+    }
+    if (parsedQuery.tokens.length > 0) {
+      const haystack = [
+        item.watch.conf_key,
+        cat?.title ?? "",
+        cat?.description ?? "",
+        cat?.edition_id ?? "",
+        cat?.sub ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      for (const token of parsedQuery.tokens) {
+        if (!haystack.includes(token.toLowerCase())) return false;
+      }
+    }
+    return true;
   });
 }
 

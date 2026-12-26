@@ -100,19 +100,51 @@ deadline = "2027-01-20"
       const cvList = JSON.parse(listRes.stdout) as Array<{ edition_id: string }>;
       expect(cvList.map((c) => c.edition_id).sort()).toEqual(["cvpr27", "iccv27"]);
 
-      // Watch LABWS and confirm --watched applies --query / --sub / --rank filters
+      // Combined <abbr> <year> and explicit --year filter
+      const combinedRes = await runCli(["conf", "list", "--query", "CVPR 2027", "--json"], dir);
+      expect(combinedRes.exitCode).toBe(0);
+      expect(
+        (JSON.parse(combinedRes.stdout) as Array<{ edition_id: string }>).map((c) => c.edition_id),
+      ).toEqual(["cvpr27"]);
+      const yearMissRes = await runCli(
+        ["conf", "list", "--query", "CVPR", "--year", "2026", "--json"],
+        dir,
+      );
+      expect(yearMissRes.exitCode).toBe(0);
+      expect(JSON.parse(yearMissRes.stdout)).toEqual([]);
+
+      // Watch LABWS and confirm --watched applies --query / --sub / --rank / --year filters
       expect((await runCli(["conf", "watch", "labws"], dir)).exitCode).toBe(0);
       expect((await runCli(["conf", "watch", "cvpr"], dir)).exitCode).toBe(0);
       const watchedRes = await runCli(["conf", "list", "--watched"], dir);
       expect(watchedRes.exitCode).toBe(0);
       expect(watchedRes.stdout).toContain("LABWS");
       const watchedCv = await runCli(
-        ["conf", "list", "--watched", "--sub", "CV", "--rank", "A", "--query", "cvpr", "--json"],
+        [
+          "conf",
+          "list",
+          "--watched",
+          "--sub",
+          "CV",
+          "--rank",
+          "A",
+          "--query",
+          "cvpr",
+          "--year",
+          "2027",
+          "--json",
+        ],
         dir,
       );
       expect(watchedCv.exitCode).toBe(0);
       const watchedCvItems = JSON.parse(watchedCv.stdout) as Array<{ watch: { conf_key: string } }>;
       expect(watchedCvItems.map((i) => i.watch.conf_key)).toEqual(["CVPR"]);
+      const watchedMiss = await runCli(
+        ["conf", "list", "--watched", "--year", "2026", "--json"],
+        dir,
+      );
+      expect(watchedMiss.exitCode).toBe(0);
+      expect(JSON.parse(watchedMiss.stdout)).toEqual([]);
 
       // Create project, bind cvpr27, then retarget iccv27
       expect(

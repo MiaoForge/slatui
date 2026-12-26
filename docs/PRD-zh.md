@@ -95,6 +95,9 @@ Review Clang Lexer PR #pr @llvm !high ref:llvm/llvm-project#91240
 
 ### 4.3 会议自动监测与跨领域硬节点（`ccf-ddl` + `conferences.toml`）
 - **跨领域硬 DDL**：任何 Area 或 Project（含无项目的生活大事件）都可拥有单点或多阶段 `milestones`。
+- 用户用自然语言给出会议和届次后，即使尚未执行过 `slt sync`，AI 也能主动查证公开日程
+  并说明来源和时区。规划时只补问必要的个人目标或轮次选择。实验、论文、汇报等交付物
+  分别保留，会议节点独立预览。仅查询或取消计划时不修改已有日程。
 - **上游科研会议源**：`ccfddl/ccf-deadlines` 的 `allconf.yml`（按 ETag 增量拉取并缓存至本地 SQLite，断网可用）+ `~/.config/slatui/conferences.toml`（补充非 CCF 会议、Workshop、期刊 Special Issue、开题/答辩、基金截稿）。
 - **时区与多轮次归一**：原生解析 `AoE`（UTC-12）、`UTC±N`、多轮次（`Round 1/2`）与 `TBD`。
 - **系列级关注与变更监测（`slt sync`）**：按会议系列关注（自动滚年），精准检测 `NEW_EDITION` / `TBD_RESOLVED` / `DEADLINE_MOVED`（如 `+3d`）/ `MILESTONE_ADDED`，写入变更日志并在 Radar 高亮、可选触发 `notify-send`。

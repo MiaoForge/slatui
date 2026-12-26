@@ -4,6 +4,7 @@ import {
   type ClarificationOption,
   type ClarificationQuestionItem,
   type ClarificationRequest,
+  formatMilestoneLine,
   formatPreviewTime,
   hasStagedMutations,
   type PlanReviewDecision,
@@ -14,7 +15,7 @@ import {
   type StagedWritePlan,
 } from "../ai/tools.ts";
 import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
-import type { MilestonePhase, NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
 
 export type TtyReadable = NodeJS.ReadableStream & {
   isTTY?: boolean;
@@ -397,17 +398,6 @@ const RECURRENCE_LABEL_ZH: Record<RecurrenceRule, string> = {
   weekly: "每周",
   monthly: "每月",
   yearly: "每年",
-};
-
-const PHASE_LABEL_ZH: Record<MilestonePhase, string> = {
-  abstract: "摘要",
-  full: "全文",
-  rebuttal: "返修",
-  decision: "结果",
-  camera_ready: "终稿",
-  release: "发版",
-  deadline: "截止",
-  custom: "节点",
 };
 
 function formatAreaDisplay(config: SlatuiConfig, areaKey: string, lang: PromptLanguage): string {
@@ -985,10 +975,7 @@ export function renderReviewLines(
           const mKey = `ms:${b.msIdx}`;
           const isFocused = mKey === focusedKey;
           const isExcluded = excludedKeys.has(mKey);
-          const phaseDisp = isZh ? PHASE_LABEL_ZH[b.ms.phase] : b.ms.phase;
-          const label = isZh
-            ? `◆ 里程碑 「${b.ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(b.ms.deadline_at, "zh")}`
-            : `◆ Milestone "${b.ms.venue}" (${phaseDisp}) due ${formatPreviewTime(b.ms.deadline_at, "en")}`;
+          const label = formatMilestoneLine(b.ms, lang, { tree: true });
           if (isExcluded) {
             const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
             lines.push(
@@ -1029,10 +1016,7 @@ export function renderReviewLines(
       const isFocused = mKey === focusedKey;
       const isExcluded = excludedKeys.has(mKey);
       const areaDisp = formatAreaDisplay(config, e.ms.area_key, lang);
-      const phaseDisp = isZh ? PHASE_LABEL_ZH[e.ms.phase] : e.ms.phase;
-      const label = isZh
-        ? `里程碑 [${areaDisp}] 「${e.ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(e.ms.deadline_at, "zh")}`
-        : `Milestone [${areaDisp}] "${e.ms.venue}" (${phaseDisp}) due ${formatPreviewTime(e.ms.deadline_at, "en")}`;
+      const label = formatMilestoneLine(e.ms, lang, { areaLabel: areaDisp });
       if (isExcluded) {
         const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
         lines.push(formatExcludedLine("", isFocused, `[×] ${label}${exclSuffix}`));
@@ -1165,10 +1149,7 @@ export function renderReviewLines(
       const isFocused = mKey === focusedKey;
       const isExcluded = excludedKeys.has(mKey);
       const areaDisp = formatAreaDisplay(config, ms.area_key, lang);
-      const phaseDisp = isZh ? PHASE_LABEL_ZH[ms.phase] : ms.phase;
-      const label = isZh
-        ? `里程碑 [${areaDisp}] 「${ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(ms.deadline_at, "zh")}`
-        : `Milestone [${areaDisp}] "${ms.venue}" (${phaseDisp}) due ${formatPreviewTime(ms.deadline_at, "en")}`;
+      const label = formatMilestoneLine(ms, lang, { areaLabel: areaDisp });
       if (isExcluded) {
         const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
         lines.push(

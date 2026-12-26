@@ -72,10 +72,16 @@ function readRules(lang: PromptLanguage): string {
   ].join("\n");
 }
 
+function conferenceRule(lang: PromptLanguage): string {
+  return lang === "zh"
+    ? "投稿会议和届次明确时，答复、追问或规划前先用 query_conferences({query, year}) 查证，仅传公开会议名和届次，勿传私有文本。需官网核实时加 verify_official=true。仅查询不写入。注明来源和年份，目录勿称官网。照引工具时间及对应时区，勿重算或换标。分清摘要与全文、回复与最终通知，倒计时按阶段引用。多轮分列，冲突或缺失明示，勿猜。"
+    : "For a named conference edition, use query_conferences({query, year}) before answering, clarifying or planning a submission. Send only public venue and edition, never private text. Add verify_official=true for official verification. Queries never write. Cite source and year. Never call a catalog official. Quote tool times with their matching zones. Never recalculate or relabel. Distinguish abstract from full paper and rebuttal from final notification. Quote each countdown with its own phase. Separate rounds and flag conflicts or gaps without guessing.";
+}
+
 function intakeFormattingRules(lang: PromptLanguage): string {
   return lang === "zh"
-    ? "仅据原文，不猜测。保留事实、否定、修正、条件和不确定性，不把备选方案当任务。标题只写动作和对象，单列优先级，不重复抄入备注。准备事项保留，明确完成才标 done。一个目标放同一张卡 single_card，步骤放 checklist，等待用 waiting 并填原因。独立目标用 standalone_list，明确分阶段才用 tree，slug 用小写英文短名，每项交付物单列，标题不加阶段前缀。"
-    : "Never guess. Preserve stated facts, negations, corrections, conditions and uncertainty. Exclude alternatives. Title by action and object. Separate priority. Avoid duplicating fields in notes. Keep preparations. Mark done only if stated. Use single_card for one goal with checklist steps and waiting with reason when blocked. Separate goals use standalone_list. Only explicit stages warrant tree with a short lowercase ASCII slug and one item per deliverable without stage prefixes.";
+    ? "个人计划仅据原文，不猜测。保留事实、否定、修正、条件和不确定性，不把备选方案当任务。标题只写动作和对象，单列优先级，不重复抄入备注。准备事项保留，明确完成才标 done。一个目标放同一张卡 single_card，步骤放 checklist，等待用 waiting 并填原因。独立目标用 standalone_list。明确分阶段或同一投稿项目有多项交付物时用 tree，填 project 和小写英文短 slug，交付物逐项保留，勿编阶段或加阶段前缀。"
+    : "Never guess. Preserve stated facts, negations, corrections, conditions and uncertainty. Exclude alternatives. Title by action and object. Separate priority. Avoid duplicating fields in notes. Keep preparations. Mark done only if stated. Use single_card for one goal with checklist steps and waiting with reason when blocked. Use standalone_list for independent goals. For explicit stages or multiple deliverables in one submission project use tree with project and a short lowercase ASCII slug. Keep one item per deliverable. Never invent stages or prefix titles with them.";
 }
 
 function captureRules(lang: PromptLanguage, allowClarification: boolean): string {
@@ -84,10 +90,13 @@ function captureRules(lang: PromptLanguage, allowClarification: boolean): string
     zh
       ? "可先查证，同一请求只选一个最终动作。纯新建或项目规划（含短语）一次 submit_intake，每项必填 items[].archetype 和标题。明确修改先核实唯一 #seq_id，相似标题不足为据。修改或混合请求只交一次 propose_changes，修改用 update_tasks，混合时同附 create_tasks。仅改指定字段，明确要求才清空。无法完整表达就停下说明。"
       : "Verify as needed. Choose one final action per request. For pure creation or project plans, including fragments, call submit_intake once. Every item requires items[].archetype and a title. For explicit edits verify unique #seq_id targets beyond title similarity. Submit edits or mixed requests once via propose_changes with update_tasks and, for mixed requests, create_tasks together. Only change requested fields. Clear only on request. Stop and explain if incomplete.",
+    zh
+      ? "投稿规划时，submit_intake 的 project.conference_id 仅引用本次会话中工具已查证的记录，包括补问前的记录，勿抄日期或时区到计划。区分会议硬节点、个人计划和建议，勿擅设任务时间。"
+      : "For submission plans set project.conference_id in submit_intake only to an ID from records verified by the tool in this session, including before clarification. Never transcribe dates or zones from them into plans. Separate conference milestones, personal plans and advice. Never assign task times without instruction.",
     allowClarification
       ? zh
-        ? "用户要求先问或目标、项目、选项、时区不明阻碍执行时，仅用 ask_user 一次问清。"
-        : "If asked to check first or blocked by unclear targets, projects, choices or zones, call `ask_user` once without proposing changes."
+        ? "用户要求先问或目标、项目、选项、时区不明阻碍执行时，仅用 ask_user 一次问清。投稿查证后只问缺失的个人目标（如交付物）或必要选择，勿重复问或索要可查日期。"
+        : "If asked to check first or blocked by unclear targets, projects, choices or zones, call `ask_user` once without proposing changes. After lookup ask only for missing personal goals, deliverables or essential choices. Never ask again for known facts or request discoverable dates."
       : zh
         ? "本轮不反问。跳过不代表同意猜测，用户要求先问或仍有关键歧义就说明未执行。"
         : "Do not ask follow-ups. Skipping grants no consent to guess. If asked to check first or still blocked, explain without acting.",
@@ -129,6 +138,7 @@ export function composeSkillPrompt(skill: BuiltinSkillId, options: SkillPromptOp
     case "capture_and_revise": {
       const readOnly = skill === "read_query";
       return [
+        conferenceRule(lang),
         readOnly
           ? lang === "zh"
             ? "只读。仅依据可见事实，不得声称修改。"

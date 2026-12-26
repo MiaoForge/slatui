@@ -3,6 +3,7 @@ import { loadConfig } from "../../config/loader.ts";
 import { openDatabase } from "../../core/db.ts";
 import {
   acknowledgeConferenceChanges,
+  filterWatchedConferences,
   listCatalog,
   listConferenceChanges,
   listWatchedConferences,
@@ -35,38 +36,29 @@ export function runConfCommand(argv: string[]): void {
             sub: { type: "string" },
             rank: { type: "string" },
             query: { type: "string" },
+            year: { type: "string" },
             upcoming: { type: "boolean", default: false },
             json: { type: "boolean", default: false },
           },
         });
 
+        let yearFilter: number | undefined;
+        if (values.year !== undefined) {
+          if (!/^\d{4}$/.test(values.year.trim())) {
+            throw new Error(`Invalid year "${values.year}". Expected a 4-digit year.`);
+          }
+          yearFilter = Number(values.year.trim());
+        }
+
         if (values.watched) {
           const nowIso = new Date().toISOString();
-          const subFilter = values.sub?.trim().toUpperCase();
-          const rankFilter = values.rank?.trim().toUpperCase();
-          const queryFilter = values.query?.trim().toLowerCase();
-
-          const watched = listWatchedConferences(db, nowIso).filter((item) => {
-            const cat = item.catalog;
-            if (subFilter && cat?.sub.toUpperCase() !== subFilter) return false;
-            if (rankFilter && cat?.rank_ccf?.toUpperCase() !== rankFilter) return false;
-            if (values.upcoming) {
-              if (!cat) return false;
-              if (!cat.is_tbd && (!cat.deadline_at || cat.deadline_at < nowIso)) return false;
-            }
-            if (queryFilter) {
-              const haystack = [
-                item.watch.conf_key,
-                cat?.title ?? "",
-                cat?.description ?? "",
-                cat?.edition_id ?? "",
-                cat?.sub ?? "",
-              ]
-                .join(" ")
-                .toLowerCase();
-              if (!haystack.includes(queryFilter)) return false;
-            }
-            return true;
+          const watched = filterWatchedConferences(listWatchedConferences(db, nowIso), {
+            query: values.query,
+            year: yearFilter,
+            sub: values.sub,
+            rankCcf: values.rank,
+            upcomingOnly: values.upcoming,
+            nowIso,
           });
           if (values.json) {
             console.log(JSON.stringify(watched, null, 2));
@@ -97,6 +89,7 @@ export function runConfCommand(argv: string[]): void {
           sub: values.sub,
           rankCcf: values.rank,
           query: values.query,
+          year: yearFilter,
           upcomingOnly: values.upcoming,
         });
         if (values.json) {

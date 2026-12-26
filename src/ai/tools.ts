@@ -4,13 +4,18 @@ import { z } from "zod";
 import { DEFAULT_INTAKE_YAML, type IntakeSpec, parseIntakeYaml } from "../config/intake.ts";
 import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
 import { listRecentActivity } from "../core/repos/activity.ts";
-import { listCatalog, listWatchedConferences } from "../core/repos/conferences.ts";
+import {
+  filterWatchedConferences,
+  listWatchedConferences,
+  parseConferenceSearchQuery,
+  type VerifiedConferenceEntry,
+} from "../core/repos/conferences.ts";
 import {
   createInboxDraft,
   normalizeDraftTaskTimes,
   normalizeScheduleUpdate,
 } from "../core/repos/inbox.ts";
-import { listMilestones } from "../core/repos/milestones.ts";
+import { derivePhasesFromCatalog, listMilestones } from "../core/repos/milestones.ts";
 import {
   getNodeBySlug,
   getNodeDetail,
@@ -36,7 +41,12 @@ import {
   type TaskQueryPlan,
 } from "../core/services/query.ts";
 import { buildReport } from "../core/services/report.ts";
-import { formatCountdown, parseConferenceDeadline, parseTimeInput } from "../core/services/time.ts";
+import {
+  formatConferenceSourceTime,
+  formatCountdown,
+  parseConferenceDeadline,
+  parseTimeInput,
+} from "../core/services/time.ts";
 import type { MilestonePhase, NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
 import {
   capturePlanExpectedRefs,
@@ -53,8 +63,15 @@ import {
   validateWritePlan,
   writePlanToInboxPayload,
 } from "../core/write-plan.ts";
+import type { FetchLike } from "../sync/ccfddl.ts";
+import {
+  catalogToVerifiedEntry,
+  isEligibleVerifiedConference,
+  lookupConferences,
+} from "../sync/lookup.ts";
 import { formatLocalIsoMs } from "./context.ts";
 import {
+  formatConferenceReference,
   type IntakeState,
   IntakeStateWireSchema,
   normalizeIntakeWireState,
@@ -117,6 +134,7 @@ export interface StagingToolOptions {
   now?: Date;
   intakeSpec?: IntakeSpec;
   userTexts?: readonly string[];
+  verifiedConferences?: ReadonlyMap<string, VerifiedConferenceEntry>;
   onStagePlan: (plan: StagedWritePlan) => void;
   onSubmitIntake?: (state: IntakeState) => void;
   allowClarification?: boolean;
@@ -259,13 +277,88 @@ const RECURRENCE_LABEL_ZH: Record<RecurrenceRule, string> = {
 const PHASE_LABEL_ZH: Record<MilestonePhase, string> = {
   abstract: "摘要",
   full: "全文",
-  rebuttal: "返修",
+  rebuttal: "作者回复",
   decision: "结果",
   camera_ready: "终稿",
   release: "发版",
   deadline: "截止",
   custom: "节点",
 };
+
+function formatConferenceDeadlineDisplay(
+  iso: string | null,
+  sourceTimezone: string | null | undefined,
+  lang: PromptLanguage = "en",
+): string | null {
+  if (!iso) return null;
+  const srcTz = sourceTimezone?.trim();
+  if (srcTz === "local") return formatPreviewTime(iso, lang);
+  const local = formatLocalIsoMs(new Date(iso));
+  const localText = `${local.slice(0, 19).replace("T", " ")} UTC${local.slice(-6)}`;
+  const original = srcTz && formatConferenceSourceTime(iso, srcTz);
+  if (!original) return localText;
+  return lang === "zh"
+    ? `${localText}（原时区 ${srcTz} ${original}）`
+    : `${localText} (source TZ: ${srcTz} ${original})`;
+}
+
+export function formatConferenceSummary(c: VerifiedConferenceEntry, lang: PromptLanguage): string {
+  const lines = derivePhasesFromCatalog(c).map(({ phase, label, deadline_at }) => {
+    const name = lang === "zh" ? PHASE_LABEL_ZH[phase] : label;
+    return `  ${name}  ${formatConferenceDeadlineDisplay(deadline_at, c.timezone, lang)}`;
+  });
+  return [formatConferenceReference(c, lang), ...lines].join("\n");
+}
+
+export function conferenceEvidence(c: VerifiedConferenceEntry, lang: PromptLanguage) {
+  return {
+    id: c.id,
+    source: c.source,
+    conf_key: c.conf_key,
+    year: c.year,
+    round: c.round_key,
+    round_label: c.round_label,
+    ...(c.track ? { track: c.track } : {}),
+    timezone: c.timezone,
+    is_tbd: c.is_tbd,
+    abstract_at: formatConferenceDeadlineDisplay(c.abstract_at, c.timezone, lang),
+    abstract_at_iso: c.abstract_at,
+    deadline_at: formatConferenceDeadlineDisplay(c.deadline_at, c.timezone, lang),
+    deadline_at_iso: c.deadline_at,
+    rebuttal_at: formatConferenceDeadlineDisplay(c.rebuttal_at, c.timezone, lang),
+    rebuttal_at_iso: c.rebuttal_at,
+    decision_at: formatConferenceDeadlineDisplay(c.decision_at, c.timezone, lang),
+    decision_at_iso: c.decision_at,
+    ...(c.camera_ready_at
+      ? {
+          camera_ready_at: formatConferenceDeadlineDisplay(c.camera_ready_at, c.timezone, lang),
+          camera_ready_at_iso: c.camera_ready_at,
+        }
+      : {}),
+    source_url: c.source_url,
+  };
+}
+
+export function formatMilestoneLine(
+  ms: StagedMilestone,
+  lang: PromptLanguage,
+  opts: { tree?: boolean; areaLabel?: string } = {},
+): string {
+  const isZh = lang === "zh";
+  const phaseDisp = isZh ? PHASE_LABEL_ZH[ms.phase] : ms.phase;
+  const dueText =
+    formatConferenceDeadlineDisplay(ms.deadline_at, ms.timezone, lang) ??
+    formatPreviewTime(ms.deadline_at, lang);
+  if (opts.tree) {
+    return isZh
+      ? `◆ 里程碑 「${ms.venue}」 (${phaseDisp}) 截止 ${dueText}`
+      : `◆ Milestone "${ms.venue}" (${phaseDisp}) due ${dueText}`;
+  }
+  const areaTag = opts.areaLabel ? ` [${opts.areaLabel}]` : "";
+  return isZh
+    ? `里程碑${areaTag} 「${ms.venue}」 (${phaseDisp}) 截止 ${dueText}`
+    : `Milestone${areaTag} "${ms.venue}" (${phaseDisp}) due ${dueText}`;
+}
 
 export function formatPreviewTime(iso: string, lang: PromptLanguage = "en"): string {
   const dt = new Date(iso);
@@ -525,12 +618,7 @@ export function formatStagedPlanPreview(
           lines.push(`  ${branch} [+] [${kindDisp}] ${entry.task.title}`);
           formatTaskDetails(entry.task, `  ${cont}    `, lines);
         } else {
-          const phaseDisp = isZh ? PHASE_LABEL_ZH[entry.ms.phase] : entry.ms.phase;
-          lines.push(
-            isZh
-              ? `  ${branch} ◆ 里程碑 「${entry.ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(entry.ms.deadline_at, "zh")}`
-              : `  ${branch} ◆ Milestone "${entry.ms.venue}" (${phaseDisp}) due ${formatPreviewTime(entry.ms.deadline_at, "en")}`,
-          );
+          lines.push(`  ${branch} ${formatMilestoneLine(entry.ms, lang, { tree: true })}`);
         }
       });
     }
@@ -545,12 +633,7 @@ export function formatStagedPlanPreview(
 
     for (const ms of standaloneMilestones) {
       const areaDisp = formatAreaDisplay(config, ms.area_key, lang);
-      const phaseDisp = isZh ? PHASE_LABEL_ZH[ms.phase] : ms.phase;
-      lines.push(
-        isZh
-          ? `  [+] 里程碑 [${areaDisp}] 「${ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(ms.deadline_at, "zh")}`
-          : `  [+] Milestone [${areaDisp}] "${ms.venue}" (${phaseDisp}) due ${formatPreviewTime(ms.deadline_at, "en")}`,
-      );
+      lines.push(`  [+] ${formatMilestoneLine(ms, lang, { areaLabel: areaDisp })}`);
     }
 
     if (plan.note?.trim()) {
@@ -644,12 +727,7 @@ export function formatStagedPlanPreview(
 
   for (const ms of plan.create_milestones) {
     const areaDisp = formatAreaDisplay(config, ms.area_key, lang);
-    const phaseDisp = isZh ? PHASE_LABEL_ZH[ms.phase] : ms.phase;
-    lines.push(
-      isZh
-        ? `  ${idx}. [+] 里程碑 [${areaDisp}] 「${ms.venue}」 (${phaseDisp}) 截止 ${formatPreviewTime(ms.deadline_at, "zh")}`
-        : `  ${idx}. [+] Milestone [${areaDisp}] "${ms.venue}" (${phaseDisp}) due ${formatPreviewTime(ms.deadline_at, "en")}`,
-    );
+    lines.push(`  ${idx}. [+] ${formatMilestoneLine(ms, lang, { areaLabel: areaDisp })}`);
     idx += 1;
   }
 
@@ -737,10 +815,14 @@ export function commitStagedPlan(
   }
   for (const createdMs of res.milestones) {
     const areaDisp = formatAreaDisplay(config, createdMs.area_key, lang);
+    const phaseDisp = isZh ? PHASE_LABEL_ZH[createdMs.phase] : createdMs.phase;
+    const dueDisp =
+      formatConferenceDeadlineDisplay(createdMs.deadline_at, createdMs.timezone, lang) ??
+      formatPreviewTime(createdMs.deadline_at, lang);
     effects.push(
       isZh
-        ? `已新建里程碑 「${createdMs.venue}」 [${areaDisp}]`
-        : `Created milestone "${createdMs.venue}" [${createdMs.area_key}]`,
+        ? `已新建里程碑 「${createdMs.venue}」 (${phaseDisp}) [${areaDisp}] 截止 ${dueDisp}`
+        : `Created milestone "${createdMs.venue}" (${phaseDisp}) [${createdMs.area_key}] due ${dueDisp}`,
     );
   }
   for (const dep of res.linkedDeps) {
@@ -800,6 +882,9 @@ export function saveStagedPlanToInbox(
 export interface ReadToolOptions {
   enableTerminalResults?: boolean;
   lang?: PromptLanguage;
+  verifiedConferences?: Map<string, VerifiedConferenceEntry>;
+  lookupFetchImpl?: FetchLike;
+  abortSignal?: AbortSignal;
   onTerminalQuery?: (text: string, mode: QueryResultMode, total: number) => void;
   onQuerySucceeded?: (
     plan: Readonly<TaskQueryPlan>,
@@ -1264,54 +1349,116 @@ export function buildReadTools(
 
     query_conferences: tool({
       description:
-        "Query watched conferences or search the synced conference catalog (ccf-ddl + custom).",
+        "Look up conference deadlines (abstract, full paper, rebuttal, decision, camera-ready) with timezone, source, and year/round. Supports '<ABBR> <YEAR>' or explicit year. Checks local DB first; when missing/stale and online lookup is enabled, checks the public ccf-ddl feed and (for a named edition missing deadlines or verify_official=true) conf.researchr.org read-only without writing to DB.",
       inputSchema: z.object({
         watched_only: z.boolean().optional(),
-        query: z.string().optional(),
+        query: z
+          .string()
+          .optional()
+          .describe("Public venue name or '<ABBR> <YEAR>' (never private text)."),
+        year: z.number().int().min(1990).max(2100).optional(),
         sub: z.string().optional(),
         rank_ccf: z.string().optional(),
+        include_past: z.boolean().optional(),
+        verify_official: z
+          .boolean()
+          .optional()
+          .describe("Also verify an explicit conference+year on conf.researchr.org."),
       }),
-      execute: async (input) => {
+      execute: async (input, execOpts) => {
         markRead("query_conferences");
-        if (scope.restricted) return { conferences: [] };
-        if (input.watched_only) {
-          const watched = listWatchedConferences(db, nowIso);
+        const lang = options.lang ?? "en";
+        if (scope.restricted) {
           return {
+            status: "unavailable",
+            sources_checked: [],
+            online_lookup_enabled: false,
+            note: "Conference lookup is unavailable in restricted scope.",
+            conferences: [],
+          };
+        }
+        const serializeEntry = (c: VerifiedConferenceEntry) => ({
+          ...conferenceEvidence(c, lang),
+          title: c.title,
+          edition_id: c.edition_id,
+          sub: c.sub,
+          rank_ccf: c.rank_ccf,
+          place: c.place,
+          date_text: c.date_text,
+          abstract_countdown: c.abstract_at ? formatCountdown(c.abstract_at, now).text : null,
+          full_paper_countdown: c.deadline_at ? formatCountdown(c.deadline_at, now).text : "TBD",
+        });
+        if (input.watched_only) {
+          const watched = filterWatchedConferences(listWatchedConferences(db, nowIso), {
+            query: input.query,
+            year: input.year,
+            sub: input.sub,
+            rankCcf: input.rank_ccf,
+            upcomingOnly: !input.include_past,
+            nowIso,
+          });
+          const parsed = parseConferenceSearchQuery(input.query ?? "");
+          const expected = {
+            confKey: parsed.tokens.length === 1 ? parsed.text : null,
+            year: input.year ?? parsed.year,
+          };
+          for (const w of watched) {
+            if (!w.catalog || !options.verifiedConferences) continue;
+            const entry = catalogToVerifiedEntry(w.catalog);
+            if (isEligibleVerifiedConference(entry, nowIso, expected)) {
+              options.verifiedConferences.set(entry.id, entry);
+            }
+          }
+          return {
+            status: watched.length > 0 ? "found" : "not_found",
+            sources_checked: ["local"],
+            online_lookup_enabled: Boolean(config.sync.ai_conference_lookup),
             conferences: watched.map((w) => ({
-              conf_key: w.watch.conf_key,
-              year: w.catalog?.year ?? null,
-              round: w.catalog?.round_key ?? null,
-              rank_ccf: w.catalog?.rank_ccf ?? null,
-              deadline_at: formatOptionalPreviewTime(w.catalog?.deadline_at ?? null),
-              countdown: w.catalog?.deadline_at
-                ? formatCountdown(w.catalog.deadline_at, now).text
-                : "TBD",
+              ...(w.catalog
+                ? serializeEntry(catalogToVerifiedEntry(w.catalog))
+                : {
+                    id: null,
+                    conf_key: w.watch.conf_key,
+                    year: null,
+                    round: null,
+                    rank_ccf: null,
+                    deadline_at: null,
+                    full_paper_countdown: "TBD",
+                  }),
               bound_projects: w.bound_project_slugs,
               unread_changes: w.unacknowledged_changes,
             })),
           };
         }
-        const entries = listCatalog(db, {
-          query: input.query,
-          sub: input.sub,
-          rankCcf: input.rank_ccf,
-          upcomingOnly: true,
-          nowIso,
-          limit: 20,
-        });
+        const lookup = await lookupConferences(
+          db,
+          config,
+          {
+            query: input.query,
+            year: input.year,
+            sub: input.sub,
+            rankCcf: input.rank_ccf,
+            includePast: input.include_past,
+            verifyOfficial: input.verify_official,
+            limit: 20,
+          },
+          {
+            now,
+            fetchImpl: options.lookupFetchImpl,
+            abortSignal: execOpts?.abortSignal ?? options.abortSignal,
+            restricted: scope.restricted,
+            verifiedConferences: options.verifiedConferences,
+          },
+        );
         return {
-          conferences: entries.map((c) => ({
-            id: c.id,
-            conf_key: c.conf_key,
-            title: c.title,
-            year: c.year,
-            round: c.round_key,
-            sub: c.sub,
-            rank_ccf: c.rank_ccf,
-            deadline_at: formatOptionalPreviewTime(c.deadline_at),
-            countdown: c.deadline_at ? formatCountdown(c.deadline_at, now).text : "TBD",
-            place: c.place,
-          })),
+          status: lookup.status,
+          sources_checked: lookup.sources_checked,
+          online_lookup_enabled: lookup.online_lookup_enabled,
+          ...(lookup.has_conflict
+            ? { has_conflict: true, conflict_fields: lookup.conflict_fields }
+            : {}),
+          ...(lookup.note ? { note: lookup.note } : {}),
+          conferences: lookup.conferences.map(serializeEntry),
         };
       },
     }),
@@ -1861,7 +2008,7 @@ export function buildStagingTool(
     const intakeSpec = options.intakeSpec ?? parseIntakeYaml(DEFAULT_INTAKE_YAML);
     tools.submit_intake = tool({
       description:
-        "Create pure new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Prefer items[].times[] (at most one 'scheduled' and one 'due'; keep original calendar phrase or YYYY-MM-DD in date, optional HH:mm/UTC/GMT±HH:mm/vague window or '中午之前'/'before noon' in time_window, contiguous user time phrase in evidence; set before=true only for strict exclusive date bounds on role='due', never for month-end or exact noon; never mix with outer date/time_window). Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
+        "Create pure new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. For conference submission projects (shape='tree'), pass the verified id from query_conferences in project.conference_id so the program generates exact milestones without copying dates to tasks. Prefer items[].times[] (at most one 'scheduled' and one 'due'; keep original calendar phrase or YYYY-MM-DD in date, optional HH:mm/UTC/GMT±HH:mm/vague window or '中午之前'/'before noon' in time_window, contiguous user time phrase in evidence; set before=true only for strict exclusive date bounds on role='due', never for month-end or exact noon; never mix with outer date/time_window). Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
       inputSchema: IntakeStateWireSchema,
       execute: async (input) => {
         const normalized = normalizeIntakeWireState(input);
@@ -1891,6 +2038,7 @@ export function buildStagingTool(
           now,
           scope,
           options.userTexts,
+          options.verifiedConferences,
         );
         if (validationErrors.length > 0) {
           return { status: "error", errors: validationErrors };

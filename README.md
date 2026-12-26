@@ -158,6 +158,35 @@ target Linux only. Quote task IDs such as `slt show '#1'` in PowerShell.
 | `slt "<natural language>"` | Free-text AI command (defaults to private local profile) |
 | `slt doctor [--ai]` | Check XDG paths, config, SQLite WAL health, and AI endpoints (`GET /models` only) |
 
+## Conference deadlines and submission plans
+
+```bash
+# Search the local catalog, including the edition year
+slt conf list --query "ISSTA 2027"
+slt conf list --query ISSTA --year 2027
+
+# Ask a read-only question or review a project before saving
+slt ask "Check the official ISSTA 2027 research paper and abstract deadlines."
+slt do "Plan my ISSTA 2027 submission with experiments, a paper and slides for my advisor." --mode confirm
+```
+
+For a named edition, the AI can call `query_conferences` even before the first `slt sync`.
+It checks the local catalog first and can fetch the public CCF-DDL feed if data is missing
+or stale. For missing deadlines or an explicit request to check the official site, it can
+search the [Researchr directory](https://conf.researchr.org/) for the matching edition
+and read its research paper dates. Coverage depends on the conference and track.
+
+The lookup downloads public indexes and matches them locally. Only the selected public
+edition page needs a conference-specific request. Prompts, card text and project titles
+stay out of these requests. Run `slt config set sync.ai_conference_lookup false` to use
+only local conference data. This setting leaves manual `slt sync` available.
+
+Lookups leave the catalog, watches and existing milestones unchanged. A submission plan
+can reference a result from the same conversation. The preview shows the source and
+both local and conference times. Saving the plan captures a snapshot of those dates.
+For ongoing tracking, bind a synced edition with `slt conf bind`. Binding creates its
+own milestones, so exclude the snapshot dates from the preview if you plan to bind.
+
 ## Single-Card YAML Editing (`slt card`)
 
 SQLite remains the single source of truth; you can export any card to strict v1 YAML, edit it in
@@ -268,6 +297,10 @@ board_medium_cols = 90
 
 [waybar]
 areas = ["all"]
+
+[sync]
+ai_conference_lookup = true
+auto_sync_interval_hours = 24
 
 [ai]
 default_privacy = "private"

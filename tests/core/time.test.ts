@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   advanceByRecurrence,
+  formatConferenceSourceTime,
   formatCountdown,
   formatLocalDateTime,
   formatShortDeadline,
@@ -10,6 +11,14 @@ import {
 } from "../../src/core/services/time.ts";
 
 describe("core/services/time", () => {
+  test("conference timestamps round trip to source wall time without a local conversion", () => {
+    const iso = "2027-01-09T11:59:59.000Z";
+    expect(formatConferenceSourceTime(iso, "AoE")).toBe("2027-01-08 23:59:59");
+    expect(formatConferenceSourceTime(iso, "UTC+05:30")).toBe("2027-01-09 17:29:59");
+    expect(formatConferenceSourceTime(iso, "mixed")).toBeNull();
+    expect(formatConferenceSourceTime(iso, "")).toBeNull();
+  });
+
   test("parses relative expressions accurately", () => {
     const now = new Date("2026-12-19T02:00:00.000Z");
 

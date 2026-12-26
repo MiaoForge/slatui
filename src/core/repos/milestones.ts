@@ -9,7 +9,7 @@ import type {
   SubmissionStatus,
 } from "../types.ts";
 import { recordActivity } from "./activity.ts";
-import { getCatalogById, watchConference } from "./conferences.ts";
+import { formatConferenceVenueLabel, getCatalogById, watchConference } from "./conferences.ts";
 import { getNodeById } from "./nodes.ts";
 
 interface MilestoneRow {
@@ -117,24 +117,20 @@ function mapSubmissionRow(row: SubmissionRow): ProjectSubmissionRecord {
   };
 }
 
-function formatVenueLabel(catalog: ConferenceCatalogRecord): string {
-  const shortYear = String(catalog.year).slice(-2);
-  const roundSuffix =
-    catalog.round_key !== "main" && catalog.round_label
-      ? ` (${catalog.round_label})`
-      : catalog.round_key !== "main"
-        ? ` (${catalog.round_key})`
-        : "";
-  return `${catalog.conf_key} '${shortYear}${roundSuffix}`;
-}
-
 interface DerivedPhaseSpec {
   phase: MilestonePhase;
   label: string;
   deadline_at: string;
 }
 
-function derivePhasesFromCatalog(catalog: ConferenceCatalogRecord): DerivedPhaseSpec[] {
+export function derivePhasesFromCatalog(
+  catalog: Pick<
+    ConferenceCatalogRecord,
+    "abstract_at" | "deadline_at" | "rebuttal_at" | "decision_at"
+  > & {
+    camera_ready_at?: string | null;
+  },
+): DerivedPhaseSpec[] {
   const specs: DerivedPhaseSpec[] = [];
   if (catalog.abstract_at) {
     specs.push({ phase: "abstract", label: "Abstract", deadline_at: catalog.abstract_at });
@@ -147,6 +143,13 @@ function derivePhasesFromCatalog(catalog: ConferenceCatalogRecord): DerivedPhase
   }
   if (catalog.decision_at) {
     specs.push({ phase: "decision", label: "Decision", deadline_at: catalog.decision_at });
+  }
+  if (catalog.camera_ready_at) {
+    specs.push({
+      phase: "camera_ready",
+      label: "Camera Ready",
+      deadline_at: catalog.camera_ready_at,
+    });
   }
   return specs;
 }
@@ -331,7 +334,7 @@ export function bindProjectToConference(
 
     const now = opts.nowIso ?? new Date().toISOString();
     const submissionId = randomUUID();
-    const venueLabel = formatVenueLabel(catalog);
+    const venueLabel = formatConferenceVenueLabel(catalog);
 
     db.prepare(
       `INSERT INTO project_submissions (
@@ -452,7 +455,7 @@ export function retargetProjectConference(
     }
 
     const submissionId = randomUUID();
-    const venueLabel = formatVenueLabel(newCatalog);
+    const venueLabel = formatConferenceVenueLabel(newCatalog);
 
     db.prepare(
       `INSERT INTO project_submissions (
@@ -538,7 +541,7 @@ export function syncBoundMilestonesForCatalog(
     return { updated: 0, created: 0, skippedLocked: 0 };
   }
 
-  const venueLabel = formatVenueLabel(catalogRow);
+  const venueLabel = formatConferenceVenueLabel(catalogRow);
   const phases = derivePhasesFromCatalog(catalogRow);
   let updated = 0;
   let created = 0;

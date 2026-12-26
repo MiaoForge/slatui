@@ -180,11 +180,13 @@ export const ConfigSchema = z.object({
     .object({
       ccfddl_url: z.string().url().default("https://ccfddl.com/conference/allconf.yml"),
       auto_sync_interval_hours: z.number().int().min(1).default(24),
+      ai_conference_lookup: z.boolean().default(true),
       notify_on_conf_change: z.boolean().default(true),
     })
     .default({
       ccfddl_url: "https://ccfddl.com/conference/allconf.yml",
       auto_sync_interval_hours: 24,
+      ai_conference_lookup: true,
       notify_on_conf_change: true,
     }),
   notifications: z

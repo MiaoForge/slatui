@@ -3,7 +3,12 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import type { IntakeSpec } from "../config/intake.ts";
 import type { SlatuiConfig } from "../config/schema.ts";
+import {
+  formatConferenceVenueLabel,
+  type VerifiedConferenceEntry,
+} from "../core/repos/conferences.ts";
 import { normalizeDraftTaskTimes, normalizeOptionalTime } from "../core/repos/inbox.ts";
+import { derivePhasesFromCatalog } from "../core/repos/milestones.ts";
 import {
   getNodeBySlug,
   listNodes,
@@ -112,6 +117,7 @@ export const IntakeProjectSchema = z.object({
   title: SlotValueSchema.default(MISSING_SLOT),
   area: SlotValueSchema.default(MISSING_SLOT),
   existing_ref: z.string().nullable().default(null),
+  conference_id: z.string().nullable().optional(),
   deadline: SlotValueSchema.default(MISSING_SLOT),
   deadline_venue: z.string().nullable().optional(),
 });
@@ -209,6 +215,13 @@ export const IntakeProjectWireSchema = z
         "Area key: 'research' (科研) | 'oss' (开源) | 'life' (生活), or null if unmentioned.",
       ),
     existing_ref: z.string().nullable().optional(),
+    conference_id: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "Verified conference record id returned by query_conferences in this conversation. Program derives exact milestones automatically; do NOT copy conference dates into deadline or individual tasks.",
+      ),
     deadline: z.string().nullable().optional(),
     deadline_venue: z.string().nullable().optional(),
   })
@@ -266,6 +279,7 @@ export function normalizeIntakeWireState(wire: IntakeStateWire): IntakeState {
         title: normalizeWireSlot(wire.project.title),
         area: normalizeWireSlot(wire.project.area),
         existing_ref: wire.project.existing_ref?.trim() || null,
+        conference_id: wire.project.conference_id?.trim() || null,
         deadline: normalizeWireSlot(wire.project.deadline),
         deadline_venue: wire.project.deadline_venue?.trim() || null,
       }
@@ -327,6 +341,7 @@ export function toWireIntakeState(state: IntakeState): IntakeStateWire {
           title: toWireSlot(state.project.title),
           area: toWireSlot(state.project.area),
           existing_ref: state.project.existing_ref,
+          conference_id: state.project.conference_id ?? null,
           deadline: toWireSlot(state.project.deadline),
           deadline_venue: state.project.deadline_venue ?? null,
         }
@@ -575,6 +590,7 @@ export function evaluateIntakeState(
   lang: PromptLanguage,
   round: number,
   askedSlotKeys: Set<string>,
+  verifiedConferences?: ReadonlyMap<string, VerifiedConferenceEntry>,
 ): IntakeEvaluation {
   const isZh = lang === "zh";
   const capturedSummary = buildCapturedSummary(state, spec, config, lang);
@@ -622,7 +638,15 @@ export function evaluateIntakeState(
       const tasksResolved =
         state.items.length >= 1 && state.items.every((it) => hasKnownValue(it.slots.title));
       checkPlanSlot("tasks", tasksResolved ? { state: "known", value: "ok" } : MISSING_SLOT);
-      checkPlanSlot("deadline", state.project?.deadline);
+      const rawConfId = state.project?.conference_id?.trim() || "";
+      const verifiedConf =
+        rawConfId && verifiedConferences ? verifiedConferences.get(rawConfId) : undefined;
+      checkPlanSlot(
+        "deadline",
+        verifiedConf
+          ? { state: "known", value: formatConferenceVenueLabel(verifiedConf) }
+          : state.project?.deadline,
+      );
     }
 
     return {
@@ -1583,6 +1607,21 @@ function compileItemToStagedTask(
   };
 }
 
+export function formatConferenceReference(
+  c: VerifiedConferenceEntry,
+  lang: PromptLanguage,
+): string {
+  const zh = lang === "zh";
+  let source = "CCF-DDL";
+  if (c.source === "researchr") source = zh ? "会议官网" : "Official site";
+  if (c.source === "custom") source = zh ? "自定义会议表" : "Custom catalog";
+  const round = c.round_key === "main" ? "" : c.round_label || c.round_key;
+  const tbd = !c.deadline_at && (zh ? "全文截止待定" : "Paper deadline TBD");
+  return [`${c.conf_key} ${c.year}`, c.track, round, source, c.link, tbd]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 function compileIntakeInternal(
   state: IntakeState,
   spec: IntakeSpec,
@@ -1593,6 +1632,7 @@ function compileIntakeInternal(
   scope?: WorkspaceScope,
   requireTitle = true,
   userTexts?: readonly string[],
+  verifiedConferences?: ReadonlyMap<string, VerifiedConferenceEntry>,
 ): { plan: StagedWritePlan | null; errors: string[] } {
   const errors: string[] = [];
 
@@ -1611,6 +1651,12 @@ function compileIntakeInternal(
     }
     return { plan: boundPlan, errors: Array.from(new Set(errors)) };
   };
+
+  if (state.shape !== "tree" && state.project?.conference_id?.trim()) {
+    errors.push(
+      'project.conference_id requires shape="tree" so conference milestones attach to a project.',
+    );
+  }
 
   if (state.shape === "single_card") {
     const shapeError = checkSingleCardItemCount(state);
@@ -1750,7 +1796,36 @@ function compileIntakeInternal(
     );
 
     const createMilestones: StagedMilestone[] = [];
-    if (hasKnownValue(projectSpec?.deadline) && projectSpec?.deadline.value) {
+    let planNote = state.note?.trim() || null;
+    const rawConfId = projectSpec?.conference_id?.trim() || "";
+    if (rawConfId) {
+      const verified = verifiedConferences?.get(rawConfId);
+      if (!verified) {
+        errors.push(
+          `Conference id "${rawConfId}" was not verified in this conversation. Call query_conferences first and pass the returned id.`,
+        );
+      } else {
+        const msArea = forcedAreaKey ?? scope?.areaKey ?? config.general.default_area;
+        if (scope && !scope.area(msArea)) {
+          errors.push(SCOPE_DENIED_MSG);
+        }
+        const venue = formatConferenceVenueLabel(verified);
+        for (const { phase, deadline_at } of derivePhasesFromCatalog(verified)) {
+          createMilestones.push({
+            area_key: msArea,
+            target_project_ref: forcedProjectRef,
+            venue,
+            phase,
+            deadline_at,
+            timezone: verified.timezone ?? "local",
+          });
+        }
+        // Keep a single source reference in both the review and the Inbox summary.
+        planNote = [formatConferenceReference(verified, lang), planNote]
+          .filter(Boolean)
+          .join(" · ");
+      }
+    } else if (hasKnownValue(projectSpec?.deadline) && projectSpec?.deadline.value) {
       const msArea = forcedAreaKey ?? scope?.areaKey ?? config.general.default_area;
       if (scope && !scope.area(msArea)) {
         errors.push(SCOPE_DENIED_MSG);
@@ -1775,7 +1850,7 @@ function compileIntakeInternal(
     }
 
     return finalize({
-      note: state.note?.trim() || null,
+      note: planNote,
       create_project: createProject,
       create_tasks: createTasks,
       update_tasks: [],
@@ -1819,6 +1894,7 @@ export function validateIntakeState(
   now: Date,
   scope?: WorkspaceScope,
   userTexts?: readonly string[],
+  verifiedConferences?: ReadonlyMap<string, VerifiedConferenceEntry>,
 ): string[] {
   const allowMissingSingleTitle =
     state.items.length === 1 &&
@@ -1836,6 +1912,7 @@ export function validateIntakeState(
     scope,
     !allowMissingSingleTitle,
     userTexts,
+    verifiedConferences,
   ).errors;
 }
 
@@ -1848,6 +1925,7 @@ export function compileIntakeToStagedPlan(
   lang: PromptLanguage = "zh",
   scope?: WorkspaceScope,
   userTexts?: readonly string[],
+  verifiedConferences?: ReadonlyMap<string, VerifiedConferenceEntry>,
 ): StagedWritePlan {
   const { plan, errors } = compileIntakeInternal(
     state,
@@ -1859,6 +1937,7 @@ export function compileIntakeToStagedPlan(
     scope,
     true,
     userTexts,
+    verifiedConferences,
   );
   if (errors.length > 0 || !plan) {
     throw new Error(errors.join(" ") || "Failed to compile intake state.");
@@ -2126,10 +2205,11 @@ export function syncEditedPlanToIntake(
 
   if (
     next.project &&
-    hasKnownValue(next.project.deadline) &&
+    (hasKnownValue(next.project.deadline) || next.project.conference_id) &&
     editedPlan.create_milestones.length === 0
   ) {
     next.project.deadline = TBD_SLOT;
+    next.project.conference_id = null;
   }
 
   return next;
@@ -2145,6 +2225,7 @@ export async function mergeIntakeReply(params: {
   now: Date;
   lang: PromptLanguage;
   skeleton: string;
+  verifiedConferenceSummary?: string;
   temperature?: number;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
@@ -2155,6 +2236,7 @@ export async function mergeIntakeReply(params: {
     "",
     "Workspace snapshot:",
     params.skeleton,
+    ...(params.verifiedConferenceSummary ? ["", params.verifiedConferenceSummary] : []),
   ].join("\n");
 
   const prompt = [

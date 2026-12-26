@@ -67,7 +67,7 @@ describe("ai/skills built-in prompt composition", () => {
         ),
       ]) {
         expect(text).not.toMatch(
-          /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|answer_fields|id_time/,
+          /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|query_conferences|answer_fields|id_time/,
         );
       }
       for (const prompt of [merge, composeSkillPrompt("decompose_ingest", { lang })])
@@ -113,6 +113,54 @@ describe("ai/skills built-in prompt composition", () => {
           expect(rules).toContain(term);
         expect(rules).toContain("rank_range={first:A,last:B}");
         expect(rules).not.toContain("offset=A-1");
+      }
+    });
+    test(`${lang} verifies public submission facts before clarifying private goals`, () => {
+      const read = composeSkillPrompt("read_query", { lang });
+      const write = composeSkillPrompt("capture_and_revise", { lang, allowClarification: true });
+      const quiet = composeSkillPrompt("capture_and_revise", { lang });
+      for (const prompt of [read, write, quiet]) {
+        expect(prompt).toContain("query_conferences({query, year})");
+        expect(prompt).toContain("verify_official=true");
+        for (const term of lang === "zh"
+          ? [
+              "仅传公开会议名和届次",
+              "勿传私有文本",
+              "注明来源和年份",
+              "目录勿称官网",
+              "照引工具时间及对应时区",
+              "勿重算或换标",
+              "倒计时按阶段引用",
+              "摘要与全文",
+              "回复与最终通知",
+              "仅查询不写入",
+            ]
+          : [
+              "only public venue and edition",
+              "never private text",
+              "Cite source and year",
+              "Never call a catalog official",
+              "Quote tool times with their matching zones",
+              "Never recalculate or relabel",
+              "Quote each countdown with its own phase",
+              "abstract from full paper",
+              "rebuttal from final notification",
+              "Queries never write",
+            ])
+          expect(prompt).toContain(term);
+      }
+      expect(read).not.toContain("project.conference_id");
+      expect(write.indexOf("query_conferences")).toBeLessThan(write.indexOf("ask_user"));
+      expect(write).toContain(lang === "zh" ? "勿重复问" : "Never ask again");
+      for (const prompt of [write, quiet]) {
+        expect(prompt).toContain(
+          lang === "zh"
+            ? "本次会话中工具已查证的记录，包括补问前的记录"
+            : "records verified by the tool in this session, including before clarification",
+        );
+        expect(prompt).toContain("project.conference_id");
+        expect(prompt).toContain(lang === "zh" ? "勿抄日期" : "Never transcribe dates");
+        expect(prompt).toContain(lang === "zh" ? "投稿项目" : "submission project");
       }
     });
     test(`${lang} isolates terminal reads, mixed proposals and clarification`, () => {
@@ -350,6 +398,8 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
   expect(system).toContain("priority_due");
   expect(system).toContain('sort="priority"');
   expect(tools.has("get_task_detail")).toBe(true);
+  expect(tools.has("query_conferences")).toBe(true);
+  expect(system).toContain("query_conferences");
   expect(tools.has("ask_user")).toBe(ask);
   expect(system.includes("ask_user")).toBe(ask);
   for (const name of ["submit_intake", "propose_changes"]) {
