@@ -64,6 +64,7 @@ import {
   PlanConflictError,
   type PlanReviewDecision,
   type PromptLanguage,
+  RUNTIME_QUERY_RESULT_MODES,
   type StagedWritePlan,
   saveStagedPlanToInbox,
 } from "./tools.ts";
@@ -314,6 +315,7 @@ export async function runNaturalLanguageCli(
   const canClarify = !options.readOnly && isTTY && Boolean(options.askUser);
 
   const intakeSchemaPrompt = intakeSpec ? buildIntakeSchemaPrompt(intakeSpec, lang) : undefined;
+  const userTexts: string[] = [trimmed];
   const buildTurnSystem = (allowClarification: boolean): string =>
     [
       composeSkillPrompt(options.readOnly ? "read_query" : "capture_and_revise", {
@@ -343,10 +345,13 @@ export async function runNaturalLanguageCli(
     let stagedIntake: IntakeState | null = null;
     let pendingClarification: ClarificationRequest | null = null;
     let terminalText: string | null = null;
+    let degradedTerminal = false;
+    let stepReadCount = 0;
     let stepPlanCount = 0;
     let stepIntakeCount = 0;
     let stepClarifyCount = 0;
     let stepTerminalCount = 0;
+    let stepLegacyListCount = 0;
     let stepTerminalText: string | null = null;
     let stepHasWriteError = false;
     let stepMergeError: string | null = null;
@@ -356,11 +361,32 @@ export async function runNaturalLanguageCli(
     const turnReadTools = buildReadTools(db, config, now, scope, {
       enableTerminalResults,
       lang,
+      onReadToolCall: () => {
+        stepReadCount += 1;
+      },
+      onToolError: () => {
+        stepHasWriteError = true;
+      },
+      onLegacyListQuery: () => {
+        stepLegacyListCount += 1;
+      },
       onTerminalQuery: (text) => {
         stepTerminalCount += 1;
         stepTerminalText = text;
       },
     });
+    const readToolNames = Object.keys(turnReadTools);
+    const resultModeSet = new Set<string>(RUNTIME_QUERY_RESULT_MODES);
+    const stepRequestsResultMode = (step: {
+      toolCalls: ReadonlyArray<{ toolName: string; input?: unknown }>;
+    }): boolean =>
+      step.toolCalls.some(
+        (tc) =>
+          tc.toolName === "query_tasks" &&
+          tc.input &&
+          typeof tc.input === "object" &&
+          resultModeSet.has(String((tc.input as { result?: unknown }).result ?? "")),
+      );
     const tools = options.readOnly
       ? turnReadTools
       : {
@@ -369,6 +395,7 @@ export async function runNaturalLanguageCli(
             now,
             scope,
             intakeSpec,
+            userTexts,
             allowClarification,
             onStagePlan: (plan) => {
               stepPlanCount += 1;
@@ -398,30 +425,54 @@ export async function runNaturalLanguageCli(
       onStepEnd: ({ toolCalls }) => {
         for (const call of toolCalls) options.onToolCall?.(call.toolName);
       },
-      prepareStep: ({ stepNumber, steps, messages: stepMessages }) =>
-        stepNumber >= config.ai.max_tool_steps ||
-        steps.reduce((n, step) => n + step.toolCalls.length, 0) >= 12
-          ? {
-              activeTools: [],
-              toolChoice: "none",
-              messages: [
-                ...stepMessages,
-                {
-                  role: "user",
-                  content:
-                    "Answer my original request now in its language, using only the results above. No more tools. If uncertain, explain what is missing or ask a single clarifying question.",
-                },
-              ],
-            }
-          : {},
+      prepareStep: ({ stepNumber, steps, messages: stepMessages }) => {
+        if (
+          stepNumber >= config.ai.max_tool_steps ||
+          steps.reduce((n, step) => n + step.toolCalls.length, 0) >= 12
+        ) {
+          return {
+            activeTools: [],
+            toolChoice: "none",
+            messages: [
+              ...stepMessages,
+              {
+                role: "user",
+                content:
+                  "Answer my original request now in its language, using only the results above. No more tools. If uncertain, explain what is missing or ask a single clarifying question.",
+              },
+            ],
+          };
+        }
+        // Any turn that explicitly passed result (including legacy "list") and continues to synthesize stays read-only.
+        if (degradedTerminal || steps.some(stepRequestsResultMode)) {
+          return {
+            activeTools: readToolNames,
+          };
+        }
+        return {};
+      },
       stopWhen: [
         stepCountIs(config.ai.max_tool_steps + 1),
-        () =>
-          terminalText !== null ||
-          stepTerminalCount > 0 ||
-          hasStagedMutations(stagedPlan) ||
-          stagedIntake !== null ||
-          pendingClarification !== null,
+        () => {
+          const hasResultIntent = stepTerminalCount > 0 || stepLegacyListCount > 0;
+          const stopForTerminal =
+            !degradedTerminal &&
+            ((stepTerminalCount > 0 &&
+              (stepHasWriteError ||
+                stepPlanCount > 0 ||
+                stepIntakeCount > 0 ||
+                stepClarifyCount > 0 ||
+                stepReadCount === 1)) ||
+              (hasResultIntent &&
+                (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0)));
+          return (
+            terminalText !== null ||
+            stopForTerminal ||
+            hasStagedMutations(stagedPlan) ||
+            stagedIntake !== null ||
+            pendingClarification !== null
+          );
+        },
       ],
       onError: () => {
         // Handled explicitly below without dumping SDK requests or credentials.
@@ -433,6 +484,12 @@ export async function runNaturalLanguageCli(
     let emittedInStep = false;
     let needsStepSeparator = false;
     let rawText = "";
+    const clearBufferedText = () => {
+      rawText = "";
+      stepBufferedDeltas = [];
+      emittedInStep = false;
+      needsStepSeparator = false;
+    };
     const emitVisible = (chunk: string) => {
       if (enableTerminalResults) {
         stepBufferedDeltas.push(chunk);
@@ -475,23 +532,21 @@ export async function runNaturalLanguageCli(
             stepBufferedDeltas = [];
             throw new Error(stepMergeError);
           }
-          if (stepTerminalCount > 1) {
-            stagedPlan = null;
-            stagedIntake = null;
-            pendingClarification = null;
-            stepBufferedDeltas = [];
-            throw new Error(
-              "AI emitted multiple terminal query_tasks results in one turn. Please retry with one query.",
-            );
-          }
           if (
-            stepTerminalCount > 0 &&
-            (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0 || stepHasWriteError)
+            !degradedTerminal &&
+            ((stepTerminalCount > 0 &&
+              (stepPlanCount > 0 ||
+                stepIntakeCount > 0 ||
+                stepClarifyCount > 0 ||
+                stepHasWriteError)) ||
+              (stepLegacyListCount > 0 &&
+                (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0)))
           ) {
             stagedPlan = null;
             stagedIntake = null;
             pendingClarification = null;
             stepBufferedDeltas = [];
+            rawText = "";
             throw new Error(
               "AI mixed a terminal query_tasks result with another action or error in one turn. No changes were written. Please retry.",
             );
@@ -529,15 +584,39 @@ export async function runNaturalLanguageCli(
               "One write tool call in this turn failed validation while another succeeded. No changes were written to avoid partial updates. Please retry with a single valid plan.",
             );
           }
-          if (stepTerminalCount === 1 && stepTerminalText !== null) {
+          if (
+            !degradedTerminal &&
+            (stepTerminalCount > 1 ||
+              (stepTerminalCount === 1 && stepReadCount > 1) ||
+              stepLegacyListCount > 0)
+          ) {
+            // Multiple pure-read calls or legacy result="list" degrade to read-only synthesis.
+            degradedTerminal = true;
+            clearBufferedText();
+          } else if (
+            !degradedTerminal &&
+            stepTerminalCount === 1 &&
+            stepReadCount === 1 &&
+            stepTerminalText !== null
+          ) {
             // Discard any guessed text from this or earlier steps; emit only the exact query result.
-            stepBufferedDeltas = [];
+            clearBufferedText();
             terminalText = stepTerminalText;
+          } else if (
+            enableTerminalResults &&
+            (stepPlanCount > 0 ||
+              stepIntakeCount > 0 ||
+              (stepReadCount > 0 && stepClarifyCount === 0))
+          ) {
+            // Suppress model preambles on staged writes and pure-read intermediate steps so only verified receipts/answers show.
+            clearBufferedText();
           }
+          stepReadCount = 0;
           stepPlanCount = 0;
           stepIntakeCount = 0;
           stepClarifyCount = 0;
           stepTerminalCount = 0;
+          stepLegacyListCount = 0;
           stepTerminalText = null;
           stepHasWriteError = false;
           stepMergeError = null;
@@ -631,7 +710,16 @@ export async function runNaturalLanguageCli(
         }
         return {
           intake: working,
-          plan: compileIntakeToStagedPlan(working, intakeSpec, db, config, now, lang, scope),
+          plan: compileIntakeToStagedPlan(
+            working,
+            intakeSpec,
+            db,
+            config,
+            now,
+            lang,
+            scope,
+            userTexts,
+          ),
           wasCancelled: false,
         };
       }
@@ -651,7 +739,16 @@ export async function runNaturalLanguageCli(
         working = resolveSkippedIntakeState(working, intakeSpec, config, scope);
         return {
           intake: working,
-          plan: compileIntakeToStagedPlan(working, intakeSpec, db, config, now, lang, scope),
+          plan: compileIntakeToStagedPlan(
+            working,
+            intakeSpec,
+            db,
+            config,
+            now,
+            lang,
+            scope,
+            userTexts,
+          ),
           wasCancelled: false,
         };
       }
@@ -664,6 +761,7 @@ export async function runNaturalLanguageCli(
       if (!scope.permitsReferences(reply.text)) {
         throw new PrivacyRouteError("Scope unavailable for this model. Choose a private profile.");
       }
+      userTexts.push(reply.text);
 
       options.onClarifyResume?.(false);
       const mergeStart = Date.now();
@@ -733,6 +831,7 @@ export async function runNaturalLanguageCli(
             "Scope unavailable for this model. Choose a private profile.",
           );
         }
+        userTexts.push(reply.text);
         const stillAllow = clarificationRounds < MAX_CLARIFICATION_ROUNDS;
         history.push({
           role: "user",
@@ -906,6 +1005,7 @@ export async function runNaturalLanguageCli(
             "Scope unavailable for this model. Choose a private profile.",
           );
         }
+        userTexts.push(decision.feedback);
 
         if (currentIntake) {
           if (!intakeSpec) {
@@ -939,6 +1039,7 @@ export async function runNaturalLanguageCli(
             now,
             lang,
             scope,
+            userTexts,
           );
         } else {
           history.push({ role: "assistant", content: summarizePlanForAssistant(activePlan) });

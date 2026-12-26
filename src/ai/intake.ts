@@ -19,6 +19,14 @@ import {
 } from "../core/services/time.ts";
 import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
 import { capturePlanExpectedRefs, validateWritePlan } from "../core/write-plan.ts";
+import {
+  findVerifiedCalendarEvidence,
+  hasLaterConflictingDate,
+  isNoonDeadlineWindow,
+  resolveCalendarDate,
+  subtractOneCalendarDay,
+  userTextsMentionDate,
+} from "./calendar.ts";
 import type { WorkspaceScope } from "./scope.ts";
 import { composeIntakeMergePrompt } from "./skills.ts";
 import { generateStructuredObject } from "./structured.ts";
@@ -168,7 +176,7 @@ export const IntakeItemWireSchema = z
       .max(2)
       .optional()
       .describe(
-        "Structured item times (at most one 'scheduled' and one 'due'). Each entry carries date (local YYYY-MM-DD, source-zone date when zoned, or short relative date), optional time_window (explicit HH:mm, HH:mm UTC/GMT±HH:mm, or vague window), optional before=true ONLY for exclusive date upper bounds (keep the original date; app subtracts 1 day), and optional evidence. Do not mix with outer date/time_window.",
+        "Structured item times (at most one 'scheduled' and one 'due'). Prefer the user's original calendar phrase (or YYYY-MM-DD) in date; optional time_window (HH:mm, HH:mm UTC/GMT±HH:mm, vague window, or '中午之前'/'before noon' for role='due' only); optional evidence (exact contiguous user time phrase, verified with full token boundaries); optional before=true ONLY for strict exclusive date bounds on role='due' (never for month-end or exact noon; keep the original date). Do not mix with outer date/time_window.",
       ),
     location_or_format: z.string().nullable().optional(),
     scope: z.string().nullable().optional(),
@@ -682,6 +690,8 @@ function setItemSlotBySpecName(item: IntakeItem, slotName: string, nextValue: Sl
         existing.time_window = encoded;
       } else if (encoded !== null) {
         existing.date = encoded;
+        // Clear stale model evidence so user quick-pick/skip overrides are never reverted.
+        existing.evidence = null;
       } else {
         item.times = item.times.filter((t) => t !== existing);
       }
@@ -888,46 +898,10 @@ function buildAsciiSlug(raw: string): string {
 const DATE_TBD_RE = /日期.*(待定|未定|待确认)|date\s+tbd/i;
 const TIME_TBD_RE = /(时段|时间).*(待定|未定|待确认)|time\s+tbd/i;
 const FORMAT_TBD_RE = /(形式|线上|线下|地点).*(待定|未定|待确认)|format\s+tbd/i;
-const RELATIVE_DAY_RE = /^(today|tomorrow|tmr|今天|今日|明天|明日|后天|大后天)$/i;
 const SCOPE_DENIED_MSG = "Target unavailable in the requested scope.";
 
-function formatLocalYmdFromDate(dt: Date): string {
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
 function resolveDateOnlyYmd(rawDate: string, now: Date): string | null {
-  const trimmed = rawDate.trim();
-  const ymd = DATE_ONLY_RE.exec(trimmed);
-  if (ymd?.[1]) {
-    const [y, m, d] = ymd[1].split("-").map(Number);
-    if (y && m && d) {
-      const check = new Date(y, m - 1, d, 12, 0, 0, 0);
-      if (check.getFullYear() !== y || check.getMonth() !== m - 1 || check.getDate() !== d) {
-        return null;
-      }
-    }
-    return ymd[1];
-  }
-  if (RELATIVE_DAY_RE.test(trimmed)) {
-    const dt = new Date(now);
-    let offset = 0;
-    if (/^(tomorrow|tmr|明天|明日)$/i.test(trimmed)) offset = 1;
-    else if (trimmed === "后天") offset = 2;
-    else if (trimmed === "大后天") offset = 3;
-    dt.setDate(dt.getDate() + offset);
-    return formatLocalYmdFromDate(dt);
-  }
-  return null;
-}
-
-function subtractOneCalendarDay(ymd: string): string {
-  const [y, m, d] = ymd.split("-").map(Number);
-  if (!y || !m || !d) return ymd;
-  const dt = new Date(y, m - 1, d - 1, 12, 0, 0, 0);
-  return formatLocalYmdFromDate(dt);
+  return resolveCalendarDate(rawDate, now)?.ymd ?? null;
 }
 
 const EXACT_SINGLE_CLOCK_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -952,7 +926,13 @@ const AMBIGUOUS_TZ_ABBRS = new Set([
 const MERIDIEM_EN_CLOCK_RE = /\b([01]?\d|2[0-3]):([0-5]\d)\s*(AM|PM)\b/i;
 const MERIDIEM_ZH_CLOCK_RE = /(上午|早晨|早上|凌晨|下午|晚上|傍晚|晚)\s*([01]?\d|2[0-3]):([0-5]\d)/;
 
-function extractClockTime(body: string): { hh: string; mm: string } | null {
+function extractClockTime(
+  body: string,
+  allowNoonDeadline = false,
+): { hh: string; mm: string } | null {
+  if (allowNoonDeadline && isNoonDeadlineWindow(body)) {
+    return { hh: "12", mm: "00" };
+  }
   const firstClock = EXPLICIT_CLOCK_RE.exec(body);
   const enMatch = MERIDIEM_EN_CLOCK_RE.exec(body);
   if (
@@ -1054,6 +1034,7 @@ function parseIntakeDateRaw(
   rawDate: string,
   timeWindow: string | null | undefined,
   now: Date,
+  allowNoonDeadline = false,
 ): string {
   const trimmed = rawDate.trim();
   const ymd = resolveDateOnlyYmd(trimmed, now);
@@ -1065,7 +1046,7 @@ function parseIntakeDateRaw(
         `Invalid clock time "${invalidClock}" in time_window "${timeWindow}". Use valid 00:00-23:59.`,
       );
     }
-    const clock = extractClockTime(body);
+    const clock = extractClockTime(body, allowNoonDeadline);
     if (clock) {
       if (namedTz) {
         if (namedTz.toUpperCase() === "Z") {
@@ -1304,6 +1285,7 @@ function resolveStructuredTimesAndNotes(
   item: IntakeItem,
   now: Date,
   lang: PromptLanguage,
+  userTexts: readonly string[] | undefined,
   errors: string[],
 ): { scheduledRaw: string | null; dueRaw: string | null; extraNotes: string[] } {
   const isZh = lang === "zh";
@@ -1343,16 +1325,69 @@ function resolveStructuredTimesAndNotes(
       continue;
     }
 
-    const resolvedBase = resolveDateOnlyYmd(entry.date, now);
-    if (!resolvedBase) {
+    const parsedDate = resolveCalendarDate(entry.date, now);
+    if (!parsedDate) {
       errors.push(`Invalid ${entry.role} date "${entry.date}".`);
       continue;
     }
-    const targetYmd = entry.before ? subtractOneCalendarDay(resolvedBase) : resolvedBase;
+
+    // Verify quote against real user utterances with full token-boundary checks (rejects truncated substrings).
+    const evidenceRaw = entry.evidence?.trim() || "";
+    const evidenceHint =
+      evidenceRaw && userTexts && userTexts.length > 0
+        ? findVerifiedCalendarEvidence(evidenceRaw, userTexts, now)
+        : null;
+    const isNoonBefore = entry.role === "due" && isNoonDeadlineWindow(tw);
+    const hasExactClock = Boolean(tw && (EXPLICIT_CLOCK_RE.test(tw) || isNoonBefore));
+    const modelTargetYmd =
+      entry.before && entry.role === "due" && !parsedDate.isMonthEnd && !hasExactClock
+        ? subtractOneCalendarDay(parsedDate.ymd)
+        : parsedDate.ymd;
+
+    let targetYmd: string = modelTargetYmd;
+    if (evidenceHint) {
+      const expectedFromEvidence =
+        entry.role === "due" &&
+        !evidenceHint.isMonthEnd &&
+        !hasExactClock &&
+        (evidenceHint.hasBefore || entry.before)
+          ? subtractOneCalendarDay(evidenceHint.ymd)
+          : evidenceHint.ymd;
+      const sameBaseOrPreAdjusted =
+        parsedDate.ymd === evidenceHint.ymd ||
+        (entry.role === "due" &&
+          !hasExactClock &&
+          (evidenceHint.hasBefore || evidenceHint.isMonthEnd) &&
+          parsedDate.ymd === subtractOneCalendarDay(evidenceHint.ymd));
+      const modelMatchesUserDate =
+        userTexts !== undefined &&
+        !sameBaseOrPreAdjusted &&
+        modelTargetYmd !== expectedFromEvidence &&
+        userTextsMentionDate(userTexts, parsedDate.ymd, now);
+      const isStale =
+        userTexts !== undefined &&
+        modelTargetYmd !== expectedFromEvidence &&
+        hasLaterConflictingDate(userTexts, evidenceHint.userTextIndex, evidenceHint.ymd, now);
+
+      if (
+        modelMatchesUserDate ||
+        isStale ||
+        (!evidenceHint.isMonthEnd &&
+          (evidenceHint.explicitYear || !parsedDate.explicitYear) &&
+          !sameBaseOrPreAdjusted)
+      ) {
+        errors.push(
+          `Date "${entry.date}" conflicts with ${isStale ? "stale " : ""}evidence "${evidenceRaw}" (expected ${expectedFromEvidence}).`,
+        );
+        continue;
+      }
+      targetYmd = expectedFromEvidence;
+    }
+
     let rawForNormalize: string;
     let parsedKnownDate = false;
     try {
-      rawForNormalize = parseIntakeDateRaw(targetYmd, tw, now);
+      rawForNormalize = parseIntakeDateRaw(targetYmd, tw, now, entry.role === "due");
       parsedKnownDate = true;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
@@ -1424,6 +1459,7 @@ function compileItemToStagedTask(
   errors: string[],
   forcedProjectId: string | null = null,
   requireTitle = true,
+  userTexts?: readonly string[],
 ): StagedTask {
   let targetProjectRef: string | null = forcedProjectRef;
   let targetProjectId: string | null = forcedProjectId;
@@ -1464,7 +1500,7 @@ function compileItemToStagedTask(
     if (timeErr) {
       errors.push(timeErr);
     } else {
-      const structured = resolveStructuredTimesAndNotes(item, now, lang, errors);
+      const structured = resolveStructuredTimesAndNotes(item, now, lang, userTexts, errors);
       scheduledRaw = structured.scheduledRaw;
       dueRaw = structured.dueRaw;
       extraNotes = structured.extraNotes;
@@ -1556,6 +1592,7 @@ function compileIntakeInternal(
   lang: PromptLanguage,
   scope?: WorkspaceScope,
   requireTitle = true,
+  userTexts?: readonly string[],
 ): { plan: StagedWritePlan | null; errors: string[] } {
   const errors: string[] = [];
 
@@ -1622,6 +1659,7 @@ function compileIntakeInternal(
       errors,
       forcedProjectId,
       requireTitle,
+      userTexts,
     );
     return finalize({
       note: state.note?.trim() || null,
@@ -1706,6 +1744,8 @@ function compileIntakeInternal(
         scope,
         errors,
         forcedProjectId,
+        true,
+        userTexts,
       ),
     );
 
@@ -1745,7 +1785,22 @@ function compileIntakeInternal(
 
   // standalone_list (or tree downgraded to flat via intake.yaml)
   const createTasks = state.items.map((item) =>
-    compileItemToStagedTask(item, spec, db, config, now, lang, null, null, false, scope, errors),
+    compileItemToStagedTask(
+      item,
+      spec,
+      db,
+      config,
+      now,
+      lang,
+      null,
+      null,
+      false,
+      scope,
+      errors,
+      null,
+      true,
+      userTexts,
+    ),
   );
   return finalize({
     note: state.note?.trim() || null,
@@ -1763,6 +1818,7 @@ export function validateIntakeState(
   config: SlatuiConfig,
   now: Date,
   scope?: WorkspaceScope,
+  userTexts?: readonly string[],
 ): string[] {
   const allowMissingSingleTitle =
     state.items.length === 1 &&
@@ -1770,8 +1826,17 @@ export function validateIntakeState(
     state.items[0] !== undefined &&
     state.items[0].checklist.length === 0 &&
     state.items[0].notes.trim().length === 0;
-  return compileIntakeInternal(state, spec, db, config, now, "en", scope, !allowMissingSingleTitle)
-    .errors;
+  return compileIntakeInternal(
+    state,
+    spec,
+    db,
+    config,
+    now,
+    "en",
+    scope,
+    !allowMissingSingleTitle,
+    userTexts,
+  ).errors;
 }
 
 export function compileIntakeToStagedPlan(
@@ -1782,8 +1847,19 @@ export function compileIntakeToStagedPlan(
   now: Date = new Date(),
   lang: PromptLanguage = "zh",
   scope?: WorkspaceScope,
+  userTexts?: readonly string[],
 ): StagedWritePlan {
-  const { plan, errors } = compileIntakeInternal(state, spec, db, config, now, lang, scope);
+  const { plan, errors } = compileIntakeInternal(
+    state,
+    spec,
+    db,
+    config,
+    now,
+    lang,
+    scope,
+    true,
+    userTexts,
+  );
   if (errors.length > 0 || !plan) {
     throw new Error(errors.join(" ") || "Failed to compile intake state.");
   }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import {
+  applyDeterministicSlotAnswers,
   buildIntakeSchemaPrompt,
   compileIntakeToStagedPlan,
   evaluateIntakeState,
@@ -1726,6 +1727,390 @@ describe("Declarative Intake Paradigm Engine", () => {
         { role: "scheduled", date: "2027-01-02", time_window: "09:00" },
         { role: "due", date: "2027-01-04", before: true },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("resolves calendar phrases, verifies real user evidence, keeps month-end inclusive and noon-before at 12:00", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const sat = new Date(2026, 11, 26, 9, 0, 0);
+      const compileWithTexts = (wire: IntakeStateWire, userTexts?: readonly string[]) =>
+        compileIntakeToStagedPlan(
+          normalizeIntakeWireState(wire),
+          spec,
+          db,
+          config,
+          sat,
+          "zh",
+          undefined,
+          userTexts,
+        ).create_tasks[0];
+
+      // 1. Month-end before stays inclusive on the last day (2027-01-31), even if model subtracted 1 day.
+      const monthEnd = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "deliverable",
+          items: [
+            {
+              archetype: "deliverable",
+              title: "月报",
+              area: "research",
+              times: [{ role: "due", date: "2027-01-30", before: true, evidence: "一月底之前" }],
+            },
+          ],
+        },
+        ["一月底之前交月报"],
+      );
+      expect(monthEnd?.due_at).toBe(new Date(2027, 0, 31, 23, 59, 59).toISOString());
+
+      // 2. Verified evidence prevents double-subtract on "元旦前" and fixes missing year rollover.
+      const doubleSub = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交表格",
+              area: "life",
+              times: [{ role: "due", date: "2026-12-31", before: true, evidence: "元旦前" }],
+            },
+          ],
+        },
+        ["元旦前交表格"],
+      );
+      expect(doubleSub?.due_at).toBe(new Date(2026, 11, 31, 23, 59, 59).toISOString());
+
+      const rollover = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "续费",
+              area: "life",
+              times: [{ role: "due", date: "2026-01-05", evidence: "1月5日" }],
+            },
+          ],
+        },
+        ["1月5日续费"],
+      );
+      expect(rollover?.due_at).toBe(new Date(2027, 0, 5, 23, 59, 59).toISOString());
+
+      // 3. Explicit year conflict with verified evidence rejects instead of silently shifting a year.
+      expect(() =>
+        compileWithTexts(
+          {
+            shape: "single_card",
+            archetype: "chore",
+            items: [
+              {
+                archetype: "chore",
+                title: "提交",
+                area: "life",
+                times: [{ role: "due", date: "2026-01-05", evidence: "2027-01-05" }],
+              },
+            ],
+          },
+          ["2027-01-05 提交"],
+        ),
+      ).toThrow(/conflicts with (?:stale )?evidence/i);
+
+      // 4. Unverified fabricated evidence is ignored and does not override entry.date.
+      const fabricated = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "预约",
+              area: "life",
+              times: [{ role: "scheduled", date: "2027-01-08", evidence: "2027-01-02" }],
+            },
+          ],
+        },
+        ["1月8号预约"],
+      );
+      expect(fabricated?.scheduled_at).toBeNull();
+      expect(fabricated?.notes).toContain("2027-01-08");
+
+      // 5. "中午之前" sets exact 12:00 local due time without subtracting a day; plain "中午" stays vague.
+      const noonBefore = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "发邮件",
+              area: "oss",
+              times: [{ role: "due", date: "明天", time_window: "中午之前", before: true }],
+            },
+          ],
+        },
+        ["明天中午之前发邮件"],
+      );
+      expect(noonBefore?.due_at).toBe(new Date(2026, 11, 27, 12, 0, 0).toISOString());
+
+      const vagueNoon = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "取包裹",
+              area: "life",
+              times: [{ role: "scheduled", date: "明天", time_window: "中午" }],
+            },
+          ],
+        },
+        ["明天中午取包裹"],
+      );
+      expect(vagueNoon?.scheduled_at).toBeNull();
+      expect(vagueNoon?.notes).toContain("中午");
+
+      // 6. Quick-pick override clears stale evidence so the user's selected date wins.
+      const initial = normalizeIntakeWireState({
+        shape: "single_card",
+        archetype: "chore",
+        items: [
+          {
+            archetype: "chore",
+            title: "交材料",
+            area: "life",
+            times: [{ role: "due", date: "2026-12-30", evidence: "下周三" }],
+          },
+        ],
+      });
+      const overridden = applyDeterministicSlotAnswers(initial, { date: "2027-01-10" }, spec);
+      expect(overridden.items[0]?.times?.[0]?.evidence).toBeNull();
+      const overriddenTask = compileIntakeToStagedPlan(
+        overridden,
+        spec,
+        db,
+        config,
+        sat,
+        "zh",
+        undefined,
+        ["下周三交材料"],
+      ).create_tasks[0];
+      expect(overriddenTask?.due_at).toBe(new Date(2027, 0, 10, 23, 59, 59).toISOString());
+
+      // 7. Truncated evidence is ignored; explicit-before normalizes; month-end clamps; stale quote conflicts; scheduled+noon stays vague.
+      const trunc = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交表",
+              area: "life",
+              times: [{ role: "due", date: "2027-01-03", evidence: "周日" }],
+            },
+          ],
+        },
+        ["下周日交表"],
+      );
+      expect(trunc?.due_at).toBe(new Date(2027, 0, 3, 23, 59, 59).toISOString());
+
+      const explicitBefore = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交表",
+              area: "life",
+              times: [{ role: "due", date: "2027-02-05", evidence: "2027年2月5日之前" }],
+            },
+          ],
+        },
+        ["2027年2月5日之前交表"],
+      );
+      expect(explicitBefore?.due_at).toBe(new Date(2027, 1, 4, 23, 59, 59).toISOString());
+
+      const clampedNextYearMonthEnd = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交表",
+              area: "life",
+              times: [{ role: "due", date: "2027-01-30", evidence: "明年1月底之前" }],
+            },
+          ],
+        },
+        ["明年1月底之前交表"],
+      );
+      expect(clampedNextYearMonthEnd?.due_at).toBe(new Date(2027, 0, 31, 23, 59, 59).toISOString());
+
+      expect(() =>
+        compileWithTexts(
+          {
+            shape: "single_card",
+            archetype: "chore",
+            items: [
+              {
+                archetype: "chore",
+                title: "交表",
+                area: "life",
+                times: [{ role: "due", date: "1月5日", evidence: "2027年2月5日" }],
+              },
+            ],
+          },
+          ["2027年2月5日交表"],
+        ),
+      ).toThrow(/conflicts with (?:stale )?evidence/i);
+
+      expect(() =>
+        compileWithTexts(
+          {
+            shape: "single_card",
+            archetype: "chore",
+            items: [
+              {
+                archetype: "chore",
+                title: "寄快递",
+                area: "life",
+                times: [{ role: "due", date: "后天", evidence: "明天" }],
+              },
+            ],
+          },
+          ["明天帮我寄一份快递", "改成后天"],
+        ),
+      ).toThrow(/conflicts with (?:stale )?evidence/i);
+
+      const schedNoon = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "见面",
+              area: "life",
+              times: [
+                { role: "scheduled", date: "明天", time_window: "中午前", evidence: "明天中午前" },
+              ],
+            },
+          ],
+        },
+        ["明天中午前见面"],
+      );
+      expect(schedNoon?.scheduled_at).toBeNull();
+      expect(schedNoon?.notes).toContain("中午前");
+
+      // 8. Same base phrase with missing before=true normalizes cleanly once; stale evidence conflicts with newer ISO too.
+      const noFlagBefore = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交表",
+              area: "life",
+              times: [{ role: "due", date: "下周三", before: false, evidence: "下周三前" }],
+            },
+          ],
+        },
+        ["下周三前交表"],
+      );
+      expect(noFlagBefore?.due_at).toBe(new Date(2026, 11, 29, 23, 59, 59).toISOString());
+
+      expect(() =>
+        compileWithTexts(
+          {
+            shape: "single_card",
+            archetype: "chore",
+            items: [
+              {
+                archetype: "chore",
+                title: "交申请表",
+                area: "life",
+                times: [{ role: "due", date: "2026-12-28", evidence: "明天" }],
+              },
+            ],
+          },
+          ["我要明天交申请表", "改成2026-12-28"],
+        ),
+      ).toThrow(/stale evidence/i);
+
+      const supplementKept = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "交申请表",
+              area: "life",
+              times: [{ role: "due", date: "2026-12-27", evidence: "明天" }],
+            },
+          ],
+        },
+        ["我要明天交申请表", "还要附一份摘要"],
+      );
+      expect(supplementKept?.due_at).toBe(new Date(2026, 11, 27, 23, 59, 59).toISOString());
+
+      // 9. Multi-date same-quote conflict errors instead of hijacking; explicit clock ignores date-only `before`.
+      expect(() =>
+        compileWithTexts(
+          {
+            shape: "standalone_list",
+            archetype: "chore",
+            items: [
+              {
+                archetype: "chore",
+                title: "寄票",
+                area: "life",
+                times: [{ role: "due", date: "明天", evidence: "明天" }],
+              },
+              {
+                archetype: "chore",
+                title: "交表",
+                area: "life",
+                times: [{ role: "due", date: "2027-01-06", evidence: "明天" }],
+              },
+            ],
+          },
+          ["明天寄票，2027-01-06交表"],
+        ),
+      ).toThrow(/conflicts with (?:stale )?evidence/i);
+
+      const beforeWithClock = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "File",
+              area: "life",
+              times: [
+                {
+                  role: "due",
+                  date: "2026-12-27",
+                  time_window: "14:00",
+                  evidence: "before tomorrow 14:00",
+                },
+              ],
+            },
+          ],
+        },
+        ["Please file before tomorrow 14:00"],
+      );
+      expect(beforeWithClock?.due_at).toBe(new Date(2026, 11, 27, 14, 0, 0).toISOString());
     } finally {
       db.close();
     }

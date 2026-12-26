@@ -23,7 +23,8 @@ describe("integrations/waybar", () => {
   test("classifies critical, warning, normal, filters areas, and excludes archived projects", () => {
     const config = ConfigSchema.parse({});
     const db = openDatabase({ dbPath: ":memory:" });
-    const nowIso = "2026-12-19T02:00:00.000Z";
+    const nowIso = new Date(2026, 11, 19, 10, 0, 0).toISOString();
+    const addDaysIso = (days: number) => new Date(2026, 11, 19 + days, 10, 0, 0).toISOString();
 
     try {
       // Archived project with an imminent milestone must be ignored
@@ -36,7 +37,7 @@ describe("integrations/waybar", () => {
         area_key: "research",
         project_id: archived.id,
         venue: "OLD",
-        deadline_at: "2026-12-19T03:00:00.000Z",
+        deadline_at: new Date(2026, 11, 19, 11, 0, 0).toISOString(),
       });
       archiveNode(db, archived.id);
 
@@ -46,14 +47,14 @@ describe("integrations/waybar", () => {
         venue: "CVPR '27",
         phase: "full",
         label: "Full",
-        deadline_at: "2026-12-31T02:00:00.000Z",
+        deadline_at: addDaysIso(12),
       });
       createNode(db, {
         area_key: "research",
         node_type: "task",
         title: "Lab meeting",
         status: "in_progress",
-        scheduled_at: "2026-12-19T06:00:00.000Z",
+        scheduled_at: new Date(2026, 11, 19, 14, 0, 0).toISOString(),
       });
 
       const resOnly = buildWaybarPayload(db, config, { nowIso, areas: ["research"] });
@@ -67,7 +68,7 @@ describe("integrations/waybar", () => {
       createMilestone(db, {
         area_key: "life",
         venue: "Lease",
-        deadline_at: "2026-12-22T02:00:00.000Z",
+        deadline_at: addDaysIso(3),
       });
       const warn = buildWaybarPayload(db, config, { nowIso, areas: ["all"] });
       expect(warn.class).toBe("warning");
@@ -80,7 +81,7 @@ describe("integrations/waybar", () => {
         title: "Security patch",
         priority: "urgent",
         status: "waiting",
-        due_at: "2026-12-23T02:00:00.000Z",
+        due_at: addDaysIso(4),
       });
       const crit = buildWaybarPayload(db, config, { nowIso, areas: ["oss"] });
       expect(crit.class).toBe("critical");

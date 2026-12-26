@@ -125,7 +125,13 @@ describe("ai/skills built-in prompt composition", () => {
         queryAccountingRule(lang),
         queryAccountingRule(lang, { terminalResults: false }),
       ]) {
-        for (const key of ["id_time", "exclude_project_ref", "time_field", "result"])
+        for (const key of [
+          "id_time",
+          "exclude_project_ref",
+          "time_field",
+          "precise_time_only",
+          "result",
+        ])
           expect(rule).not.toContain(key);
       }
       const terminal = queryAccountingRule(lang, { terminalResults: true });
@@ -134,15 +140,20 @@ describe("ai/skills built-in prompt composition", () => {
         "result",
         "count",
         "ids",
-        "list",
         "id_time",
         "time_field",
+        "precise_time_only",
+        "start",
         "before",
         "exclude_project_ref",
       ])
         expect(terminal).toContain(key);
       expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
-      expect(terminal).toContain(lang === "zh" ? "建议" : "advice");
+      expect(terminal).not.toMatch(/\blist\b/);
+      for (const term of lang === "zh"
+        ? ["默认", "一次", "普通列表", "交集", "写前", "仅总数"]
+        : ["default", "one call", "ordinary lists", "intersections", "pre-write", "total only"])
+        expect(terminal).toContain(term);
       for (const name of ["ask_user", "submit_intake", "propose_changes"])
         expect(terminal).not.toContain(name);
       for (const rule of [
@@ -161,7 +172,11 @@ describe("ai/skills built-in prompt composition", () => {
       ]) {
         for (const key of ["items[].times[]", "scheduled", "due", "before", "time_window"])
           expect(text).toContain(key);
-        expect(text).not.toContain(lang === "zh" ? "取前一天" : "use the previous day");
+        for (const key of ["evidence", "role", "YYYY-MM-DD", "before=true", "12:00", "tbd"])
+          expect(text).toContain(key);
+        expect(text).toContain(lang === "zh" ? "连续原文" : "contiguous quote");
+        expect(text).toContain(lang === "zh" ? "勿减日" : "Never subtract");
+        expect(text).toContain(lang === "zh" ? "月底含末日" : "Month end includes the last day");
         expect(text).not.toContain("query_tasks");
         expect(text).not.toContain("submit_intake");
       }
@@ -261,7 +276,7 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
   if (terminal) {
     expect(query.inputSchema).toMatchObject({
       properties: {
-        result: { enum: ["count", "ids", "list", "id_time"] },
+        result: { enum: ["count", "ids", "id_time"] },
         time_field: { enum: ["due", "scheduled", "defer"] },
         exclude_project_ref: {},
         start: {},
@@ -271,6 +286,7 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
       },
     });
     expect(query.description).toContain("precise_time_only");
+    expect(query.description).not.toMatch(/['"`]list['"`]/);
     expect(system).toContain("exclude_project_ref");
   } else {
     expect(query.inputSchema).not.toHaveProperty("properties.result");
@@ -322,6 +338,13 @@ for (const lang of ["zh", "en"] as const) {
     { entry: "non-TTY", readOnly: false, isTTY: false, skip: false, enableTerminalResults: true },
     { entry: "free + skip", readOnly: false, isTTY: true, skip: true, enableTerminalResults: true },
     {
+      entry: "read-only without renderer",
+      readOnly: true,
+      isTTY: false,
+      skip: false,
+      enableTerminalResults: false,
+    },
+    {
       entry: "no terminal renderer",
       readOnly: false,
       isTTY: true,
@@ -355,6 +378,21 @@ for (const lang of ["zh", "en"] as const) {
 
           const sys = systemText(req);
           expect(sys).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
+          expect(sys).toContain(lang === "zh" ? "状态、时间、备注" : "status, time or notes");
+          expect(sys).toContain("get_task_detail");
+          expect(sys).toContain(
+            lang === "zh" ? "日历总览用 query_agenda" : "query_agenda for calendar overviews",
+          );
+          expect(sys).toContain(
+            lang === "zh" ? "排序或分页用 query_tasks" : "Use query_tasks for time ranges",
+          );
+          expect(sys).toContain(lang === "zh" ? "排他上界" : "exclusive bounds");
+          expect(sys.includes("precise_time_only")).toBe(enableTerminalResults);
+          expect(sys).not.toMatch(
+            /日程用 query_agenda|query_agenda.*for schedules|换算相对日期|Convert relative dates/,
+          );
+          expect(sys.includes(lang === "zh" ? "仅总数" : "total only")).toBe(enableTerminalResults);
+          expect(sys.includes("before=true")).toBe(!readOnly);
           if (lang === "en") expect(sys).toContain("date-only placeholders");
           if (!readOnly && !ask) expect(sys).toContain(lang === "zh" ? "本轮不反问" : "Do not ask");
           if (index === 1) {
@@ -402,7 +440,6 @@ function standaloneSystem(model: MockLanguageModelV4) {
 
 test("SDK merge preserves independent scheduled and due entries without exposing action tools", async () => {
   const scheduled = { role: "scheduled" as const, date: "2027-03-14", time_window: "15:20 UTC" };
-  const due = { role: "due" as const, date: "2027-03-18", before: true };
   const item = { archetype: "event" as const, title: "Demo", area: "research" };
   const initial = {
     shape: "single_card" as const,
@@ -410,6 +447,12 @@ test("SDK merge preserves independent scheduled and due entries without exposing
     items: [{ ...item, times: [scheduled] }],
   };
   for (const lang of ["zh", "en"] as const) {
+    const due = {
+      role: "due" as const,
+      date: lang === "zh" ? "三月十八日" : "March 18",
+      before: true,
+      evidence: lang === "zh" ? "三月十八日之前" : "before March 18",
+    };
     const model = structuredModel({ ...initial, items: [{ ...item, times: [scheduled, due] }] });
     const revised = await mergeIntakeReply({
       model,
@@ -425,6 +468,8 @@ test("SDK merge preserves independent scheduled and due entries without exposing
     expect(revised.items[0]?.times).toEqual([scheduled, due]);
     const sys = standaloneSystem(model);
     expect(sys).toContain("items[].times[]");
+    expect(sys).toContain("evidence");
+    expect(sys).toContain("before=true");
     expect(sys).toContain("HH:mm GMT±HH:mm");
     expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain(scheduled.time_window);
   }

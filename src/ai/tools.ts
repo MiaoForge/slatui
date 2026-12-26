@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type ToolSet, tool } from "ai";
+import { jsonSchema, type ToolSet, tool } from "ai";
 import { z } from "zod";
 import { DEFAULT_INTAKE_YAML, type IntakeSpec, parseIntakeYaml } from "../config/intake.ts";
 import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
@@ -109,6 +109,7 @@ export interface StagingToolOptions {
   scope?: WorkspaceScope;
   now?: Date;
   intakeSpec?: IntakeSpec;
+  userTexts?: readonly string[];
   onStagePlan: (plan: StagedWritePlan) => void;
   onSubmitIntake?: (state: IntakeState) => void;
   allowClarification?: boolean;
@@ -687,6 +688,22 @@ export function commitStagedPlan(
   for (const created of res.createdTasks) {
     const areaDisp = formatAreaDisplay(config, created.area_key, lang);
     const kindDisp = formatKindDisplay(created.kind, lang);
+    const timeParts: string[] = [];
+    if (created.scheduled_at) {
+      timeParts.push(
+        isZh
+          ? `日程:${formatPreviewTime(created.scheduled_at, "zh")}`
+          : `sched:${formatPreviewTime(created.scheduled_at, "en")}`,
+      );
+    }
+    if (created.due_at) {
+      timeParts.push(
+        isZh
+          ? `截止:${formatPreviewTime(created.due_at, "zh")}`
+          : `due:${formatPreviewTime(created.due_at, "en")}`,
+      );
+    }
+    const timeSuffix = timeParts.length > 0 ? ` (${timeParts.join(" · ")})` : "";
     const noReminderNote =
       created.recurrence && !created.scheduled_at && !created.due_at
         ? isZh
@@ -695,8 +712,8 @@ export function commitStagedPlan(
         : "";
     effects.push(
       isZh
-        ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${noReminderNote}`
-        : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${noReminderNote}`,
+        ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${timeSuffix}${noReminderNote}`
+        : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${timeSuffix}${noReminderNote}`,
     );
   }
   for (const updated of res.updatedTasks) {
@@ -777,7 +794,13 @@ export interface ReadToolOptions {
   enableTerminalResults?: boolean;
   lang?: PromptLanguage;
   onTerminalQuery?: (text: string, mode: QueryResultMode, total: number) => void;
+  onLegacyListQuery?: () => void;
+  onReadToolCall?: (toolName: string) => void;
+  onToolError?: (toolName: string) => void;
 }
+
+export const PUBLIC_QUERY_RESULT_MODES = ["count", "ids", "id_time"] as const;
+export const RUNTIME_QUERY_RESULT_MODES = [...PUBLIC_QUERY_RESULT_MODES, "list"] as const;
 
 export function buildReadTools(
   db: Database,
@@ -788,6 +811,57 @@ export function buildReadTools(
 ): ToolSet {
   const nowIso = now.toISOString();
   const enableTerminalResults = Boolean(options.enableTerminalResults);
+  const markRead = (name: string) => options.onReadToolCall?.(name);
+  const queryTasksBaseShape = {
+    area_key: z.string().optional(),
+    project_ref: z.string().optional(),
+    exclude_project_ref: z.string().optional(),
+    status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+    kind: z.string().optional(),
+    include_deferred: z.boolean().optional(),
+    search: z.string().optional(),
+    priority: z
+      .enum(["urgent", "high", "med", "low"])
+      .optional()
+      .describe("Exact tier. High (高优先级) excludes urgent (紧急)."),
+    recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
+    has_checklist: z.boolean().optional(),
+    has_open_steps: z.boolean().optional(),
+    unassigned: z.boolean().optional(),
+    unfinished_only: z.boolean().optional(),
+    time_field: z.enum(["due", "scheduled", "defer"]).optional(),
+    start: z.string().optional(),
+    before: z.string().optional(),
+    precise_time_only: z.boolean().optional(),
+    sort: z
+      .enum(["priority", "priority_due", "due", "scheduled", "newest"])
+      .optional()
+      .describe("Ascending time or highest priority first. Ties break by card number."),
+    ...pageOptions,
+  };
+  const publicQueryTasksSchema = z
+    .object({
+      ...queryTasksBaseShape,
+      ...(enableTerminalResults ? { result: z.enum(PUBLIC_QUERY_RESULT_MODES).optional() } : {}),
+    })
+    .strict();
+  // Runtime accepts legacy result="list" silently and downgrades it to bounded structured retrieval.
+  const runtimeQueryTasksSchema = z
+    .object({
+      ...queryTasksBaseShape,
+      ...(enableTerminalResults ? { result: z.enum(RUNTIME_QUERY_RESULT_MODES).optional() } : {}),
+    })
+    .strict();
+  const queryTasksInputSchema = enableTerminalResults
+    ? jsonSchema<z.infer<typeof runtimeQueryTasksSchema>>(z.toJSONSchema(publicQueryTasksSchema), {
+        validate: (value) => {
+          const parsed = runtimeQueryTasksSchema.safeParse(value);
+          if (parsed.success) return { success: true, value: parsed.data };
+          const pubErr = publicQueryTasksSchema.safeParse(value);
+          return { success: false, error: pubErr.success ? parsed.error : pubErr.error };
+        },
+      })
+    : publicQueryTasksSchema;
 
   return {
     get_workspace_overview: tool({
@@ -795,6 +869,7 @@ export function buildReadTools(
         "Get exact total task counts by area, project, status and priority including deferred tasks. No project containers are counted as tasks.",
       inputSchema: z.object({}),
       execute: async () => {
+        markRead("get_workspace_overview");
         const projects = listProjects(db).filter(scope.node);
         const tasks = listBoardTasks(db, { includeDeferred: true, nowIso }).filter(scope.node);
         const statusCounts: Record<NodeStatus, number> = {
@@ -843,48 +918,23 @@ export function buildReadTools(
 
     query_tasks: tool({
       description: enableTerminalResults
-        ? "Find tasks by filters or a short literal keyword. Supports project_ref, exclude_project_ref (keeps other projects & unassigned), unassigned, has_open_steps, time_field ('due'|'scheduled'|'defer') with inclusive start and exclusive before (YYYY-MM-DD, local datetime, or ISO8601), precise_time_only (excludes date-only placeholders), global sort (ties by #seq_id ascending; date-only sorts after explicit clocks within the same day), and limit/offset. Set result ('count'|'ids'|'list'|'id_time') only for a pure one-call query displayed directly by the app; omit result for advice, follow-up checks, or pre-write verification."
+        ? "Find tasks by filters or a short literal keyword. Supports project_ref, exclude_project_ref (keeps other projects & unassigned), unassigned, has_open_steps, time_field ('due'|'scheduled'|'defer') with inclusive start and exclusive before (YYYY-MM-DD, local datetime, or ISO8601), precise_time_only (excludes date-only placeholders), global sort (ties by #seq_id ascending; date-only sorts after explicit clocks within the same day), and limit/offset. Returns bounded structured task facts (both scheduled_at and due_at, totals, next_offset). Set result ('count'|'ids'|'id_time') only when one single query completely answers the request directly; omit result for lists, searches, recommendations, intersections, detail checks, or pre-write lookup."
         : "Find tasks by filters or a short literal keyword in titles, notes, checklists and references. Results include schedules, recurrence, blockers and checklist progress. Limit applies after filtering and sorting. Use next_offset if present.",
-      inputSchema: z
-        .object({
-          area_key: z.string().optional(),
-          project_ref: z.string().optional(),
-          exclude_project_ref: z.string().optional(),
-          status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
-          kind: z.string().optional(),
-          include_deferred: z.boolean().optional(),
-          search: z.string().optional(),
-          priority: z
-            .enum(["urgent", "high", "med", "low"])
-            .optional()
-            .describe("Exact tier. High (高优先级) excludes urgent (紧急)."),
-          recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
-          has_checklist: z.boolean().optional(),
-          has_open_steps: z.boolean().optional(),
-          unassigned: z.boolean().optional(),
-          unfinished_only: z.boolean().optional(),
-          time_field: z.enum(["due", "scheduled", "defer"]).optional(),
-          start: z.string().optional(),
-          before: z.string().optional(),
-          precise_time_only: z.boolean().optional(),
-          sort: z
-            .enum(["priority", "priority_due", "due", "scheduled", "newest"])
-            .optional()
-            .describe("Ascending time or highest priority first. Ties break by card number."),
-          ...pageOptions,
-          ...(enableTerminalResults
-            ? { result: z.enum(["count", "ids", "list", "id_time"]).optional() }
-            : {}),
-        })
-        .strict(),
+      inputSchema: queryTasksInputSchema,
       execute: async (input) => {
+        markRead("query_tasks");
         const areaKey = input.area_key?.trim()
           ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
             resolveAreaAliasKey(input.area_key.trim()))
           : undefined;
-        const resultMode = enableTerminalResults
+        const rawResult = enableTerminalResults
           ? (input as { result?: QueryResultMode }).result
           : undefined;
+        if (rawResult === "list") {
+          options.onLegacyListQuery?.();
+        }
+        // Legacy result="list" degrades to bounded retrieval without advertising it or triggering terminal exit.
+        const resultMode = rawResult && rawResult !== "list" ? rawResult : undefined;
         let queryRes: ReturnType<typeof executeTaskQuery>;
         try {
           queryRes = executeTaskQuery(
@@ -893,6 +943,7 @@ export function buildReadTools(
             { now, areaKey, scope },
           );
         } catch (error) {
+          options.onToolError?.("query_tasks");
           return {
             status: "error",
             error: error instanceof Error ? error.message : String(error),
@@ -908,14 +959,21 @@ export function buildReadTools(
             formatPriority: (prio) => (lang === "zh" ? PRIORITY_LABEL_ZH[prio] : prio),
           });
           options.onTerminalQuery(text, resultMode, queryRes.total);
-          return { status: "terminal_result", result_mode: resultMode, total: queryRes.total };
         }
 
+        // Always return bounded structured facts so degraded multi-read steps can synthesize safely.
+        const pageLimit = Math.min(input.limit ?? 25, 50);
+        const boundedItems = queryRes.items.slice(0, pageLimit);
+        const boundedNextOffset =
+          queryRes.offset + boundedItems.length < queryRes.total
+            ? queryRes.offset + boundedItems.length
+            : null;
         return {
+          ...(resultMode ? { result_mode: resultMode } : {}),
           total: queryRes.total,
           offset: queryRes.offset,
-          next_offset: queryRes.next_offset,
-          tasks: queryRes.items.map((item) => ({
+          next_offset: boundedNextOffset,
+          tasks: boundedItems.map((item) => ({
             seq_id: item.seq_id,
             title: item.title,
             area_key: item.area_key,
@@ -944,6 +1002,7 @@ export function buildReadTools(
         ref: z.string().min(1),
       }),
       execute: async ({ ref }) => {
+        markRead("get_task_detail");
         const found = resolveNodeRef(db, ref);
         if (!found || !scope.node(found)) {
           return { error: `Node not found: ${ref}` };
@@ -1003,6 +1062,7 @@ export function buildReadTools(
         ...pageOptions,
       }),
       execute: async (input) => {
+        markRead("query_deadlines");
         const areaKey = input.area_key?.trim()
           ? (resolveAreaConfigByAlias(config, input.area_key.trim())?.key ??
             resolveAreaAliasKey(input.area_key.trim()))
@@ -1064,6 +1124,7 @@ export function buildReadTools(
         rank_ccf: z.string().optional(),
       }),
       execute: async (input) => {
+        markRead("query_conferences");
         if (scope.restricted) return { conferences: [] };
         if (input.watched_only) {
           const watched = listWatchedConferences(db, nowIso);
@@ -1117,6 +1178,7 @@ export function buildReadTools(
         area_key: z.string().optional(),
       }),
       execute: async (input) => {
+        markRead("query_agenda");
         const days = input.days ?? 7;
         const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
         const endMs = new Date(
@@ -1188,6 +1250,7 @@ export function buildReadTools(
         project_ref: z.string().optional(),
       }),
       execute: async (input) => {
+        markRead("query_activity");
         const sinceExpr = `${input.since_days}d`;
         if (input.project_ref && !scope.node(resolveProjectRef(db, input.project_ref)))
           return { error: "Project unavailable" };
@@ -1647,7 +1710,7 @@ export function buildStagingTool(
     const intakeSpec = options.intakeSpec ?? parseIntakeYaml(DEFAULT_INTAKE_YAML);
     tools.submit_intake = tool({
       description:
-        "Create pure new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Prefer items[].times[] (at most one 'scheduled' and one 'due'; set before=true only for exclusive date bounds, keeping the original date; never mix with outer date/time_window). Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
+        "Create pure new tasks. Supply root shape, archetype and items. EACH item MUST repeat its own archetype (event, deliverable or chore) and title, including single_card. Flat fields only. Prefer items[].times[] (at most one 'scheduled' and one 'due'; keep original calendar phrase or YYYY-MM-DD in date, optional HH:mm/UTC/GMT±HH:mm/vague window or '中午之前'/'before noon' in time_window, contiguous user time phrase in evidence; set before=true only for strict exclusive date bounds on role='due', never for month-end or exact noon; never mix with outer date/time_window). Unknown = null; explicitly undecided = 'tbd'. single_card has one item with checklist steps. Independently actionable tasks use standalone_list. Never invent details.",
       inputSchema: IntakeStateWireSchema,
       execute: async (input) => {
         const normalized = normalizeIntakeWireState(input);
@@ -1676,6 +1739,7 @@ export function buildStagingTool(
           config,
           now,
           scope,
+          options.userTexts,
         );
         if (validationErrors.length > 0) {
           return { status: "error", errors: validationErrors };

@@ -220,20 +220,32 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
 
 - `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，`enableTerminalResults: true`）
-  开放，支持 `count`、`ids`、`list`、`id_time` 四种模式；只有当模型选用了能完整表达请求条件
-  的结构化 `query_tasks` 调用时，程序才直接输出精确结果并结束（不承诺任意自然语言都能
-  精确回答）。
+  开放。模型可见 schema 仅宣传 `count`、`ids`、`id_time` 三种精确投影（仅在单一查询可完整
+  回答时使用）；列表、搜索、推荐、交集、详情与写前查证一律返回有界结构化事实（含卡号、
+  标题、项目、状态、两种时间、`total`、`next_offset`）。
+- 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
+  不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
+  程序内部调用。
+- 同一步出现两个及以上纯读终态查询，或一个终态查询与另一成功只读工具并存时，降级为受原
+  步数/调用预算约束的只读汇总（保留各自有界结果、丢弃已被替代的中间文字，并禁止后续步骤
+  触发写工具或 `ask_user`）。凡显式传过 `result`（含旧 `list`）后需继续汇总的回合全程保持
+  只读；普通不传 `result` 的写前查证保留原有写入流程。终态查询与写/澄清/无效工具混用仍
+  整轮拒绝、零写入。
 - `start` / `before` 构成左闭右开的本地半开区间 `[start, before)`；`YYYY-MM-DD` 与
   `today` / `tomorrow` / `tmr` 按本地 `00:00:00.000` 解析，绝不使用 `23:59:59` 作为日界下界。
   `precise_time_only` 仅保留含明确钟点的任务；日期占位哨兵（`23:59:59.000`）在同日排序中
   置于明确钟点之后，展示时不显示伪钟点。
-- `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，终态 `ids` / `list` / `id_time`
+- `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `id_time`
   返回全部匹配行，空集合输出本地化说明。`query_agenda` 同样采用本地自然日边界，避免 DST
   按 24 小时偏移及漏掉末日傍晚。
-- 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，防止
-  早一步猜测污染最终精确输出；触发终态查询则丢弃暂存文字，否则在回合结束时正常输出。
-  同轮混杂终态查询与写/问/无效工具/第二个终态时整轮拒绝，并经 `stopWhen`（依据执行期锁定的
-  `stepTerminalCount`）立即停止，避免多余请求。
+- 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，纯读
+  中间步骤（含旧 `result: "list"`）、降级/终态命中以及产生暂存写入（`submit_intake` /
+  `propose_changes`，不论确认、取消或入箱）时统一丢弃已被替代的模型前言，保证
+  `onTextDelta` 与返回 `text` 一致且不泄漏未落库的预言文字或计划外伪回执（合法纯文本回复、
+  只读总结、`ask_user` 理由及计划内 `note` 字段保持不变）。CLI 新建任务回执直接从落库的
+  `res.createdTasks` 格式化输出 `scheduled_at` / `due_at`（复用 `formatPreviewTime`，
+  日期占位不显示伪钟点）。单步合法终态经 `stopWhen`（依据执行期锁定的状态）立即停止，
+  避免多余请求。
 
 ### 5.2 统一暂存写工具（Staging Write Tool，仅写意图可用）
 
@@ -252,9 +264,22 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   `due_at` / `due_date` 等未知或旧名键以防静默丢时间。
 - 纯新建优先使用 `items[].times[]`（每项至多一个 `scheduled` 和一个 `due`，含 `date`、
   `time_window`、`before`、`evidence`），允许日程与截止独立并存；禁止与外层
-  `date` / `time_window` 混用。`before: true` 仅用于 `role: "due"` 的排他日期上界（保留
-  原日期，由程序减 1 天至前一日末），带钟点或越界钟点（超出 `00:00–23:59`）直接拒绝
-  供模型自纠。旧版外层 `date` + `time_window` 仅作兼容保留。
+  `date` / `time_window` 混用。
+- **日历解析与 `evidence` 核验（`src/ai/calendar.ts`）**：支持今天/明天/明儿/后天、
+  含当日的裸星期、按周一起算的本周/下周星期（如 `本周一` / `this Monday` 严格取本周一，
+  `下周五` / `下星期六` 取下个日历周）、缺年份的月日（不早于今日并处理闰日）、明年某月某日、
+  下个月几号、元旦/元旦前一天、月底（`一月底`/`end of Jan`）及明确 `YYYY-MM-DD`。
+  “一月底之前”等月底短语落在月末最后一天，`before: true` 仅用于严格早于某日的 `due`
+  （不减月底）；“中午之前” / `before noon` / `by noon` 仅在 `role: "due"` 时解析为当日
+  `12:00`（不减一天），`role: "scheduled"` 及普通“中午”保留为模糊备注。`evidence` 需按
+  完整日期词边界匹配真实用户输入（含澄清与修订文本），拒绝截断子串（如“下周日”中的“周日”、
+  “2028年1月5日”中的“1月5日”、“元旦前一天”中的“元旦”）、多日期片段及不支持的修饰；
+  保留无关补充前的有效依据。带明确钟点（含时区或正午截止）时 `hasBefore` 不减日期，显式
+  `before: true` 配钟点仍拒绝。明确年份与 `before` 保持一致（已减一日不重复减，严格前不漏减，
+  月底不减）；模型 `date` 与有效 `evidence` 冲突时（含旧依据对抗用户新修订日期，以及原句含
+  多个日期且模型日期也直接受原句支持时）在 `submit_intake` 返回错误供模型自纠、在预览修订
+  阶段显式报错零写入，快捷选择或跳过会清除过时 `evidence`。旧版无 `evidence` 的明确日期与
+  外层 `date`+`time_window` 兼容。
 - 默认 `intake.yaml` 将 `event.prep_steps`、`deliverable.scope`、`deliverable.due_date`、
   `plan.deadline` 设为非必填且默认不追问；显式自定义配置中的 `required` / `ask_if_missing`
   仍按用途生效（`due_date` 仅由 `role: "due"` 满足，缺失 `time_window` 与明确 `'tbd'`

@@ -19,7 +19,7 @@ describe("tui/state/radar-model", () => {
   test("aggregates overdue & multi-stage pipelines, custom milestones, watched confs, and 7d agenda", () => {
     const config = ConfigSchema.parse({});
     const db = openDatabase({ dbPath: ":memory:" });
-    const nowIso = "2026-12-19T02:00:00.000Z";
+    const nowIso = new Date(2026, 11, 19, 10, 0, 0).toISOString();
 
     try {
       const cvpr = upsertCatalogEntry(db, {
@@ -114,26 +114,26 @@ describe("tui/state/radar-model", () => {
         area_key: "oss",
         node_type: "task",
         title: "Overdue PR review",
-        due_at: "2026-12-18T10:00:00.000Z",
+        due_at: new Date(2026, 11, 18, 18, 0, 0).toISOString(),
       });
       createNode(db, {
         area_key: "research",
         node_type: "task",
         title: "Lab meeting",
-        scheduled_at: "2026-12-19T06:00:00.000Z",
+        scheduled_at: new Date(2026, 11, 19, 14, 0, 0).toISOString(),
         recurrence: "weekly",
       });
       createNode(db, {
         area_key: "life",
         node_type: "task",
         title: "Ping landlord",
-        defer_until: "2026-12-22T00:00:00.000Z",
+        defer_until: new Date(2026, 11, 22, 8, 0, 0).toISOString(),
       });
       createNode(db, {
         area_key: "life",
         node_type: "task",
         title: "Far future task",
-        due_at: "2027-02-01T00:00:00.000Z",
+        due_at: new Date(2027, 1, 1, 8, 0, 0).toISOString(),
       });
 
       const radar = buildRadarModel(db, config, { nowIso });

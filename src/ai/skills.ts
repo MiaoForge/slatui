@@ -171,10 +171,18 @@ export function composeSkillPrompt(skill: BuiltinSkillId, options: SkillPromptOp
 }
 
 // Opt in only when the corresponding wire schema and handler are both available.
-function timesRule(lang: PromptLanguage): string {
+function zoneRule(lang: PromptLanguage): string {
   return lang === "zh"
-    ? "纯新建用 items[].times[]，按用途区分安排或提醒 scheduled 与期限 due，可并存，各至多一次。仅排他日期上界用 before，保留原日期让程序处理，精确期限保留原钟点。勿与外层 date、time_window 混用。"
-    : "Use items[].times[] for intake. Appointments and reminders are scheduled, deadlines due. Allow one of each together. Set before only for exclusive dates. Keep the original date and exact clock for app conversion. Never mix with outer date or time_window.";
+    ? "无指定时区时用本地日期。明确时区保留原时区日期及 HH:mm UTC 或 HH:mm GMT±HH:mm，由程序换算，勿只把时区写入 `notes`。保留模糊时段，勿补钟点。"
+    : "Default to local dates. For explicit zones keep the source-zone calendar date with HH:mm UTC or HH:mm GMT±HH:mm for app conversion. Never keep zones only in notes or invent clocks for vague windows.";
+}
+
+function timesRule(lang: PromptLanguage): string {
+  const timing =
+    lang === "zh"
+      ? "录入用 items[].times[]，每项填 role（安排或提醒 scheduled、期限 due，各至多一次，可并存）和 date，勿混用外层 date、time_window。date 优先照抄日历短语（今明后天、星期、月日、月底、下月几号、元旦），也可用 YYYY-MM-DD，明示待定用 tbd。evidence 摘录对应时间的连续原文。程序算星期、跨年和排他日。月底含末日。仅 due 严格早于明确日期用 before=true，保留原日期，勿减日。time_window 填明确钟点 HH:mm 或原时段。中午之前填当日 12:00，不设 before。"
+      : "For intake use items[].times[] with role (scheduled for appointments or reminders, due for deadlines, at most one each) and date. Never mix with outer date/time_window. Prefer the user's calendar phrase (relative day, weekday, month/day, month end, date next month, New Year's Day). YYYY-MM-DD also works. Use tbd only if explicitly undecided. Copy a contiguous quote of the user's time into evidence. The app resolves weekdays, year rollover and exclusive dates. Month end includes the last day. Set before=true only for deadlines strictly before a specific date. Never subtract a day. Use time_window for HH:mm or the original window. Before noon means 12:00 that day without before.";
+  return [timing, zoneRule(lang)].join("\n");
 }
 
 export function captureItemCheckRule(lang: PromptLanguage, { itemTimes = false } = {}): string {
@@ -190,15 +198,19 @@ export function queryAccountingRule(
   lang: PromptLanguage,
   { terminalResults = false } = {},
 ): string {
+  const zh = lang === "zh";
   return [
+    zh
+      ? "默认用 query_tasks 查证。按要求核实状态、时间、备注等，缺字段用 get_task_detail 补查，再完整回答。"
+      : "By default use query_tasks for evidence. Verify requested status, time or notes with get_task_detail if missing, then answer in full.",
     terminalResults
-      ? lang === "zh"
-        ? "纯查询可一步完整表达时优先用 query_tasks 的 result（count 总数、ids 仅编号、list 列表、id_time 编号和时间），由程序直接展示。不要前言或其他动作。排除项目用 exclude_project_ref，时间选 time_field，start 含，before 不含。建议、复杂查询与写前查证均省略 result。"
-        : "For a pure query fully expressible in one call prefer query_tasks with result (count total, ids only IDs, list tasks, id_time IDs and times). The app displays it directly. No preamble or other action. Use exclude_project_ref for exclusions and time_field with inclusive start and exclusive before. Otherwise omit result, including for advice and pre-write checks."
+      ? zh
+        ? "默认省略 result。仅当用户明确要求以下格式且一次纯查询可完整回答时才设 result（count 仅总数、ids 仅编号、id_time 仅编号和指定时间），由程序直接输出，勿加前言或其他动作。普通列表、推荐或选择、交集、计算、明细、复合问题和写前查证均先取证。排除项目用 exclude_project_ref，query_tasks 按 time_field 筛选，含 start 不含 before，仅查明确钟点才设 precise_time_only。"
+        : "Normally omit result. Only set result if one call fully answers an explicit request for count (total only), ids (IDs only) or id_time (only IDs and the selected time). The app displays it directly. No preamble or other action. For ordinary lists, recommendations, selections, intersections, calculations, details, compound questions and pre-write checks omit result. Use exclude_project_ref for exclusions. Filter query_tasks by time_field with inclusive start and exclusive before. Set precise_time_only to exclude date-only entries when exact clocks are required."
       : "",
-    lang === "zh"
-      ? '辅助查证用 query_tasks，汇总用 get_workspace_overview，日程用 query_agenda(event_type="scheduled")，详情用 get_task_detail。以实际关联为准，排除某项目不等于仅未挂项目（unassigned_by_area）。区分日程与截止，保留符合要求的工具排序，同日仅日期排在钟点后。'
-      : 'For supporting evidence use query_tasks, get_workspace_overview for totals, query_agenda(event_type="scheduled") for schedules and get_task_detail for details. Use real links. Excluding a project differs from unassigned_by_area. Separate schedules and deadlines. Preserve matching tool order with date-only placeholders last within each day.',
+    zh
+      ? "汇总用 get_workspace_overview，日历总览用 query_agenda。明确时间范围、排他上界、精确钟点、排序或分页用 query_tasks 查证。以实际关联为准，排除某项目不等于仅未挂项目（unassigned_by_area）。区分日程与截止，保留符合要求的工具排序，同日仅日期排在钟点后。"
+      : "Use get_workspace_overview for totals and query_agenda for calendar overviews. Use query_tasks for time ranges, exclusive bounds, exact clocks, sorting or pagination. Use real links. Excluding a project differs from unassigned_by_area. Separate schedules and deadlines. Preserve matching tool order with date-only placeholders last within each day.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -216,10 +228,7 @@ export function composeIntakeMergePrompt(lang: PromptLanguage, { itemTimes = fal
       ? "若要求展开成树则设为 `tree` 并填充 `project`；若要求合并成一张卡则设为 `single_card` 并合并步骤至 `checklist`。"
       : "If asked to expand into a project tree, set `shape = 'tree'` and fill `project`; if asked to merge into one card, set `shape = 'single_card'` and combine steps in `checklist`.",
     intakeFormattingRules(lang),
-    ...(itemTimes ? [timesRule(lang)] : []),
-    lang === "zh"
-      ? "无指定时区时用本地日期。明确时区保留原时区日期及 HH:mm UTC 或 HH:mm GMT±HH:mm，由程序换算，勿只把时区写入 `notes`。保留模糊时段，勿补钟点。"
-      : "Default to local dates. For explicit zones keep the source-zone calendar date with HH:mm UTC or HH:mm GMT±HH:mm for app conversion. Never keep zones only in notes or invent clocks for vague windows.",
+    itemTimes ? timesRule(lang) : zoneRule(lang),
     areaAndKindGuide(lang, "area"),
     languageRule(lang, true),
   ].join("\n");
