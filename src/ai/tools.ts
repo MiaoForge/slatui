@@ -28,6 +28,9 @@ import {
   DEFAULT_QUERY_LIMIT,
   executeTaskQuery,
   formatTerminalQueryResult,
+  QUERY_ANSWER_FIELDS,
+  QUERY_REMAINING_AFTER_STATUSES,
+  type QueryAnswerField,
   type QueryResultMode,
 } from "../core/services/query.ts";
 import { buildReport } from "../core/services/report.ts";
@@ -796,6 +799,7 @@ export interface ReadToolOptions {
   lang?: PromptLanguage;
   onTerminalQuery?: (text: string, mode: QueryResultMode, total: number) => void;
   onLegacyListQuery?: () => void;
+  onAnswerFieldsQuery?: () => void;
   onReadToolCall?: (toolName: string) => void;
   onToolError?: (toolName: string) => void;
 }
@@ -831,6 +835,12 @@ export function buildReadTools(
       .enum(["backlog", "in_progress", "waiting", "done"])
       .optional()
       .describe("Exclude one status. Combine with unfinished_only=true for remaining counts."),
+    remaining_after: z
+      .enum(QUERY_REMAINING_AFTER_STATUSES)
+      .optional()
+      .describe(
+        "Unfinished tasks remaining after assuming this status finishes (sets unfinished_only=true and excludes it). Do not combine with status.",
+      ),
     kind: z.string().optional(),
     include_deferred: z.boolean().optional(),
     search: z.string().optional(),
@@ -877,10 +887,10 @@ export function buildReadTools(
         "Excludes date-only placeholders. Set only when explicit clock times are requested.",
       ),
     sort: z
-      .enum(["priority", "priority_due", "due", "scheduled", "newest"])
+      .enum(["id", "priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
       .describe(
-        "Default: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled first. priority: highest priority first. newest: #seq_id descending. Ties break by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
+        "Default/id: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled first. priority: highest priority first. newest: #seq_id descending. Ties break by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
     offset: pageOptions.offset.describe(
@@ -888,7 +898,7 @@ export function buildReadTools(
     ),
     limit: pageOptions.limit.describe(
       enableTerminalResults
-        ? "Max rows after offset. Omit for all matching IDs/titles/times."
+        ? "Max rows after offset. Omit for all matching IDs/titles/statuses/times."
         : "Max rows after offset (default 25, max 50).",
     ),
   };
@@ -897,6 +907,13 @@ export function buildReadTools(
       ...queryTasksBaseShape,
       ...(enableTerminalResults
         ? {
+            answer_fields: z
+              .array(z.enum(QUERY_ANSWER_FIELDS))
+              .min(1)
+              .optional()
+              .describe(
+                "Final fields requested (order-independent, unique): count, id, title, status, time (requires time_field), project. Supported combos (count, id, count+id, id+title, id+status, id+time) return directly and end the turn. Others (e.g. title+project) return bounded facts for read-only synthesis.",
+              ),
             result: z
               .enum(PUBLIC_QUERY_RESULT_MODES)
               .optional()
@@ -911,7 +928,12 @@ export function buildReadTools(
   const runtimeQueryTasksSchema = z
     .object({
       ...queryTasksBaseShape,
-      ...(enableTerminalResults ? { result: z.enum(RUNTIME_QUERY_RESULT_MODES).optional() } : {}),
+      ...(enableTerminalResults
+        ? {
+            answer_fields: z.array(z.enum(QUERY_ANSWER_FIELDS)).min(1).optional(),
+            result: z.enum(RUNTIME_QUERY_RESULT_MODES).optional(),
+          }
+        : {}),
     })
     .strict();
   const queryTasksInputSchema = enableTerminalResults
@@ -992,16 +1014,27 @@ export function buildReadTools(
         const rawResult = enableTerminalResults
           ? (input as { result?: QueryResultMode }).result
           : undefined;
-        if (rawResult === "list") {
+        const rawAnswerFields = enableTerminalResults
+          ? (input as { answer_fields?: QueryAnswerField[] }).answer_fields
+          : undefined;
+        if (rawAnswerFields !== undefined) {
+          options.onAnswerFieldsQuery?.();
+        }
+        if (rawResult === "list" && rawAnswerFields === undefined) {
           options.onLegacyListQuery?.();
         }
-        // Legacy result="list" degrades to bounded retrieval without advertising it or triggering terminal exit.
-        const resultMode = rawResult && rawResult !== "list" ? rawResult : undefined;
+        // Legacy result="list" (without answer_fields) degrades to bounded retrieval without terminal exit.
+        const passResult =
+          rawAnswerFields !== undefined
+            ? rawResult
+            : rawResult && rawResult !== "list"
+              ? rawResult
+              : undefined;
         let queryRes: ReturnType<typeof executeTaskQuery>;
         try {
           queryRes = executeTaskQuery(
             db,
-            { ...input, result: resultMode },
+            { ...input, answer_fields: rawAnswerFields, result: passResult },
             { now, areaKey, scope },
           );
         } catch (error) {
@@ -1012,6 +1045,8 @@ export function buildReadTools(
             tasks: [],
           };
         }
+        const resultMode =
+          rawAnswerFields !== undefined ? queryRes.resolved_answer_mode : passResult;
 
         if (resultMode && options.onTerminalQuery) {
           const lang = options.lang ?? "en";
@@ -1019,6 +1054,7 @@ export function buildReadTools(
             lang,
             formatArea: (key) => formatAreaDisplay(config, key, lang),
             formatPriority: (prio) => (lang === "zh" ? PRIORITY_LABEL_ZH[prio] : prio),
+            formatStatus: (status) => (lang === "zh" ? STATUS_LABEL_ZH[status] : status),
           });
           options.onTerminalQuery(text, resultMode, queryRes.total);
         }

@@ -66,7 +66,6 @@ import {
   PlanConflictError,
   type PlanReviewDecision,
   type PromptLanguage,
-  RUNTIME_QUERY_RESULT_MODES,
   type StagedWritePlan,
   saveStagedPlanToInbox,
 } from "./tools.ts";
@@ -83,6 +82,12 @@ function normalizeQueryTasksInput(input: unknown): unknown {
   if (normalized.include_deferred === undefined) normalized.include_deferred = false;
   if (normalized.limit === undefined && (!normalized.result || normalized.result === "list")) {
     normalized.limit = DEFAULT_QUERY_LIMIT;
+  }
+  if (
+    Array.isArray(normalized.answer_fields) &&
+    normalized.answer_fields.every((v) => typeof v === "string")
+  ) {
+    normalized.answer_fields = [...normalized.answer_fields].sort();
   }
   return normalized;
 }
@@ -402,6 +407,10 @@ export async function runNaturalLanguageCli(
     let stepClarifyCount = 0;
     let stepTerminalCount = 0;
     let stepLegacyListCount = 0;
+    let stepAnswerFieldsCount = 0;
+    let stepNonTerminalAnswerFields = false;
+    let stepSawQueryToolError = false;
+    let sawOutputContract = false;
     let stepTerminalText: string | null = null;
     let stepHasWriteError = false;
     let stepMergeError: string | null = null;
@@ -420,22 +429,32 @@ export async function runNaturalLanguageCli(
       onLegacyListQuery: () => {
         stepLegacyListCount += 1;
       },
+      onAnswerFieldsQuery: () => {
+        stepAnswerFieldsCount += 1;
+        sawOutputContract = true;
+      },
       onTerminalQuery: (text) => {
         stepTerminalCount += 1;
         stepTerminalText = text;
       },
     });
     const readToolNames = Object.keys(turnReadTools);
-    const resultModeSet = new Set<string>(RUNTIME_QUERY_RESULT_MODES);
-    const stepRequestsResultMode = (step: {
+    const hasOwnDefinedKey = (input: unknown, key: "result" | "answer_fields"): boolean =>
+      Boolean(
+        input &&
+          typeof input === "object" &&
+          Object.hasOwn(input, key) &&
+          (input as Record<string, unknown>)[key] !== undefined,
+      );
+    const inputHasAnswerFields = (input: unknown): boolean =>
+      hasOwnDefinedKey(input, "answer_fields");
+    const inputRequestsOutputContract = (input: unknown): boolean =>
+      hasOwnDefinedKey(input, "result") || hasOwnDefinedKey(input, "answer_fields");
+    const stepRequestsOutputContract = (step: {
       toolCalls: ReadonlyArray<{ toolName: string; input?: unknown }>;
     }): boolean =>
       step.toolCalls.some(
-        (tc) =>
-          tc.toolName === "query_tasks" &&
-          tc.input &&
-          typeof tc.input === "object" &&
-          resultModeSet.has(String((tc.input as { result?: unknown }).result ?? "")),
+        (tc) => tc.toolName === "query_tasks" && inputRequestsOutputContract(tc.input),
       );
     const tools = options.readOnly
       ? turnReadTools
@@ -494,8 +513,8 @@ export async function runNaturalLanguageCli(
             ],
           };
         }
-        // Any turn that explicitly passed result (including legacy "list") and continues to synthesize stays read-only.
-        if (degradedTerminal || steps.some(stepRequestsResultMode)) {
+        // Any turn that explicitly passed result or answer_fields (including errors/legacy "list") stays read-only.
+        if (degradedTerminal || sawOutputContract || steps.some(stepRequestsOutputContract)) {
           return {
             activeTools: readToolNames,
           };
@@ -505,7 +524,8 @@ export async function runNaturalLanguageCli(
       stopWhen: [
         stepCountIs(config.ai.max_tool_steps + 1),
         () => {
-          const hasResultIntent = stepTerminalCount > 0 || stepLegacyListCount > 0;
+          const hasResultIntent =
+            stepTerminalCount > 0 || stepLegacyListCount > 0 || stepAnswerFieldsCount > 0;
           const stopForTerminal =
             !degradedTerminal &&
             ((stepTerminalCount > 0 &&
@@ -564,6 +584,15 @@ export async function runNaturalLanguageCli(
       for await (const part of stream.fullStream) {
         if (part.type === "tool-error") {
           stepHasWriteError = true;
+          if (part.toolName === "query_tasks") {
+            stepSawQueryToolError = true;
+            if (inputRequestsOutputContract(part.input)) {
+              sawOutputContract = true;
+              if (inputHasAnswerFields(part.input)) {
+                stepAnswerFieldsCount += 1;
+              }
+            }
+          }
         } else if (part.type === "tool-result") {
           if (
             (isWriteTool(part.toolName) || part.toolName === "query_tasks") &&
@@ -573,6 +602,14 @@ export async function runNaturalLanguageCli(
             (part.output as { status?: unknown }).status === "error"
           ) {
             stepHasWriteError = true;
+          } else if (
+            part.toolName === "query_tasks" &&
+            inputHasAnswerFields(part.input) &&
+            part.output &&
+            typeof part.output === "object" &&
+            (part.output as { result_mode?: unknown }).result_mode === undefined
+          ) {
+            stepNonTerminalAnswerFields = true;
           }
         } else if (part.type === "finish-step") {
           filter.flush();
@@ -590,7 +627,7 @@ export async function runNaturalLanguageCli(
                 stepIntakeCount > 0 ||
                 stepClarifyCount > 0 ||
                 stepHasWriteError)) ||
-              (stepLegacyListCount > 0 &&
+              ((stepLegacyListCount > 0 || stepAnswerFieldsCount > 0) &&
                 (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0)))
           ) {
             stagedPlan = null;
@@ -639,9 +676,10 @@ export async function runNaturalLanguageCli(
             !degradedTerminal &&
             (stepTerminalCount > 1 ||
               (stepTerminalCount === 1 && stepReadCount > 1) ||
-              stepLegacyListCount > 0)
+              stepLegacyListCount > 0 ||
+              stepNonTerminalAnswerFields)
           ) {
-            // Multiple pure-read calls or legacy result="list" degrade to read-only synthesis.
+            // Multiple pure-read calls, legacy result="list", or non-exact answer_fields degrade to read-only synthesis.
             degradedTerminal = true;
             clearBufferedText();
           } else if (
@@ -657,9 +695,9 @@ export async function runNaturalLanguageCli(
             enableTerminalResults &&
             (stepPlanCount > 0 ||
               stepIntakeCount > 0 ||
-              (stepReadCount > 0 && stepClarifyCount === 0))
+              ((stepReadCount > 0 || stepSawQueryToolError) && stepClarifyCount === 0))
           ) {
-            // Suppress model preambles on staged writes and pure-read intermediate steps so only verified receipts/answers show.
+            // Suppress model preambles on staged writes and pure-read/invalid query steps so only verified receipts/answers show.
             clearBufferedText();
           }
           stepReadCount = 0;
@@ -668,6 +706,9 @@ export async function runNaturalLanguageCli(
           stepClarifyCount = 0;
           stepTerminalCount = 0;
           stepLegacyListCount = 0;
+          stepAnswerFieldsCount = 0;
+          stepNonTerminalAnswerFields = false;
+          stepSawQueryToolError = false;
           stepTerminalText = null;
           stepHasWriteError = false;
           stepMergeError = null;

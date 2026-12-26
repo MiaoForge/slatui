@@ -67,7 +67,7 @@ describe("ai/skills built-in prompt composition", () => {
         ),
       ]) {
         expect(text).not.toMatch(
-          /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|id_time/,
+          /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|answer_fields|id_time/,
         );
       }
       expect(merge).toContain(lang === "zh" ? "原时区日期" : "source-zone calendar date");
@@ -127,6 +127,7 @@ describe("ai/skills built-in prompt composition", () => {
         queryAccountingRule(lang, { terminalResults: false }),
       ]) {
         for (const key of [
+          "answer_fields",
           "id_time",
           "count_ids",
           "id_title",
@@ -141,12 +142,8 @@ describe("ai/skills built-in prompt composition", () => {
       const terminal = queryAccountingRule(lang, { terminalResults: true });
       for (const key of [
         "query_tasks",
+        "answer_fields",
         "result",
-        "count",
-        "ids",
-        "id_time",
-        "count_ids",
-        "id_title",
         "time_field",
         "precise_time_only",
         "scheduled",
@@ -157,20 +154,22 @@ describe("ai/skills built-in prompt composition", () => {
       ])
         expect(terminal).toContain(key);
       expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
-      expect(terminal).not.toMatch(/\blist\b/);
+      expect(terminal).not.toMatch(/\blist\b|id_status/);
+      expect(terminal).toMatch(/answer_fields[^。\n.]*(?:勿同传|never alongside) result/);
+      expect(terminal).toContain("[id,status]");
+      for (const field of ["include_deferred=true", "time_field=defer", "start=now"])
+        expect(terminal).toContain(field);
       for (const term of lang === "zh"
-        ? ["优先", "一次", "普通列表", "写前", "仅总数", "仅编号"]
-        : ["prefer", "one call", "ordinary lists", "pre-write", "total only", "IDs only"])
+        ? ["优先", "一次", "普通列表", "写前", "列全所求字段"]
+        : ["prefer", "one call", "ordinary lists", "pre-write", "all requested fields"])
         expect(terminal).toContain(term);
-      expect(terminal).toMatch(/(?:一次|one call)[^。\n.]*query_tasks[^。\n.]*result/);
-      expect(terminal).not.toMatch(/ids[^。\n.]*(?:前 N|top N)/i);
+      expect(terminal).toMatch(/(?:一次|one call)[^。\n.]*query_tasks[^。\n.]*answer_fields/);
+      expect(terminal).not.toMatch(/(?:answer_fields|ids)[^。\n.]*(?:前 N|top N)/i);
       expect(terminal).toMatch(/(?:前 N|top N)[^。\n.]*sort[^。\n.]*limit/i);
       expect(terminal).toMatch(/next_hours[^。\n.]*time_field/);
       expect(terminal).toMatch(/start\/before[^。\n.]*now/);
       expect(terminal).toContain(lang === "zh" ? "中间步骤" : "intermediate steps");
-      expect(terminal).toMatch(/id_time[^。\n.]*time_field/);
-      expect(terminal).toMatch(/count_ids[^。\n.]*(?:匹配总数和编号|matching total and IDs)/);
-      expect(terminal).toMatch(/id_title[^。\n.]*(?:编号和原始标题|IDs and original titles)/);
+      expect(terminal).toMatch(/\btime (?:必配|requires) time_field/);
       for (const name of ["ask_user", "submit_intake", "propose_changes"])
         expect(terminal).not.toContain(name);
       for (const rule of [
@@ -291,19 +290,23 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
   const query = tool("query_tasks");
   expect(query.inputSchema).toMatchObject({
     properties: {
+      remaining_after: { enum: expect.arrayContaining(["waiting", "in_progress", "backlog"]) },
       next_hours: { type: "integer" },
       exclude_status: { enum: ["backlog", "in_progress", "waiting", "done"] },
       has_due: { type: "boolean" },
       has_scheduled: { type: "boolean" },
-      sort: {},
+      sort: { enum: expect.arrayContaining(["id", "newest"]) },
       limit: {},
     },
   });
-  for (const mode of ["id_time", "count_ids", "id_title"])
-    expect(system.includes(mode)).toBe(terminal);
+  expect(system.includes("answer_fields")).toBe(terminal);
   if (terminal) {
     expect(query.inputSchema).toMatchObject({
       properties: {
+        answer_fields: {
+          type: "array",
+          items: { enum: ["count", "id", "title", "status", "time", "project"] },
+        },
         result: { enum: ["count", "ids", "id_time", "count_ids", "id_title"] },
         time_field: { enum: ["due", "scheduled", "defer"] },
         exclude_project_ref: {},
@@ -318,11 +321,18 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
         precise_time_only: { description: expect.stringContaining("date-only placeholders") },
       },
     });
+    const { properties } = query.inputSchema as {
+      properties: { result: { description: string } };
+    };
+    for (const mode of ["count", "ids", "id_time", "count_ids", "id_title"])
+      expect(properties.result.description).toContain(mode);
+    expect(JSON.stringify(query)).not.toContain("id_status");
     expect(query.description).not.toMatch(/['"`]list['"`]/);
     expect(system).toContain("exclude_project_ref");
   } else {
     expect(query.inputSchema).not.toHaveProperty("properties.result");
-    expect(query.description).not.toMatch(/id_time|count_ids|id_title/);
+    expect(query.inputSchema).not.toHaveProperty("properties.answer_fields");
+    expect(query.description).not.toMatch(/answer_fields|id_time|count_ids|id_title/);
   }
   if (!write) return;
   const submit = tool("submit_intake");
@@ -431,6 +441,10 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).toContain(lang === "zh" ? "排他上界" : "exclusive bounds");
           expect(sys.includes("precise_time_only")).toBe(enableTerminalResults);
           expect(sys.includes("next_hours")).toBe(enableTerminalResults);
+          expect(sys).toContain("sort=id");
+          expect(sys).toContain("newest");
+          expect(sys).toContain("remaining_after");
+          expect(sys).not.toContain("id_status");
           expect(sys).toContain("exclude_status");
           expect(sys).toContain("unfinished_only=true");
           expect(sys).toContain(lang === "zh" ? "工作区语言" : "workspace language");
@@ -438,7 +452,7 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).not.toMatch(
             /日程用 query_agenda|query_agenda.*for schedules|换算相对日期|Convert relative dates/,
           );
-          expect(sys.includes(lang === "zh" ? "仅总数" : "total only")).toBe(enableTerminalResults);
+
           for (const clause of lang === "zh"
             ? ["筛选、排序", "所求字段", "直接结束", "标题加归属"]
             : ["filters and sorting", "ends the turn", "title plus project"])
@@ -495,7 +509,7 @@ function standaloneSystem(model: MockLanguageModelV4) {
   expect(req.tools ?? []).toHaveLength(0);
   const system = systemText(req);
   expect(system).not.toMatch(
-    /submit_intake|propose_changes|ask_user|query_tasks|id_time|unassigned_by_area|items\[\]\.project_ref/,
+    /submit_intake|propose_changes|ask_user|query_tasks|answer_fields|id_time|unassigned_by_area|items\[\]\.project_ref/,
   );
   return system;
 }

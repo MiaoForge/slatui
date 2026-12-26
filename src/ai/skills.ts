@@ -49,11 +49,11 @@ function recommendation(lang: PromptLanguage): string {
 function readRules(lang: PromptLanguage): string {
   return [
     lang === "zh"
-      ? '查询或建议只读。按可见范围、状态、延期和本地日界核实。全局排序再截取。高仅 priority="high"，不含 urgent。最早截止用 sort=due。最高用 sort="priority"，同级编号升序。仅先比优先级、同级比截止时用 priority_due。'
-      : 'Queries and advice are read-only. Verify scope, status, deferral and local day bounds. Sort globally before limiting. High means priority="high" excluding urgent. Earliest deadline: sort=due. Highest priority: sort="priority", ties by ascending ID. Only use priority_due for priority then deadline.',
+      ? '查询和建议只读，核实范围、状态、延期、本地日界。全局排序后截取。高仅 priority="high"，不含 urgent。最早截止 sort=due，最高优先级 sort="priority"（同级编号升序），先优先级再截止才用 priority_due。编号升序 sort=id，降序 newest。'
+      : 'Read-only queries and advice. Check scope, status, deferral and local dates. Sort globally before limiting. High: priority="high" excludes urgent. Earliest deadline: sort=due. Highest priority: sort="priority" (ties by ID). Priority then deadline only: priority_due. IDs ascending: sort=id, descending: newest.',
     lang === "zh"
-      ? "任务数排除项目容器和不可见的收件箱。按需翻页去重，未查全说明范围，放宽搜索仍无匹配再报未找到。仅输出所需字段，格式允许时引用 #seq_id，不追加追问。"
-      : "Exclude projects and the unavailable Inbox from task counts. Page and deduplicate as needed. Disclose partial coverage. Broaden failed searches before reporting no match. Return only requested fields. Cite #seq_id when the format allows. No follow-up offers.",
+      ? "任务数不含项目和不可见的收件箱。翻页去重，注明未查全，放宽检索后再报无匹配。只答所求，允许时引 #seq_id，不追问。"
+      : "Exclude projects and hidden Inbox from task counts. Page, deduplicate, disclose gaps. Broaden searches before reporting no match. Only requested fields, #seq_id when allowed. No follow-up offers.",
     recommendation(lang),
   ].join("\n");
 }
@@ -202,15 +202,15 @@ export function queryAccountingRule(
   return [
     terminalResults
       ? zh
-        ? "先定筛选、排序和所求字段。一次 query_tasks 恰好答全才优先用 result，直接结束，勿加前言或动作。count 仅总数，ids 仅编号，id_time 仅编号和指定时间，必配 time_field。count_ids 匹配总数和编号，id_title 编号和原始标题。标题加归属等其他组合、普通列表、建议、中间步骤、复合计算或写前查证省略 result 取证。排除项目用 exclude_project_ref。time_field 截止 due、日程 scheduled，含 start 不含 before，仅明确要钟点才用 precise_time_only。从请求起 N 小时用 next_hours=N 配 time_field，勿手算或混用 start/before。另用 start/before 时可填 now。"
-        : "Plan filters and sorting, then requested fields. If one call to query_tasks exactly fits, prefer result. It ends the turn without preamble or other actions. count: total only, ids: IDs only, id_time: IDs and specified time only (requires time_field). count_ids: matching total and IDs, id_title: IDs and original titles. For other combinations (title plus project), ordinary lists, advice, intermediate steps, compound or pre-write checks, omit result for evidence. Exclude via exclude_project_ref. time_field: due (deadline), scheduled (appointment). Include start, exclude before. Use precise_time_only only for explicit clocks. Next N hours from request: next_hours=N requires time_field. Never compute or add start/before here. Otherwise start/before accept now."
+        ? "先定筛选、排序。一次 query_tasks 能答全才优先用 answer_fields 数组列全所求字段，勿同传 result。[id,status] 等精确组合直接结束，勿加前言或动作。time 必配 time_field。标题加归属等组合按返回证据汇总。普通列表、建议、中间步骤、写前查证省略 result 和 answer_fields。排除项目用 exclude_project_ref。time_field 截止 due、日程 scheduled，查延后用 include_deferred=true、time_field=defer、start=now。仅明确钟点用 precise_time_only。未来 N 小时用 next_hours=N 配 time_field，勿计算或传边界。另用 [start,before)，start/before 可填 now。"
+        : "Plan filters and sorting. If one call to query_tasks suffices, prefer answer_fields with all requested fields, never alongside result. Supports [id,status]. Exact output ends the turn without preamble or actions. time requires time_field. Summarize evidence for unsupported combinations like title plus project. For ordinary lists, advice, intermediate steps or pre-write checks omit result and answer_fields. Exclude via exclude_project_ref. time_field: due deadlines, scheduled appointments. Deferrals: include_deferred=true, time_field=defer, start=now. Explicit clocks only: precise_time_only. Next N hours: next_hours=N with time_field, never calculate or add bounds. Otherwise [start,before), start/before accept now."
       : "",
     zh
       ? "日历总览用 query_agenda。时间范围、排他上界、精确钟点、排序或分页用 query_tasks。前 N 用 sort 和 limit，保留全局 rank 原序，仅日期排在同日精确钟点后。日程与截止交集设 has_scheduled 和 has_due 为 true。"
       : "Use query_agenda for calendar overviews. Use query_tasks for time ranges, exclusive bounds, exact clocks, sorting or paging. Top N: sort and limit. Keep global rank order, date-only placeholders last each day. For both times set has_scheduled and has_due true.",
     zh
-      ? "筛选计数用 query_tasks，未完成排除一种状态用 unfinished_only=true 配 exclude_status。工作区概况或跨组汇总用 get_workspace_overview。按关联区分排除与未挂项目（unassigned_by_area）。指定卡直接用 get_task_detail，否则用短字面检索，筛选条件勿作搜索词，未命中可换工作区语言。缺状态、时间、备注等再查详情。证据足够即答全，不重复查，不加未要求的日期或假设。"
-      : "Use query_tasks for filtered counts. To omit one status from unfinished counts use unfinished_only=true with exclude_status. Use get_workspace_overview only for workspace or cross-group summaries. Check links for exclusions vs unassigned_by_area. Use get_task_detail directly for a specific card, else use short literal terms. Never use filters as search terms. If unmatched, try the workspace language. Fetch missing status, time or notes. Answer fully without unsolicited dates or assumptions. Do not repeat queries.",
+      ? "筛选计数用 query_tasks。假设某状态全完成后的未完成量用 remaining_after 指定该状态，勿传 status 或只数该组。未完成排除用 unfinished_only=true 配 exclude_status。概况或跨组汇总用 get_workspace_overview。按关联排除项目，未挂看 unassigned_by_area。指定卡直接用 get_task_detail，缺状态、时间、备注再查详情。短字面检索，筛选条件勿作 search，未命中可换工作区语言。不重复查，不加未要求的日期或假设。"
+      : "Use query_tasks for filtered counts. For unfinished work after completing one status, set remaining_after to that status. Never combine with status or just count that group. Exclusions: unfinished_only=true with exclude_status. Use get_workspace_overview for workspace or cross-group summaries. Exclude by links. For unassigned counts use unassigned_by_area. Use get_task_detail for a specific card or missing status, time or notes. Use short literal terms, never filters as search. Try the workspace language on misses. Do not repeat queries or add unsolicited dates or assumptions.",
   ]
     .filter(Boolean)
     .join("\n");

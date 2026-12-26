@@ -3960,3 +3960,408 @@ test("query_tasks self-corrects semantic plan errors and supports next_hours and
     db.close();
   }
 });
+
+test("answer_fields enforces order-independent projections, id_status, remaining_after, and whole-turn read-only protection", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-31T10:00:00.000Z");
+    const tProg = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Fix docs",
+      status: "in_progress",
+      privacy: "public",
+    });
+    const tWait = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Wait review",
+      status: "waiting",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Closed",
+      status: "done",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Hidden private",
+      status: "in_progress",
+      privacy: "private",
+    });
+
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+    const baseOpts = {
+      now,
+      enableTerminalResults: true,
+      explicitRoute: "cloud" as const,
+      areaKey: "oss",
+    };
+
+    // 1. answer_fields: ["status", "id"] produces localized id_status without exposing a 6th public result.
+    const statusModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      unfinished_only: true,
+      sort: "id",
+      answer_fields: ["status", "id"],
+    });
+    const statusRes = await runNaturalLanguageCli(db, config, "列出开源未完成任务编号和状态", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => statusModel.model,
+    });
+    expect(statusModel.model.doStreamCalls.length).toBe(1);
+    expect(statusRes.text).toBe(
+      `#${tProg.seq_id} 进行中 (in_progress)\n#${tWait.seq_id} 等待中 (waiting)`,
+    );
+    const qtTools = statusModel.model.doStreamCalls[0]?.tools?.find(
+      (t) => t.type === "function" && t.name === "query_tasks",
+    );
+    const qtProps =
+      qtTools?.type === "function"
+        ? (qtTools.inputSchema as { properties?: Record<string, { enum?: string[] }> })?.properties
+        : undefined;
+    expect(qtProps?.result?.enum).toEqual(["count", "ids", "id_time", "count_ids", "id_title"]);
+    expect(qtProps?.answer_fields).toBeDefined();
+    expect(qtProps?.sort?.enum).toContain("id");
+    expect(qtProps?.remaining_after?.enum).toEqual(["waiting", "in_progress", "backlog"]);
+
+    // 2. remaining_after + answer_fields: ["count"] stays scoped to public oss tasks.
+    const remModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      remaining_after: "waiting",
+      answer_fields: ["count"],
+    });
+    const remRes = await runNaturalLanguageCli(db, config, "Count oss after waiting finishes", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => remModel.model,
+    });
+    expect(remRes.text).toBe("1");
+
+    // 3. Mismatch error -> retry stays read-only (no write tools on step 2) and yields full requested fields.
+    let retryStep = 0;
+    const retryModel = new MockLanguageModelV4({
+      doStream: async () => {
+        retryStep += 1;
+        const input =
+          retryStep === 1
+            ? { area_key: "oss", answer_fields: ["id", "title"], result: "ids" }
+            : { area_key: "oss", unfinished_only: true, answer_fields: ["title", "id"] };
+        return stageToolStream(input, `r-${retryStep}`, "query_tasks");
+      },
+    });
+    const retryRes = await runNaturalLanguageCli(db, config, "IDs and titles in oss", {
+      ...baseOpts,
+      isTTY: true,
+      writeMode: "smart",
+      modelFactory: () => retryModel,
+    });
+    expect(retryStep).toBe(2);
+    expect(retryRes.text).toBe(`#${tProg.seq_id} Fix docs\n#${tWait.seq_id} Wait review`);
+    const step2Names = (retryModel.doStreamCalls[1]?.tools ?? []).map((t) => t.name);
+    expect(step2Names).not.toContain("propose_changes");
+    expect(step2Names).not.toContain("submit_intake");
+    expect(step2Names).not.toContain("ask_user");
+
+    // 4. Invalid schema answer_fields: [] still locks step 2 read-only, and non-terminal combos synthesize read-only.
+    let schemaStep = 0;
+    const schemaModel = new MockLanguageModelV4({
+      doStream: async () => {
+        schemaStep += 1;
+        if (schemaStep === 1) {
+          return stageToolStream({ area_key: "oss", answer_fields: [] }, "bad-1", "query_tasks");
+        }
+        if (schemaStep === 2) {
+          return stageToolStream(
+            { area_key: "oss", answer_fields: ["title", "project"] },
+            "ok-2",
+            "query_tasks",
+          );
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "s" },
+              { type: "text-delta", id: "s", delta: "Fix docs" },
+              { type: "text-end", id: "s" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      },
+    });
+    const schemaRes = await runNaturalLanguageCli(db, config, "Titles and projects in oss", {
+      ...baseOpts,
+      isTTY: true,
+      writeMode: "smart",
+      modelFactory: () => schemaModel,
+    });
+    expect(schemaRes.text).toBe("Fix docs");
+    expect((schemaModel.doStreamCalls[1]?.tools ?? []).map((t) => t.name)).not.toContain(
+      "propose_changes",
+    );
+    expect((schemaModel.doStreamCalls[2]?.tools ?? []).map((t) => t.name)).not.toContain(
+      "propose_changes",
+    );
+
+    // 5. Mixing non-terminal answer_fields with a write tool in the same step fails with zero writes.
+    const mixModel = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "af1",
+              toolName: "query_tasks",
+              input: JSON.stringify({ area_key: "oss", answer_fields: ["title", "project"] }),
+            },
+            {
+              type: "tool-call",
+              toolCallId: "w1",
+              toolName: "propose_changes",
+              input: JSON.stringify({ create_tasks: [{ title: "Blocked", area_key: "oss" }] }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: makeUsage(),
+            },
+          ],
+        }),
+      }),
+    });
+    await expect(
+      runNaturalLanguageCli(db, config, "List and add", {
+        ...baseOpts,
+        isTTY: true,
+        writeMode: "smart",
+        modelFactory: () => mixModel,
+      }),
+    ).rejects.toThrow(/combine|mix/i);
+
+    // 6. Non-terminal callers hide answer_fields from schema and reject it via strict validation.
+    const nonTermModel = makeToolThenTextModel(
+      "query_tasks",
+      { area_key: "oss", answer_fields: ["id"] },
+      "done",
+    );
+    const nonTermCheck = await runNaturalLanguageCli(db, config, "Internal check", {
+      now,
+      readOnly: true,
+      enableTerminalResults: false,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => nonTermModel.model,
+    });
+    expect(nonTermCheck.text).toBe("done");
+    const ntTool = nonTermModel.model.doStreamCalls[0]?.tools?.find(
+      (t) => t.type === "function" && t.name === "query_tasks",
+    );
+    const ntProps =
+      ntTool?.type === "function"
+        ? (ntTool.inputSchema as { properties?: Record<string, unknown> })?.properties
+        : undefined;
+    expect(ntProps?.answer_fields).toBeUndefined();
+    expect(ntProps?.result).toBeUndefined();
+    expect(JSON.stringify(nonTermModel.model.doStreamCalls[1]?.prompt)).toContain("answer_fields");
+    expect(totalChanges()).toBe(beforeChanges);
+
+    // 7. Non-exact answer_fields locks degradedTerminal so shortening step 2 never exits with partial fields.
+    const project = createNode(db, {
+      area_key: "oss",
+      node_type: "project",
+      title: "Harbor",
+      slug: "harbor",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      parent_id: project.id,
+      title: "A11y nav",
+      privacy: "public",
+    });
+    const afterSetupChanges = totalChanges();
+    let degradeStep = 0;
+    const degradeModel = new MockLanguageModelV4({
+      doStream: async () => {
+        degradeStep += 1;
+        if (degradeStep === 1) {
+          return stageToolStream(
+            { area_key: "oss", search: "A11y", answer_fields: ["id", "title", "project"] },
+            "d-1",
+            "query_tasks",
+          );
+        }
+        if (degradeStep === 2) {
+          return stageToolStream(
+            { area_key: "oss", search: "A11y", answer_fields: ["id", "title"] },
+            "d-2",
+            "query_tasks",
+          );
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "fin" },
+              { type: "text-delta", id: "fin", delta: "A11y nav @harbor" },
+              { type: "text-end", id: "fin" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      },
+    });
+    const degradeRes = await runNaturalLanguageCli(db, config, "Find A11y title and project", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => degradeModel,
+    });
+    expect(degradeStep).toBe(3);
+    expect(degradeRes.text).toBe("A11y nav @harbor");
+
+    // 8. Schema-rejected query_tasks tool-error also clears pre-tool preamble from text and onTextDelta.
+    const emitted: string[] = [];
+    let bogusStep = 0;
+    const bogusModel = new MockLanguageModelV4({
+      doStream: async () => {
+        bogusStep += 1;
+        if (bogusStep === 1) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                { type: "text-start", id: "g" },
+                { type: "text-delta", id: "g", delta: "Bogus matched #992." },
+                { type: "text-end", id: "g" },
+                {
+                  type: "tool-call",
+                  toolCallId: "b-1",
+                  toolName: "query_tasks",
+                  input: JSON.stringify({ area_key: "oss", answer_fields: [] }),
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "f" },
+              { type: "text-delta", id: "f", delta: "Not enough evidence." },
+              { type: "text-end", id: "f" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      },
+    });
+    const bogusRes = await runNaturalLanguageCli(db, config, "Check bogus", {
+      ...baseOpts,
+      readOnly: true,
+      onTextDelta: (d) => emitted.push(d),
+      modelFactory: () => bogusModel,
+    });
+    expect(bogusRes.text).toBe("Not enough evidence.");
+    expect(emitted.join("")).toBe("Not enough evidence.");
+    expect(totalChanges()).toBe(afterSetupChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("invalid explicit result locks the rest of the turn read-only while plain lookup stays writable", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig("smart");
+    const now = new Date("2026-12-31T10:00:00.000Z");
+    createNode(db, { area_key: "oss", node_type: "task", title: "Existing", privacy: "public" });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    for (const badResult of ["id_status", "summary", null, []] as const) {
+      let step = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          step += 1;
+          if (step === 1) {
+            return stageToolStream(
+              { area_key: "oss", result: badResult },
+              `br-${step}`,
+              "query_tasks",
+            );
+          }
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                { type: "text-start", id: "ok" },
+                { type: "text-delta", id: "ok", delta: "Read-only reply" },
+                { type: "text-end", id: "ok" },
+                {
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "stop" },
+                  usage: makeUsage(),
+                },
+              ],
+            }),
+          };
+        },
+      });
+      const res = await runNaturalLanguageCli(db, config, "Check oss", {
+        now,
+        enableTerminalResults: true,
+        isTTY: true,
+        explicitRoute: "cloud",
+        areaKey: "oss",
+        writeMode: "smart",
+        modelFactory: () => model,
+      });
+      expect(res.text).toBe("Read-only reply");
+      const step2Tools = (model.doStreamCalls[1]?.tools ?? []).map((t) => t.name);
+      expect(step2Tools).not.toContain("propose_changes");
+      expect(step2Tools).not.toContain("submit_intake");
+      expect(step2Tools).not.toContain("ask_user");
+    }
+    expect(totalChanges()).toBe(beforeChanges);
+
+    // Plain query_tasks without result or answer_fields preserves write tools on the next step.
+    const lookupModel = makeToolThenTextModel("query_tasks", { area_key: "oss" }, "Lookup done");
+    await runNaturalLanguageCli(db, config, "Check before editing", {
+      now,
+      enableTerminalResults: true,
+      isTTY: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      writeMode: "smart",
+      modelFactory: () => lookupModel.model,
+    });
+    expect((lookupModel.model.doStreamCalls[1]?.tools ?? []).map((t) => t.name)).toContain(
+      "propose_changes",
+    );
+  } finally {
+    db.close();
+  }
+});

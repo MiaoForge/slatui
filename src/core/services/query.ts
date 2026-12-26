@@ -10,12 +10,62 @@ import type {
 } from "../types.ts";
 import { parseTimeInput } from "./time.ts";
 
-export type QueryResultMode = "count" | "ids" | "count_ids" | "id_title" | "list" | "id_time";
+export const QUERY_ANSWER_FIELDS = ["count", "id", "title", "status", "time", "project"] as const;
+export type QueryAnswerField = (typeof QUERY_ANSWER_FIELDS)[number];
+export const QUERY_REMAINING_AFTER_STATUSES = ["waiting", "in_progress", "backlog"] as const;
+export type QueryRemainingAfter = (typeof QUERY_REMAINING_AFTER_STATUSES)[number];
+export type QueryResultMode =
+  "count" | "ids" | "count_ids" | "id_title" | "id_status" | "list" | "id_time";
 export type QueryTimeField = "due" | "scheduled" | "defer";
-export type QuerySort = "priority" | "priority_due" | "due" | "scheduled" | "newest";
+export type QuerySort = "id" | "priority" | "priority_due" | "due" | "scheduled" | "newest";
 export const DEFAULT_QUERY_LIMIT = 25;
 
 const HOUR_MS = 3_600_000;
+const ANSWER_FIELD_SET = new Set<string>(QUERY_ANSWER_FIELDS);
+const ANSWER_FIELD_PROJECTIONS: Record<string, QueryResultMode> = {
+  count: "count",
+  id: "ids",
+  "count+id": "count_ids",
+  "id+title": "id_title",
+  "id+status": "id_status",
+  "id+time": "id_time",
+};
+
+export interface ResolvedAnswerFields {
+  fields: QueryAnswerField[];
+  mode: QueryResultMode | null;
+  hasTime: boolean;
+}
+
+/**
+ * Validates requested `answer_fields` (non-empty, unique, known) and maps supported
+ * single/pair combinations to an exact projection mode regardless of field order.
+ */
+export function resolveAnswerFieldsMode(rawFields: readonly string[]): ResolvedAnswerFields {
+  if (!Array.isArray(rawFields) || rawFields.length === 0) {
+    throw new Error("Invalid answer_fields: must be a non-empty array.");
+  }
+  const seen = new Set<string>();
+  const fields: QueryAnswerField[] = [];
+  for (const item of rawFields) {
+    if (typeof item !== "string" || !ANSWER_FIELD_SET.has(item)) {
+      throw new Error(
+        `Invalid answer_fields entry "${String(item)}". Expected one of: ${QUERY_ANSWER_FIELDS.join(", ")}.`,
+      );
+    }
+    if (seen.has(item)) {
+      throw new Error(`Invalid answer_fields: duplicate field "${item}".`);
+    }
+    seen.add(item);
+    fields.push(item as QueryAnswerField);
+  }
+  const canonicalKey = [...fields].sort().join("+");
+  return {
+    fields,
+    mode: ANSWER_FIELD_PROJECTIONS[canonicalKey] ?? null,
+    hasTime: seen.has("time"),
+  };
+}
 
 export interface TaskQueryInput {
   area_key?: string;
@@ -23,6 +73,7 @@ export interface TaskQueryInput {
   exclude_project_ref?: string;
   status?: NodeStatus;
   exclude_status?: NodeStatus;
+  remaining_after?: QueryRemainingAfter;
   kind?: string;
   include_deferred?: boolean;
   search?: string;
@@ -43,6 +94,7 @@ export interface TaskQueryInput {
   offset?: number;
   limit?: number;
   result?: QueryResultMode;
+  answer_fields?: QueryAnswerField[];
 }
 
 export interface CompiledTimeWindow {
@@ -77,6 +129,8 @@ export interface TaskQueryPlan {
   offset: number;
   /** `null` returns all matching rows from `offset` (terminal modes except `count`). */
   limit: number | null;
+  /** Set only when explicit `answer_fields` resolves to an exact terminal projection. */
+  resolvedAnswerMode?: QueryResultMode;
 }
 
 export interface TaskQueryOptions {
@@ -91,6 +145,7 @@ export interface TaskQueryResult {
   next_offset: number | null;
   items: BoardTaskItem[];
   time_field: QueryTimeField | null;
+  resolved_answer_mode?: QueryResultMode;
 }
 
 const PRIORITY_RANK: Record<NodePriority, number> = {
@@ -242,6 +297,21 @@ export function compileTaskQueryPlan(
       'Conflicting filters: status="done" cannot be combined with unfinished_only=true.',
     );
   }
+  if (input.remaining_after !== undefined) {
+    if (input.status !== undefined) {
+      throw new Error("Conflicting filters: remaining_after cannot be combined with status.");
+    }
+    if (input.unfinished_only === false) {
+      throw new Error(
+        "Conflicting filters: remaining_after cannot be combined with unfinished_only=false.",
+      );
+    }
+    if (input.exclude_status !== undefined && input.exclude_status !== input.remaining_after) {
+      throw new Error(
+        `Conflicting filters: remaining_after="${input.remaining_after}" conflicts with exclude_status="${input.exclude_status}".`,
+      );
+    }
+  }
   if (input.has_checklist === false && input.has_open_steps === true) {
     throw new Error(
       "Conflicting filters: has_checklist=false cannot be combined with has_open_steps=true.",
@@ -260,7 +330,23 @@ export function compileTaskQueryPlan(
       "time_field is required when using start, before, next_hours, or precise_time_only.",
     );
   }
-  if (input.result === "id_time" && !timeField) {
+
+  let effectiveResult: QueryResultMode | null = input.result ?? null;
+  let resolvedAnswerMode: QueryResultMode | undefined;
+  if (input.answer_fields !== undefined) {
+    const resolved = resolveAnswerFieldsMode(input.answer_fields);
+    if (resolved.hasTime && !timeField) {
+      throw new Error('time_field is required when answer_fields includes "time".');
+    }
+    if (input.result !== undefined && resolved.mode !== input.result) {
+      throw new Error(
+        `Conflicting output specification: answer_fields [${resolved.fields.join(", ")}] does not match result="${input.result}".`,
+      );
+    }
+    effectiveResult = resolved.mode;
+    resolvedAnswerMode = resolved.mode ?? undefined;
+  }
+  if (effectiveResult === "id_time" && !timeField) {
     throw new Error('time_field is required when result="id_time".');
   }
   if (timeField === "due" && input.has_due === false) {
@@ -324,9 +410,9 @@ export function compileTaskQueryPlan(
   if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0)) {
     throw new Error("Invalid limit: must be a positive safe integer.");
   }
-  const result = input.result ?? null;
   // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
-  const limit = input.limit ?? (result && result !== "count" ? null : DEFAULT_QUERY_LIMIT);
+  const limit =
+    input.limit ?? (effectiveResult && effectiveResult !== "count" ? null : DEFAULT_QUERY_LIMIT);
 
   return {
     nowIso: opts.now.toISOString(),
@@ -339,7 +425,7 @@ export function compileTaskQueryPlan(
       search: input.search,
     },
     excludedProjectId,
-    excludedStatus: input.exclude_status,
+    excludedStatus: input.remaining_after ?? input.exclude_status,
     filters: {
       priority: input.priority,
       recurrence: input.recurrence,
@@ -348,12 +434,14 @@ export function compileTaskQueryPlan(
       has_due: input.has_due,
       has_scheduled: input.has_scheduled,
       unassigned: input.unassigned,
-      unfinished_only: input.unfinished_only ?? false,
+      unfinished_only:
+        input.remaining_after !== undefined ? true : (input.unfinished_only ?? false),
     },
     timeWindow,
     sort: input.sort ?? null,
     offset,
     limit,
+    ...(resolvedAnswerMode ? { resolvedAnswerMode } : {}),
   };
 }
 
@@ -410,6 +498,7 @@ function runTaskQueryPlan(
   const sort = plan.sort;
   if (sort) {
     rows.sort((a, b) => {
+      if (sort === "id") return a.seq_id - b.seq_id;
       if (sort === "newest") return b.seq_id - a.seq_id;
       if (sort === "priority" || sort === "priority_due") {
         const diff = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
@@ -439,6 +528,7 @@ function runTaskQueryPlan(
     next_offset,
     items,
     time_field: plan.timeWindow?.field ?? null,
+    ...(plan.resolvedAnswerMode ? { resolved_answer_mode: plan.resolvedAnswerMode } : {}),
   };
 }
 
@@ -455,6 +545,7 @@ export interface FormatTerminalQueryOptions {
   lang?: "zh" | "en";
   formatArea?: (areaKey: string) => string;
   formatPriority?: (priority: NodePriority) => string;
+  formatStatus?: (status: NodeStatus) => string;
 }
 
 // Strip VT/ANSI/OSC sequences, collapse line breaks/tabs (incl. U+2028/U+2029) to spaces,
@@ -486,6 +577,16 @@ export function formatTerminalQueryResult(
     case "id_title":
       if (res.items.length === 0) return emptyText;
       return res.items.map((t) => `#${t.seq_id} ${sanitizeSingleLineTitle(t.title)}`).join("\n");
+    case "id_status":
+      if (res.items.length === 0) return emptyText;
+      return res.items
+        .map((t) => {
+          const statusLabel = opts.formatStatus?.(t.status);
+          return statusLabel && statusLabel !== t.status
+            ? `#${t.seq_id} ${statusLabel} (${t.status})`
+            : `#${t.seq_id} ${t.status}`;
+        })
+        .join("\n");
     case "id_time": {
       if (res.items.length === 0) return emptyText;
       const col = res.time_field ? TIME_COLUMN[res.time_field] : "due_at";

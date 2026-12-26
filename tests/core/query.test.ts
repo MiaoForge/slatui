@@ -591,4 +591,179 @@ describe("core/services/query", () => {
       db.close();
     }
   });
+
+  test("resolves order-independent answer_fields (incl. internal id_status), remaining_after, and explicit sort=id", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const pubScope = workspaceScope(db, config, "oss", true);
+      const tBacklog = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Backlog item",
+        status: "backlog",
+        due_at: "2026-12-27T09:00:00.000Z",
+        privacy: "public",
+      });
+      const tProg = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Active item",
+        status: "in_progress",
+        privacy: "public",
+      });
+      const tWait = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Waiting item",
+        status: "waiting",
+        privacy: "public",
+      });
+      createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Done item",
+        status: "done",
+        privacy: "public",
+      });
+      createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        title: "Private waiting",
+        status: "waiting",
+        privacy: "private",
+      });
+
+      const legacy = executeTaskQuery(db, { result: "ids" }, { now, scope: pubScope });
+      expect("resolved_answer_mode" in legacy).toBe(false);
+
+      expect(
+        executeTaskQuery(db, { answer_fields: ["count"] }, { now, scope: pubScope })
+          .resolved_answer_mode,
+      ).toBe("count");
+      expect(
+        executeTaskQuery(db, { answer_fields: ["id"] }, { now, scope: pubScope })
+          .resolved_answer_mode,
+      ).toBe("ids");
+      expect(
+        executeTaskQuery(db, { answer_fields: ["id", "count"] }, { now, scope: pubScope })
+          .resolved_answer_mode,
+      ).toBe("count_ids");
+      expect(
+        executeTaskQuery(db, { answer_fields: ["title", "id"] }, { now, scope: pubScope })
+          .resolved_answer_mode,
+      ).toBe("id_title");
+      expect(
+        executeTaskQuery(
+          db,
+          { answer_fields: ["time", "id"], time_field: "due" },
+          { now, scope: pubScope },
+        ).resolved_answer_mode,
+      ).toBe("id_time");
+      expect(
+        executeTaskQuery(
+          db,
+          { answer_fields: ["title", "id"], result: "id_title" },
+          { now, scope: pubScope },
+        ).resolved_answer_mode,
+      ).toBe("id_title");
+      expect(
+        executeTaskQuery(db, { answer_fields: ["title", "project"] }, { now, scope: pubScope })
+          .resolved_answer_mode,
+      ).toBeUndefined();
+
+      const idStatus = executeTaskQuery(
+        db,
+        { answer_fields: ["status", "id"], sort: "id", unfinished_only: true },
+        { now, scope: pubScope },
+      );
+      expect(idStatus.resolved_answer_mode).toBe("id_status");
+      expect(
+        formatTerminalQueryResult(idStatus, "id_status", {
+          lang: "zh",
+          formatStatus: (s) =>
+            ({ backlog: "待办", in_progress: "进行中", waiting: "等待中", done: "已完成" })[s],
+        }),
+      ).toBe(
+        [
+          `#${tBacklog.seq_id} 待办 (backlog)`,
+          `#${tProg.seq_id} 进行中 (in_progress)`,
+          `#${tWait.seq_id} 等待中 (waiting)`,
+        ].join("\n"),
+      );
+      expect(formatTerminalQueryResult(idStatus, "id_status", { lang: "en" })).toBe(
+        [
+          `#${tBacklog.seq_id} backlog`,
+          `#${tProg.seq_id} in_progress`,
+          `#${tWait.seq_id} waiting`,
+        ].join("\n"),
+      );
+      const emptyStatus = executeTaskQuery(
+        db,
+        { answer_fields: ["id", "status"], offset: 10 },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(emptyStatus, "id_status", { lang: "zh" })).toBe(
+        "无匹配任务。",
+      );
+
+      // sort=id is ascending while sort=newest is descending.
+      expect(
+        executeTaskQuery(
+          db,
+          { sort: "id", unfinished_only: true },
+          { now, scope: pubScope },
+        ).items.map((t) => t.seq_id),
+      ).toEqual([tBacklog.seq_id, tProg.seq_id, tWait.seq_id]);
+      expect(
+        executeTaskQuery(
+          db,
+          { sort: "newest", unfinished_only: true },
+          { now, scope: pubScope },
+        ).items.map((t) => t.seq_id),
+      ).toEqual([tWait.seq_id, tProg.seq_id, tBacklog.seq_id]);
+
+      // remaining_after computes unfinished tasks excluding the assumed-finished status after auth.
+      expect(
+        executeTaskQuery(
+          db,
+          { remaining_after: "waiting", answer_fields: ["count"] },
+          { now, scope: pubScope },
+        ).total,
+      ).toBe(2);
+      expect(
+        executeTaskQuery(
+          db,
+          { remaining_after: "in_progress", exclude_status: "in_progress", unfinished_only: true },
+          { now, scope: pubScope },
+        ).items.map((t) => t.seq_id),
+      ).toEqual([tBacklog.seq_id, tWait.seq_id]);
+
+      let scopeCalls = 0;
+      const countingScope = {
+        node: () => {
+          scopeCalls += 1;
+          return true;
+        },
+      };
+      const badCases: Array<[TaskQueryInput, RegExp]> = [
+        [{ answer_fields: [] }, /Invalid answer_fields/],
+        [{ answer_fields: ["id", "id"] }, /duplicate/],
+        [{ answer_fields: ["bogus" as never] }, /Invalid answer_fields/],
+        [{ answer_fields: ["time"] }, /time_field is required/],
+        [{ answer_fields: ["id", "title", "time"] }, /time_field is required/],
+        [{ answer_fields: ["id", "title"], result: "ids" }, /Conflicting output/],
+        [{ answer_fields: ["id", "title"], result: "list" }, /Conflicting output/],
+        [{ answer_fields: ["id", "project"], result: "ids" }, /Conflicting output/],
+        [{ remaining_after: "waiting", status: "waiting" }, /Conflicting filters/],
+        [{ remaining_after: "waiting", unfinished_only: false }, /Conflicting filters/],
+        [{ remaining_after: "waiting", exclude_status: "backlog" }, /Conflicting filters/],
+      ];
+      for (const [bad, pattern] of badCases) {
+        expect(() => executeTaskQuery(db, bad, { now, scope: countingScope })).toThrow(pattern);
+      }
+      expect(scopeCalls).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
 });

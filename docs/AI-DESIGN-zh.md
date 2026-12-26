@@ -210,7 +210,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | 工具名 | 职责 | 关键入参 |
 | :--- | :--- | :--- |
 | `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
-| `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
+| `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `remaining_after?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `answer_fields?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
@@ -219,31 +219,40 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
 
-- `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，`enableTerminalResults: true`）
-  开放。模型可见 schema 在 `result` 字段上明确其为终态直出，仅宣传 `count`（仅总数）、
-  `ids`（仅 `#编号`）、`count_ids`（隐私与范围过滤后的总数 + 当前页 `#编号`，空页仅总数）、
-  `id_title`（每行 `#编号 原标题`，无其他字段，安全处理换行与终端控制字符并保留正常文字与路径，
-  空页同 `ids`）、`id_time`（仅 `#编号` 与所选 `time_field`）五种精确投影；需要项目归属、
-  其他额外字段、复合问题、推荐、后续查证或写前核查时必须省略 `result`，改取有界结构化事实
-  （含卡号、标题、项目、状态、两种时间、`total`、`next_offset`）。
-  默认按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序；`precise_time_only` 仅在用户明确要求
-  有钟点时启用。
+- `answer_fields` 与 `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，
+  `enableTerminalResults: true`）开放，未启用时隐藏且经 `.strict()` 拒绝。公开 `result`
+  仍仅保留 `count`（仅总数）、`ids`（仅 `#编号`）、`id_time`（仅 `#编号` 与所选 `time_field`）、
+  `count_ids`（过滤后总数 + 当前页 `#编号`，空页仅总数）、`id_title`（每行 `#编号 原标题`，
+  无其他字段，清洗换行与控制字符并保留正常文字与路径，空页同 `ids`）五种。`answer_fields`
+  （枚举 `count` / `id` / `title` / `status` / `time` / `project`，非空、无重复、顺序无关）
+  由程序确定性推导已有五种精确投影及内部 `id_status`（输出 `#编号 状态中文 (status)` /
+  `#编号 status`，空页同 `ids`，不新增第六个公开 `result`）；其余组合（如 `title` +
+  `project`）返回有界结构化事实供只读汇总。含 `time` 时必传 `time_field`；与 `result`
+  同传不匹配时返回可重试错误。校验覆盖模型声明的字段。若模型漏报了用户要求的字段，
+  仍可能得到不完整的答复。默认及 `sort: "id"` 按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序。
+  `precise_time_only` 仅在明确要求有钟点时启用。
 - 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
   不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
   程序内部调用。
 - 同一步出现两个及以上纯读终态查询，或一个终态查询与另一成功只读工具并存时，降级为受原
   步数/调用预算约束的只读汇总（保留各自有界结果、丢弃已被替代的中间文字，并禁止后续步骤
-  触发写工具或 `ask_user`）。凡显式传过 `result`（含旧 `list`）后需继续汇总的回合全程保持
-  只读；普通不传 `result` 的写前查证保留原有写入流程。终态查询与写/澄清/无效工具混用仍
-  整轮拒绝、零写入。
+  触发写工具或 `ask_user`）。若 `answer_fields` 需要汇总，后续步骤不能用字段更少的
+  直接输出提前结束本轮。
+- 显式传过 `answer_fields` 或 `result`（含旧 `list`）后，本轮剩余步骤保持只读。
+  即使 SDK 拒绝了参数，也要丢弃该步的猜测文字，并允许在只读范围内修正查询。
+  终态查询与写入、澄清或无效工具混用时整轮拒绝，零写入。普通写前查证省略两个字段，
+  保留原有写入流程。
 - **`TaskQueryPlan` 编译与执行前校验**：`executeTaskQuery`（唯一对外执行入口）统一通过
   `compileTaskQueryPlan` 在扫描任务行前生成冻结 `nowIso` 的纯 TS `TaskQueryPlan`，并在
   模块内部直接消费同一份计划完成过滤、排序、分页与输出。支持 `next_hours` 正安全整数（需
   `time_field`，按真实耗时毫秒生成 `[now, now + N * 3600_000)` 半开区间，覆盖跨年与 DST；
   禁止与 `start` / `before` 并用并校验日期溢出）、`start` / `before` 字面量 `now`（请求时刻
   毫秒精度）及 `exclude_status`（在授权后的任务过滤中剔除指定状态，可与 `unfinished_only: true`
-  组合直接计算剩余任务）。扫描前拒绝缺 `time_field`、时间窗冲突、同状态 `status`/`exclude_status`
-  矛盾、`status="done"` 与 `unfinished_only=true`、`has_checklist=false` 与 `has_open_steps=true`、
+  组合直接计算剩余任务）与 `remaining_after`（`waiting` / `in_progress` / `backlog`，
+  等价于授权后 `unfinished_only=true` 加对应 `exclude_status`，再排序分页；拒绝同传
+  `status`、冲突 `exclude_status` 或 `unfinished_only=false`）。扫描前拒绝缺 `time_field`、
+  时间窗冲突、同状态 `status`/`exclude_status` 矛盾、`status="done"` 与 `unfinished_only=true`、
+  `has_checklist=false` 与 `has_open_steps=true`、
   `time_field="due"` 与 `has_due=false`、`time_field="scheduled"` 与 `has_scheduled=false` 及
   非法分页参数，同时保留合法交叉筛选（如 `has_scheduled: true` 配 `sort: "due"`、
   `has_checklist: false` 配 `has_open_steps: false`）。
@@ -254,10 +263,11 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 - **过滤、排序与 `rank`**：所有过滤（含可组合的 `has_due` / `has_scheduled` 布尔存在筛选与
   `scope.node` 隐私过滤）均在计数、排序与分页之前执行。显式传入 `sort` 时返回顶层 `sort`
   及逐项 1 起始全局 `rank`（含 `offset`），未传 `sort` 时不附加额外字段。第 A 到 B 名
-  （含首尾）使用 `offset=A-1`、`limit=B-A+1`。使用 `start`、`before`、`precise_time_only`
-  或 `result: "id_time"` 时必传 `time_field`；涉及钟点上界时 `before` 须传精确本地日期时间
+  （含首尾）使用 `offset=A-1`、`limit=B-A+1`。使用 `start`、`before`、`next_hours`、
+  `precise_time_only`、`result: "id_time"` 或请求 `time` 字段时必传 `time_field`。
+  涉及钟点上界时 `before` 须传精确本地日期时间
   （左闭右开），禁止取全天后口算。精确时间边界、数量与编号请用 `query_tasks`，`query_agenda`
-  仅用于今日及未来 N 天的日历总览。未启用终态能力的内部入口不宣传 `result` 或 `id_time`。
+  仅用于今日及未来 N 天的日历总览。未启用终态能力的内部入口不宣传 `answer_fields` 或 `result`。
   不承诺模型自由文本回答绝对按序。
 - **只读连续重复查询收敛**：仅在 `options.readOnly` 下，若连续两步均为单个成功的
   `query_tasks` 读取、使用 `node:util` 的 `isDeepStrictEqual`（复用 `DEFAULT_QUERY_LIMIT`
@@ -266,7 +276,8 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   返回事实已因并发更新而改变、错误重试、多工具/非 `query_tasks` 步骤及可写查证均不提前
   收束。
 - `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `count_ids` /
-  `id_title` / `id_time` 返回全部匹配行，空集合输出本地化说明（`count_ids` 空页仅返回总数行）。
+  `id_title` / `id_status` / `id_time` 返回从 `offset` 开始的全部匹配行。
+  空集合输出本地化说明（`count_ids` 空页仅返回总数行）。
   `query_agenda` 同样采用本地自然日边界，避免 DST 按 24 小时偏移及漏掉末日傍晚。
 - 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，纯读
   中间步骤（含旧 `result: "list"`）、降级/终态命中以及产生暂存写入（`submit_intake` /
@@ -415,7 +426,12 @@ export const ChecklistSplitSchema = z.object({
 
 `src/ai/skills.ts` 以静态编译的 TypeScript 模块按入口/能力组合中英文规则（零磁盘读取、零额外 LLM 路由调用、不按题目做正则分流），替代原先散落在多处且含硬编码示例的重复提示词：
 
-- **`read_query`（`slt ask` / 只读查询）**：仅注入事实核验、全局排序（`query_tasks(sort="priority")` 同级按 `#seq_id` 升序，仅在明示按截止排序时用 `priority_due`）与候选推荐规则，并按 `queryAccountingRule(lang, { terminalResults })` 仅在支持终态输出的入口说明 `result` 模式；**绝不**注入建卡规则或 `submit_intake` / `propose_changes` / `ask_user` 等写工具说明，且不加载 `intake.yaml`（损坏的录入配置不阻塞只读查询）。
+- **`read_query`（`slt ask` / 只读查询）** 注入事实核验、全局排序与候选推荐规则。
+  按截止时间从早到晚用 `due`，按优先级且同级按编号升序用 `priority`，
+  先比优先级、同级再按截止时间排才用 `priority_due`。
+  `queryAccountingRule(lang, { terminalResults })` 仅在支持终态输出的入口说明
+  `answer_fields` 与 `result`。只读查询不注入建卡规则或 `submit_intake`、`propose_changes`、
+  `ask_user` 等工具说明，也不加载 `intake.yaml`，损坏的录入配置不阻塞查询。
 - **`capture_and_revise`（可写 `slt <text>` / `slt do`）**：按 `allowClarification` 开关切换澄清规则（非 TTY 与续轮/修订轮不指令调用 `ask_user`），启用 `captureItemCheckRule(lang, { itemTimes: true })` 并与动态 `intake.yaml` 槽位说明拼装；明确纯新建走 `submit_intake`（优先 `items[].times[]`）、修改或混合新建+修改仅交一份 `propose_changes`。无指定时区用本地 `YYYY-MM-DD` + 明确 `HH:mm`，明确 UTC/GMT 或固定偏移时保留原区日期与 `HH:mm UTC` / `HH:mm GMT±HH:mm` 由程序换算，模糊时段/时长留 `notes`，回执由程序生成。
 - **`decompose_ingest` / `checklist_split` / `daily_triage` / `report_polish`**：各自使用最小必要规则集合与安全边界，不暴露不可用工具。
 - **`composeIntakeMergePrompt`**：供澄清/修订 JSON 合并专用，启用 `{ itemTimes: true }` 复用共享排版/领域/时间规则且不提及任何工具名。
