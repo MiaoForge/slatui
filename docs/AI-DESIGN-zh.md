@@ -230,13 +230,19 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   与字段不匹配，返回可重试错误。程序只能核验模型声明的字段，模型漏报时答复仍可能不完整。
 - `query_tasks` 对标题、备注、标签、外部引用和清单条目启用字面检索，转义 SQLite `LIKE`
   中的 `%`、`_` 和反斜杠。数字和 `#数字` 还会匹配卡号，单独的 `#` 和 `#非数字` 按原文查找。
-  默认及 `sort: "id"` 按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序。
-  `precise_time_only` 仅在明确要求有钟点时启用。
-- 另有三组字段支持单卡直接输出，分别为 `title+project`、`id+title+project` 和
-  `id+title+time`。必须有非空 `search`，权限和条件过滤后 `total === 1`，且当前页包含该行。
+- 默认及 `sort: "id"` 按编号升序，`newest` 按编号降序。`priority` 按优先级从高到低，
+  同级按编号升序。只有明确要求同级再比截止时间时使用 `priority_due`，同级无截止的排在
+  该级最后，截止相同再按编号升序。`due` 和 `scheduled` 按相应时间升序，缺少时间的排最后。
+  指定 `time_field` 会过滤掉缺少该时间的卡片。需保留它们时只设排序，不传 `time_field`。
+- **按时间列出任务时**，若省略 `search` 参数、显式指定相同的 `sort` 和 `time_field`
+  （均为 `due` 或均为 `scheduled`），且 `answer_fields` 恰好包含编号、标题和时间，程序按当前页
+  顺序直接输出。内部复用 `id_title_time`，仅日期时不补钟点。未指定排序或时间字段与排序
+  不匹配时，此字段组合交由模型只读汇总。
+- **传入检索词** `search` 时，`title+project`、`id+title+project` 和 `id+title+time`
+  三组字段仅在检索词非空、权限和条件过滤后 `total === 1` 且当前页包含该行时直接输出。
   项目优先显示 `@slug`，其次显示项目标题，无归属时显示「未挂项目」或 `unassigned`。
   标题和项目信息清除控制字符与换行，时间沿用 `formatQueryDisplayTime`，仅日期时不补钟点。
-  这三组字段在未检索、无命中、多命中（即使 `limit=1`）或越页时只返回有限条记录供只读汇总，
+  这三组字段在检索词为空、无命中、多命中（即使 `limit=1`）或越页时只返回有限条记录供只读汇总，
   允许换词重试。其他未支持的字段组合（如 `id+title+status`）同样交由模型汇总。
 - 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
   不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
@@ -283,7 +289,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   返回事实已因并发更新而改变、错误重试、多工具/非 `query_tasks` 步骤及可写查证均不提前
   收束。
 - `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `count_ids` /
-  `id_title` / `id_status` / `id_time` 返回从 `offset` 开始的全部匹配行。
+  `id_title` / `id_status` / `id_time` 及上述时间列表返回从 `offset` 开始的全部匹配行。
   空集合输出本地化说明（`count_ids` 空页仅返回总数行）。
   `query_agenda` 同样采用本地自然日边界，避免 DST 按 24 小时偏移及漏掉末日傍晚。
 - 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，纯读

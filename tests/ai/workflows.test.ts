@@ -3934,7 +3934,7 @@ test("query_tasks self-corrects semantic plan errors and supports next_hours and
       qt?.type === "function"
         ? (qt.inputSchema as { properties?: Record<string, { description?: string }> })?.properties
         : undefined;
-    expect(props?.sort?.description?.toLowerCase()).toContain("due: earliest due first");
+    expect(props?.sort?.description?.toLowerCase()).toContain("due/scheduled: earliest first");
     expect(props?.sort?.description?.toLowerCase()).toContain(
       "priority_due: priority first, then due",
     );
@@ -4394,6 +4394,101 @@ test("invalid explicit result locks the rest of the turn read-only while plain l
     expect((lookupModel.model.doStreamCalls[1]?.tools ?? []).map((t) => t.name)).toContain(
       "propose_changes",
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("ordered id+title+time without search exits in one SDK call while mismatched sort synthesizes", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date(2026, 11, 26, 9, 0, 0);
+    const tLateUrgent = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Urgent late",
+      priority: "urgent",
+      due_at: new Date(2026, 11, 26, 23, 50, 0).toISOString(),
+      privacy: "public",
+    });
+    const tEarlyMed = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Med early",
+      priority: "med",
+      due_at: new Date(2026, 11, 26, 15, 15, 0).toISOString(),
+      privacy: "public",
+    });
+    const tDateOnly = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Date only",
+      priority: "high",
+      due_at: new Date(2026, 11, 26, 23, 59, 59, 0).toISOString(),
+      privacy: "public",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    const orderedModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      time_field: "due",
+      sort: "due",
+      answer_fields: ["time", "title", "id"],
+    });
+    const orderedRes = await runNaturalLanguageCli(db, config, "按截止时间列出编号标题和截止时间", {
+      now,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => orderedModel.model,
+    });
+    expect(orderedModel.model.doStreamCalls.length).toBe(1);
+    expect(orderedRes.text).toBe(
+      [
+        `#${tEarlyMed.seq_id} Med early 2026-12-26 15:15`,
+        `#${tLateUrgent.seq_id} Urgent late 2026-12-26 23:50`,
+        `#${tDateOnly.seq_id} Date only 2026-12-26`,
+      ].join("\n"),
+    );
+
+    const qt = orderedModel.model.doStreamCalls[0]?.tools?.find(
+      (t) => t.type === "function" && t.name === "query_tasks",
+    );
+    const props =
+      qt?.type === "function"
+        ? (qt.inputSchema as { properties?: Record<string, { description?: string }> })?.properties
+        : undefined;
+    expect(props?.sort?.description?.toLowerCase()).toContain("not due");
+    expect(props?.sort?.description?.toLowerCase()).toContain(
+      "priority_due: priority first, then due",
+    );
+    expect(props?.answer_fields?.description?.toLowerCase()).toContain("sort matches time_field");
+
+    // Mismatched sort (priority_due != time_field "due") must NOT exit early.
+    const synthModel = makeToolThenTextModel(
+      "query_tasks",
+      {
+        area_key: "oss",
+        time_field: "due",
+        sort: "priority_due",
+        answer_fields: ["id", "title", "time"],
+      },
+      "synthesized",
+    );
+    const synthRes = await runNaturalLanguageCli(db, config, "Priority then due list", {
+      now,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => synthModel.model,
+    });
+    expect(synthModel.model.doStreamCalls.length).toBe(2);
+    expect(synthRes.text).toBe("synthesized");
+    expect(totalChanges()).toBe(beforeChanges);
   } finally {
     db.close();
   }

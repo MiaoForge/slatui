@@ -881,7 +881,7 @@ export function buildReadTools(
       .enum(["id", "priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
       .describe(
-        "Default/id: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled. priority: highest first. newest: #seq_id descending. Ties: #seq_id ascending (date-only after clocks within each day). Returns sort/rank.",
+        "Default/id: #seq_id ascending. priority: highest first (ties by #seq_id ascending only, not due). priority_due: priority first, then due (only when requested), then #seq_id ascending. due/scheduled: earliest first, date-only after clocks within each day, ties by #seq_id ascending. newest: #seq_id descending. Use returned sort/rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
     offset: pageOptions.offset.describe("Skip rows. Ranks A..B: offset=A-1, limit=B-A+1."),
@@ -898,7 +898,7 @@ export function buildReadTools(
       ...(enableTerminalResults
         ? {
             answer_fields: answerFieldsSchema.describe(
-              "Final fields (unique, any order): count, id, title, status, time (needs time_field), project. Ends turn directly for count, id, count+id, id+title, id+status, id+time, or unique literal-search hit (title+project, id+title+project, id+title+time). Otherwise returns bounded facts.",
+              "Final fields (unique, any order): count, id, title, status, time (needs time_field), project. Ends turn directly for count, id, count+id, id+title, id+status, id+time; id+title+time without search when sort matches time_field (due/scheduled); or unique literal-search hit (title+project, id+title+project, id+title+time). Otherwise returns bounded facts.",
             ),
             result: z
               .enum(PUBLIC_QUERY_RESULT_MODES)

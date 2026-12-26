@@ -363,9 +363,20 @@ export function compileTaskQueryPlan(
     }
     effectiveResult = resolved.mode;
     resolvedAnswerMode = resolved.mode ?? undefined;
-    if (!resolved.mode && input.search?.trim()) {
+    if (!resolved.mode) {
       const canonicalKey = [...resolved.fields].sort().join("+");
-      singleHitAnswerMode = SINGLE_HIT_ANSWER_PROJECTIONS[canonicalKey];
+      // Preserve global sort order for id+title+time when no search is passed and sort matches due/scheduled.
+      const isOrderedTimeList =
+        canonicalKey === "id+time+title" &&
+        input.search === undefined &&
+        (input.sort === "due" || input.sort === "scheduled") &&
+        input.sort === timeField;
+      if (isOrderedTimeList) {
+        effectiveResult = "id_title_time";
+        resolvedAnswerMode = "id_title_time";
+      } else if (input.search?.trim()) {
+        singleHitAnswerMode = SINGLE_HIT_ANSWER_PROJECTIONS[canonicalKey];
+      }
     }
   }
   if (effectiveResult === "id_time" && !timeField) {

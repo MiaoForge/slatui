@@ -552,6 +552,53 @@ describe("core/services/query", () => {
         ).total,
       ).toBe(6);
 
+      // Non-whole-minute now keeps the final sub-minute tail inside next_hours=24,
+      // excludes exact upper bound, and preserves sorted middle-page direct output.
+      const subMinNow = new Date("2026-12-31T10:00:18.500Z");
+      const tailEnd = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "At sub-minute upper bound",
+        due_at: "2027-01-01T10:00:18.500Z",
+      });
+      const subMinMid = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Mid inside 24h",
+        due_at: "2026-12-31T18:00:00.000Z",
+      });
+      const subMinFull = executeTaskQuery(
+        db,
+        {
+          time_field: "due",
+          sort: "due",
+          next_hours: 24,
+          answer_fields: ["id", "title", "time"],
+        },
+        { now: subMinNow, areaKey: "oss", scope },
+      );
+      expect(subMinFull.resolved_answer_mode).toBe("id_title_time");
+      expect(subMinFull.items.map((t) => t.seq_id)).toEqual([
+        subMinMid.seq_id,
+        lateUrgent.seq_id,
+        atEnd.seq_id,
+      ]);
+      expect(subMinFull.items.map((t) => t.seq_id)).not.toContain(tailEnd.seq_id);
+      const subMinPage = executeTaskQuery(
+        db,
+        {
+          time_field: "due",
+          sort: "due",
+          next_hours: 24,
+          offset: 1,
+          limit: 1,
+          answer_fields: ["id", "title", "time"],
+        },
+        { now: subMinNow, areaKey: "oss", scope },
+      );
+      expect(subMinPage.resolved_answer_mode).toBe("id_title_time");
+      expect(subMinPage.items.map((t) => t.seq_id)).toEqual([lateUrgent.seq_id]);
+
       // Pre-scan validation rejects contradictions via executeTaskQuery without invoking scope.node on task rows.
       let scopeCalls = 0;
       const countingScope = {
@@ -973,6 +1020,155 @@ describe("core/services/query", () => {
       expect(multiBoth.total).toBe(2);
       expect(multiBoth.items).toHaveLength(1);
       expect(multiBoth.resolved_answer_mode).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("distinguishes priority vs priority_due and outputs ordered id+title+time directly when sort matches due/scheduled without search", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const scope = workspaceScope(db, config);
+      const run = (input: TaskQueryInput) =>
+        executeTaskQuery(db, input, { now, areaKey: "life", scope });
+      // Same-tier urgent tasks (undated first, then late/early) expose priority vs priority_due cleanly.
+      const urgentUndated = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "Urgent undated",
+        priority: "urgent",
+      });
+      const urgentLate = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "Urgent late",
+        priority: "urgent",
+        due_at: new Date(2026, 11, 28, 23, 59, 59, 0).toISOString(),
+        scheduled_at: new Date(2026, 11, 27, 15, 0, 0).toISOString(),
+      });
+      const urgentEarly = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "Urgent early",
+        priority: "urgent",
+        due_at: new Date(2026, 11, 27, 10, 0, 0).toISOString(),
+        scheduled_at: new Date(2026, 11, 27, 10, 0, 0).toISOString(),
+      });
+      const highSameClockA = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "High clock A",
+        priority: "high",
+        due_at: new Date(2026, 11, 27, 10, 0, 0).toISOString(),
+        scheduled_at: new Date(2026, 11, 27, 23, 59, 59, 0).toISOString(),
+      });
+      const highDateOnly = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "High date only",
+        priority: "high",
+        due_at: new Date(2026, 11, 27, 23, 59, 59, 0).toISOString(),
+      });
+      for (let i = 1; i <= 24; i += 1) {
+        createNode(db, {
+          area_key: "life",
+          node_type: "task",
+          title: `Extra ${i}`,
+          due_at: new Date(2026, 11, 29, 9, i, 0).toISOString(),
+        });
+      }
+
+      // priority keeps #seq_id order; priority_due puts undated urgent after dated urgents and before high.
+      expect(run({ sort: "priority", limit: 5 }).items.map((t) => t.seq_id)).toEqual([
+        urgentUndated.seq_id,
+        urgentLate.seq_id,
+        urgentEarly.seq_id,
+        highSameClockA.seq_id,
+        highDateOnly.seq_id,
+      ]);
+      expect(run({ sort: "priority_due", limit: 5 }).items.map((t) => t.seq_id)).toEqual([
+        urgentEarly.seq_id,
+        urgentLate.seq_id,
+        urgentUndated.seq_id,
+        highSameClockA.seq_id,
+        highDateOnly.seq_id,
+      ]);
+
+      // Without search + sort===time_field ("due"), omitting limit returns ALL >25 rows in exact sorted order.
+      const dueListBase: TaskQueryInput = {
+        time_field: "due",
+        answer_fields: ["id", "title", "time"],
+      };
+      const allDue = run({
+        ...dueListBase,
+        sort: "due",
+        answer_fields: ["time", "title", "id"],
+      });
+      expect(allDue.resolved_answer_mode).toBe("id_title_time");
+      expect(allDue.total).toBe(28);
+      expect(allDue.items).toHaveLength(28);
+      expect(allDue.items.map((t) => t.seq_id)).not.toContain(urgentUndated.seq_id);
+      expect(allDue.items.slice(0, 4).map((t) => t.seq_id)).toEqual([
+        urgentEarly.seq_id,
+        highSameClockA.seq_id,
+        highDateOnly.seq_id,
+        urgentLate.seq_id,
+      ]);
+      expect(
+        formatTerminalQueryResult(
+          run({ ...dueListBase, sort: "due", limit: 4, answer_fields: ["title", "id", "time"] }),
+          "id_title_time",
+          { lang: "zh" },
+        ),
+      ).toBe(
+        [
+          `#${urgentEarly.seq_id} Urgent early 2026-12-27 10:00`,
+          `#${highSameClockA.seq_id} High clock A 2026-12-27 10:00`,
+          `#${highDateOnly.seq_id} High date only 2026-12-27`,
+          `#${urgentLate.seq_id} Urgent late 2026-12-28`,
+        ].join("\n"),
+      );
+
+      // Same rule for scheduled; undated task excluded and empty page renders localized message.
+      const schedBase: TaskQueryInput = {
+        time_field: "scheduled",
+        sort: "scheduled",
+        answer_fields: ["id", "title", "time"],
+      };
+      const sched = run(schedBase);
+      expect(sched.resolved_answer_mode).toBe("id_title_time");
+      expect(sched.items.map((t) => t.seq_id)).not.toContain(urgentUndated.seq_id);
+      expect(formatTerminalQueryResult(sched, "id_title_time", { lang: "en" })).toBe(
+        [
+          `#${urgentEarly.seq_id} Urgent early 2026-12-27 10:00`,
+          `#${urgentLate.seq_id} Urgent late 2026-12-27 15:00`,
+          `#${highSameClockA.seq_id} High clock A 2026-12-27`,
+        ].join("\n"),
+      );
+      const emptyPage = run({ ...schedBase, offset: 10 });
+      expect(emptyPage.resolved_answer_mode).toBe("id_title_time");
+      expect(formatTerminalQueryResult(emptyPage, "id_title_time", { lang: "zh" })).toBe(
+        "无匹配任务。",
+      );
+
+      const nonTerminal: TaskQueryInput[] = [
+        dueListBase, // no sort
+        { ...dueListBase, sort: "scheduled" }, // mismatch
+        { ...dueListBase, sort: "priority_due" },
+        { ...dueListBase, sort: "priority" },
+        { ...dueListBase, sort: "due", search: "Extra" }, // ambiguous search
+        { ...dueListBase, sort: "due", search: "Missing" }, // empty search
+        { ...dueListBase, sort: "due", search: "Urgent early", offset: 1 }, // out-of-page hit
+        { ...dueListBase, sort: "due", search: "   " }, // explicit blank search
+        { ...dueListBase, sort: "due", answer_fields: ["id", "title", "time", "status"] }, // extra
+      ];
+      for (const q of nonTerminal) {
+        expect(run(q).resolved_answer_mode).toBeUndefined();
+      }
+
+      expect(() => run({ ...dueListBase, sort: "due", result: "id_time" })).toThrow(
+        /Conflicting output/,
+      );
     } finally {
       db.close();
     }

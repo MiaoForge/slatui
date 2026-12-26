@@ -120,7 +120,11 @@ describe("ai/skills built-in prompt composition", () => {
         expect(prompt).toContain(lang === "zh" ? "权限" : "permissions");
         expect(prompt).toContain('priority="high"');
         expect(prompt).toContain("sort=due");
-        expect(prompt).toContain("priority_due");
+        expect(prompt).toMatch(
+          lang === "zh"
+            ? /sort="priority"[^。]*同级默认按编号升序[^。]*仅[^。]*截止[^。]*priority_due/
+            : /sort="priority"[^.]*ascending ID by default\. Use priority_due only[^.]*deadline/,
+        );
       }
       for (const rule of [
         queryAccountingRule(lang),
@@ -171,6 +175,20 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toMatch(/start\/before[^。\n.]*now/);
       expect(terminal).toContain(lang === "zh" ? "中间步骤" : "intermediate steps");
       expect(terminal).toMatch(/\btime (?:必配|requires) time_field/);
+      expect(terminal).toContain("time_field=due, sort=due");
+      expect(terminal).toContain("time_field=scheduled, sort=scheduled");
+      expect(terminal).toContain(lang === "zh" ? "仅列有时间的卡" : "Only for dated entries");
+      expect(terminal).toMatch(
+        lang === "zh"
+          ? /保留无时间项[^。]*只设 sort[^。]*勿传 time_field/
+          : /keep undated tasks[^.]*sort alone[^.]*omit time_field/i,
+      );
+      expect(terminal).toContain(lang === "zh" ? "勿加前言、汇总" : "without preamble, summary");
+      expect(terminal).toMatch(
+        lang === "zh"
+          ? /全局 rank[^。]*仅日期[^。]*同日[^。]*钟点后/
+          : /global rank[^.]*date-only placeholders last each day/,
+      );
       for (const name of ["ask_user", "submit_intake", "propose_changes"])
         expect(terminal).not.toContain(name);
       for (const rule of [
