@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { stripVTControlCharacters } from "node:util";
 import { listBoardTasks, resolveProjectRef } from "../repos/nodes.ts";
 import type {
   BoardTaskItem,
@@ -9,7 +10,7 @@ import type {
 } from "../types.ts";
 import { parseTimeInput } from "./time.ts";
 
-export type QueryResultMode = "count" | "ids" | "list" | "id_time";
+export type QueryResultMode = "count" | "ids" | "count_ids" | "id_title" | "list" | "id_time";
 export type QueryTimeField = "due" | "scheduled" | "defer";
 export type QuerySort = "priority" | "priority_due" | "due" | "scheduled" | "newest";
 export const DEFAULT_QUERY_LIMIT = 25;
@@ -269,7 +270,7 @@ export function executeTaskQuery(
 
   const total = rows.length;
   const offset = input.offset ?? 0;
-  // Terminal list/ids/id_time return every matching row unless caller explicitly sets limit.
+  // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
   const limit =
     input.limit ??
     (input.result && input.result !== "count" ? Math.max(total, 1) : DEFAULT_QUERY_LIMIT);
@@ -285,20 +286,37 @@ export interface FormatTerminalQueryOptions {
   formatPriority?: (priority: NodePriority) => string;
 }
 
+// Strip VT/ANSI/OSC sequences, collapse line breaks/tabs (incl. U+2028/U+2029) to spaces,
+// and drop remaining control characters while preserving normal spaces, Unicode, and paths.
+function sanitizeSingleLineTitle(raw: string): string {
+  return stripVTControlCharacters(raw)
+    .replace(/[\t-\r\u2028\u2029]+/gu, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trimEnd();
+}
+
 export function formatTerminalQueryResult(
   res: TaskQueryResult,
   mode: QueryResultMode,
   opts: FormatTerminalQueryOptions = {},
 ): string {
   const isZh = opts.lang === "zh";
+  const emptyText = isZh ? "无匹配任务。" : "No matching tasks.";
+  const header = isZh ? `共 ${res.total} 条` : `Total: ${res.total}`;
   switch (mode) {
     case "count":
       return String(res.total);
     case "ids":
-      if (res.items.length === 0) return isZh ? "无匹配任务。" : "No matching tasks.";
+      if (res.items.length === 0) return emptyText;
       return res.items.map((t) => `#${t.seq_id}`).join(", ");
+    case "count_ids":
+      if (res.items.length === 0) return header;
+      return [header, res.items.map((t) => `#${t.seq_id}`).join(", ")].join("\n");
+    case "id_title":
+      if (res.items.length === 0) return emptyText;
+      return res.items.map((t) => `#${t.seq_id} ${sanitizeSingleLineTitle(t.title)}`).join("\n");
     case "id_time": {
-      if (res.items.length === 0) return isZh ? "无匹配任务。" : "No matching tasks.";
+      if (res.items.length === 0) return emptyText;
       const col = res.time_field ? TIME_COLUMN[res.time_field] : "due_at";
       return res.items
         .map((t) => {
@@ -308,7 +326,6 @@ export function formatTerminalQueryResult(
         .join("\n");
     }
     case "list": {
-      const header = isZh ? `共 ${res.total} 条` : `Total: ${res.total}`;
       if (res.items.length === 0) return header;
       const lines = res.items.map((t) => {
         const proj = t.project_slug ? ` @${t.project_slug}` : "";

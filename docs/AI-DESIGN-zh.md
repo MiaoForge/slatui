@@ -220,10 +220,14 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
 
 - `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，`enableTerminalResults: true`）
-  开放。模型可见 schema 仅宣传 `count`、`ids`、`id_time` 三种精确投影，只要单一查询能完整
-  回答数量、编号或编号加时间（含单查 `has_due` 与 `has_scheduled` 交集）即可直出。多字段
-  详情、推荐、后续查证与写前核查返回有界结构化事实（含卡号、标题、项目、状态、两种时间、
-  `total`、`next_offset`）。
+  开放。模型可见 schema 在 `result` 字段上明确其为终态直出，仅宣传 `count`（仅总数）、
+  `ids`（仅 `#编号`）、`count_ids`（隐私与范围过滤后的总数 + 当前页 `#编号`，空页仅总数）、
+  `id_title`（每行 `#编号 原标题`，无其他字段，安全处理换行与终端控制字符并保留正常文字与路径，
+  空页同 `ids`）、`id_time`（仅 `#编号` 与所选 `time_field`）五种精确投影；需要项目归属、
+  其他额外字段、复合问题、推荐、后续查证或写前核查时必须省略 `result`，改取有界结构化事实
+  （含卡号、标题、项目、状态、两种时间、`total`、`next_offset`）。
+  默认按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序；`precise_time_only` 仅在用户明确要求
+  有钟点时启用。
 - 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
   不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
   程序内部调用。
@@ -250,9 +254,9 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   总结步骤（`activeTools: []`、`toolChoice: "none"`）提前收束，不缓存旧结果。不同页或条件、
   返回事实已因并发更新而改变、错误重试、多工具/非 `query_tasks` 步骤及可写查证均不提前
   收束。
-- `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `id_time`
-  返回全部匹配行，空集合输出本地化说明。`query_agenda` 同样采用本地自然日边界，避免 DST
-  按 24 小时偏移及漏掉末日傍晚。
+- `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `count_ids` /
+  `id_title` / `id_time` 返回全部匹配行，空集合输出本地化说明（`count_ids` 空页仅返回总数行）。
+  `query_agenda` 同样采用本地自然日边界，避免 DST 按 24 小时偏移及漏掉末日傍晚。
 - 启用 `enableTerminalResults` 时，`onTextDelta` 在工具判定前于**整轮**内暂存文本，纯读
   中间步骤（含旧 `result: "list"`）、降级/终态命中以及产生暂存写入（`submit_intake` /
   `propose_changes`，不论确认、取消或入箱）时统一丢弃已被替代的模型前言，保证

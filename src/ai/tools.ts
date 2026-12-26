@@ -800,7 +800,13 @@ export interface ReadToolOptions {
   onToolError?: (toolName: string) => void;
 }
 
-export const PUBLIC_QUERY_RESULT_MODES = ["count", "ids", "id_time"] as const;
+export const PUBLIC_QUERY_RESULT_MODES = [
+  "count",
+  "ids",
+  "id_time",
+  "count_ids",
+  "id_title",
+] as const;
 export const RUNTIME_QUERY_RESULT_MODES = [...PUBLIC_QUERY_RESULT_MODES, "list"] as const;
 
 export function buildReadTools(
@@ -848,12 +854,17 @@ export function buildReadTools(
       .string()
       .optional()
       .describe("Exclusive upper bound. Use exact local datetime for clocks."),
-    precise_time_only: z.boolean().optional().describe("Excludes date-only placeholders."),
+    precise_time_only: z
+      .boolean()
+      .optional()
+      .describe(
+        "Excludes date-only placeholders. Set only when explicit clock times are requested.",
+      ),
     sort: z
       .enum(["priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
       .describe(
-        "Time ascending or highest priority first. Returns sort and rank. Ties break by #seq_id ascending. Date-only sorts after clocks within each day.",
+        "Default: #seq_id ascending. newest: #seq_id descending. Others sort time ascending or highest priority first, breaking ties by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
     offset: pageOptions.offset.describe(
@@ -861,14 +872,23 @@ export function buildReadTools(
     ),
     limit: pageOptions.limit.describe(
       enableTerminalResults
-        ? "Max rows after offset. Omit for all matching IDs/times."
+        ? "Max rows after offset. Omit for all matching IDs/titles/times."
         : "Max rows after offset (default 25, max 50).",
     ),
   };
   const publicQueryTasksSchema = z
     .object({
       ...queryTasksBaseShape,
-      ...(enableTerminalResults ? { result: z.enum(PUBLIC_QUERY_RESULT_MODES).optional() } : {}),
+      ...(enableTerminalResults
+        ? {
+            result: z
+              .enum(PUBLIC_QUERY_RESULT_MODES)
+              .optional()
+              .describe(
+                "Direct final output (ends turn): count (total only), ids (#seq_id only), count_ids (filtered total + current-page #seq_id), id_title (#seq_id + title only), or id_time (#seq_id + selected time_field value only). Omit if the answer needs projects, other fields, or compound details.",
+              ),
+          }
+        : {}),
     })
     .strict();
   // Runtime accepts legacy result="list" silently and downgrades it to bounded structured retrieval.
@@ -944,7 +964,7 @@ export function buildReadTools(
 
     query_tasks: tool({
       description: enableTerminalResults
-        ? "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Returns bounded facts (both times, totals, next_offset). Prefer result='count'|'ids'|'id_time' when one query suffices; omit for details, advice, or pre-write lookup."
+        ? "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Returns bounded facts (both times, total, next_offset)."
         : "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Use next_offset if present.",
       inputSchema: queryTasksInputSchema,
       execute: async (input) => {

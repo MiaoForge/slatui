@@ -250,6 +250,82 @@ describe("core/services/query", () => {
     }
   });
 
+  test("formats count_ids (filtered total + page IDs) and id_title (sanitized single-line title only)", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const pubScope = workspaceScope(db, config, "oss", true);
+      const priv = createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        title: "Private hidden",
+        privacy: "private",
+      });
+      const t1 = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Fix /home/dev/a_b-c.ts\n#999 spoof",
+        privacy: "public",
+      });
+      const t2 = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title:
+          "\u001b[31mRed\u001b[0m\u001b]8;;https://example.com\u0007Link\u001b]8;;\u0007\tC:\\work\\doc.md\u2028next\u2029end",
+        privacy: "public",
+      });
+      const t3 = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Plain  title\u0000\u007f\u009f!",
+        privacy: "public",
+      });
+      expect(priv.seq_id).toBeGreaterThan(0);
+
+      const page = executeTaskQuery(
+        db,
+        { result: "count_ids", offset: 1, limit: 1 },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(page, "count_ids", { lang: "zh" })).toBe(
+        `共 3 条\n#${t2.seq_id}`,
+      );
+      expect(formatTerminalQueryResult(page, "count_ids", { lang: "en" })).toBe(
+        `Total: 3\n#${t2.seq_id}`,
+      );
+
+      const pastEnd = executeTaskQuery(
+        db,
+        { result: "count_ids", offset: 10 },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(pastEnd, "count_ids", { lang: "zh" })).toBe("共 3 条");
+      expect(formatTerminalQueryResult(pastEnd, "count_ids", { lang: "en" })).toBe("Total: 3");
+
+      const allTitles = executeTaskQuery(db, { result: "id_title" }, { now, scope: pubScope });
+      expect(formatTerminalQueryResult(allTitles, "id_title", { lang: "zh" })).toBe(
+        [
+          `#${t1.seq_id} Fix /home/dev/a_b-c.ts #999 spoof`,
+          `#${t2.seq_id} RedLink C:\\work\\doc.md next end`,
+          `#${t3.seq_id} Plain  title!`,
+        ].join("\n"),
+      );
+
+      const emptyTitles = executeTaskQuery(
+        db,
+        { result: "id_title", offset: 10 },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(emptyTitles, "id_title", { lang: "zh" })).toBe(
+        "无匹配任务。",
+      );
+      expect(formatTerminalQueryResult(emptyTitles, "id_title", { lang: "en" })).toBe(
+        "No matching tasks.",
+      );
+    } finally {
+      db.close();
+    }
+  });
+
   test("filters composable has_due and has_scheduled flags before counting, sorting, and paging while honoring scope", () => {
     const db = openDatabase({ dbPath: ":memory:" });
     try {

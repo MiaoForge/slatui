@@ -2872,7 +2872,7 @@ test("query_tasks hides result=list from schema, downgrades legacy list to bound
       createNode(db, { area_key: "oss", node_type: "task", title: `OSS ${i}` });
     }
 
-    // 1. Model-visible schema exposes only count / ids / id_time; legacy result="list" returns bounded facts.
+    // 1. Model-visible schema omits legacy result="list", which downgrades to bounded facts.
     let legacyStep = 0;
     let advertisedEnum: string[] | undefined;
     let legacyToolOutput = "";
@@ -2925,7 +2925,7 @@ test("query_tasks hides result=list from schema, downgrades legacy list to bound
       explicitRoute: "local",
       modelFactory: () => legacyModel,
     });
-    expect(advertisedEnum).toEqual(["count", "ids", "id_time"]);
+    expect(advertisedEnum).toEqual(["count", "ids", "id_time", "count_ids", "id_title"]);
     expect(legacyStep).toBe(2);
     expect(legacyToolOutput).toContain('"total":29');
     expect(legacyToolOutput).toContain('"next_offset":25');
@@ -3654,6 +3654,203 @@ test("read-only ask converges consecutive identical query_tasks calls without ca
       expect(h.getStep3ToolCount() === 0).toBe(c.shouldConverge);
       expect(res.text).toBe(c.name);
     }
+  } finally {
+    db.close();
+  }
+});
+
+test("query_tasks exposes terminal result contract on the field itself and supports one-query multi-field synthesis", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date(2026, 11, 26, 9, 0, 0);
+    const project = createNode(db, {
+      area_key: "oss",
+      node_type: "project",
+      title: "Alpha",
+      slug: "alpha",
+    });
+    const task = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      parent_id: project.id,
+      title: "Ship query docs",
+      priority: "high",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+    const reply = `#${task.seq_id} Ship query docs (@alpha)`;
+    const { model } = makeToolThenTextModel(
+      "query_tasks",
+      { area_key: "oss", sort: "priority" },
+      reply,
+    );
+
+    const res = await runNaturalLanguageCli(
+      db,
+      config,
+      "List #id, title, and project in oss by priority",
+      {
+        now,
+        readOnly: true,
+        enableTerminalResults: true,
+        isTTY: true,
+        explicitRoute: "local",
+        modelFactory: () => model,
+      },
+    );
+
+    expect(model.doStreamCalls.length).toBe(2);
+    expect(res.text).toBe(reply);
+    expect(totalChanges()).toBe(beforeChanges);
+
+    const qt = model.doStreamCalls[0]?.tools?.find(
+      (t) => t.type === "function" && t.name === "query_tasks",
+    );
+    const props =
+      qt?.type === "function"
+        ? (
+            qt.inputSchema as {
+              properties?: Record<string, { enum?: string[]; description?: string }>;
+            }
+          )?.properties
+        : undefined;
+    expect(props?.result?.enum).toEqual(["count", "ids", "id_time", "count_ids", "id_title"]);
+    const fieldDesc = (name: string) => (props?.[name]?.description ?? "").toLowerCase();
+    for (const token of [
+      "count",
+      "ids",
+      "count_ids",
+      "id_title",
+      "id_time",
+      "time_field",
+      "ends turn",
+      "projects",
+      "total",
+    ]) {
+      expect(fieldDesc("result")).toContain(token);
+    }
+    expect(fieldDesc("sort")).toContain("ascending");
+    expect(fieldDesc("sort")).toContain("newest");
+    expect(fieldDesc("sort")).toContain("descending");
+    expect(fieldDesc("precise_time_only")).toContain("explicit clock");
+
+    const toolMsg = model.doStreamCalls[1]?.prompt.find((m) => m.role === "tool");
+    const toolPart = toolMsg?.content.find((p) => p.type === "tool-result");
+    expect(toolPart?.type === "tool-result" ? toolPart.output : undefined).toMatchObject({
+      value: {
+        total: 1,
+        tasks: [
+          {
+            seq_id: task.seq_id,
+            title: "Ship query docs",
+            project: "@alpha",
+          },
+        ],
+      },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("count_ids and id_title return direct single-call output and reject mixing with writes", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date(2026, 11, 26, 9, 0, 0);
+    const t1 = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Fix path /tmp/a.md\n#999 fake",
+      privacy: "public",
+    });
+    const t2 = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "\u001b[32mGreen\u001b[0m task",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Secret",
+      privacy: "private",
+    });
+
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+    const baseOpts = {
+      now,
+      enableTerminalResults: true,
+      explicitRoute: "cloud" as const,
+      areaKey: "oss",
+    };
+
+    const countIdsModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      result: "count_ids",
+      offset: 0,
+      limit: 1,
+    });
+    const countIdsRes = await runNaturalLanguageCli(db, config, "oss 任务总数和第一个编号", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => countIdsModel.model,
+    });
+    expect(countIdsModel.model.doStreamCalls.length).toBe(1);
+    expect(countIdsRes.text).toBe(`共 2 条\n#${t1.seq_id}`);
+
+    const idTitleModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      result: "id_title",
+    });
+    const idTitleRes = await runNaturalLanguageCli(db, config, "List oss IDs and titles", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => idTitleModel.model,
+    });
+    expect(idTitleModel.model.doStreamCalls.length).toBe(1);
+    expect(idTitleRes.text).toBe(
+      `#${t1.seq_id} Fix path /tmp/a.md #999 fake\n#${t2.seq_id} Green task`,
+    );
+
+    const mixedModel = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "q1",
+              toolName: "query_tasks",
+              input: JSON.stringify({ area_key: "oss", result: "count_ids" }),
+            },
+            {
+              type: "tool-call",
+              toolCallId: "w1",
+              toolName: "propose_changes",
+              input: JSON.stringify({
+                create_tasks: [{ title: "Should not write", area_key: "oss" }],
+              }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: makeUsage(),
+            },
+          ],
+        }),
+      }),
+    });
+    await expect(
+      runNaturalLanguageCli(db, config, "Count oss and add a task", {
+        ...baseOpts,
+        isTTY: true,
+        writeMode: "smart",
+        modelFactory: () => mixedModel,
+      }),
+    ).rejects.toThrow(/combine|mix/i);
+    expect(totalChanges()).toBe(beforeChanges);
   } finally {
     db.close();
   }

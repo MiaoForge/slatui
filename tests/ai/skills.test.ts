@@ -127,6 +127,8 @@ describe("ai/skills built-in prompt composition", () => {
       ]) {
         for (const key of [
           "id_time",
+          "count_ids",
+          "id_title",
           "exclude_project_ref",
           "time_field",
           "precise_time_only",
@@ -141,6 +143,8 @@ describe("ai/skills built-in prompt composition", () => {
         "count",
         "ids",
         "id_time",
+        "count_ids",
+        "id_title",
         "time_field",
         "precise_time_only",
         "scheduled",
@@ -153,10 +157,15 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
       expect(terminal).not.toMatch(/\blist\b/);
       for (const term of lang === "zh"
-        ? ["优先", "一次", "普通列表", "写前", "仅总数", "前 N"]
-        : ["prefer", "one call", "ordinary lists", "pre-write", "total only", "top N"])
+        ? ["优先", "一次", "普通列表", "写前", "仅总数", "仅编号"]
+        : ["prefer", "one call", "ordinary lists", "pre-write", "total only", "IDs only"])
         expect(terminal).toContain(term);
+      expect(terminal).toMatch(/(?:一次|one call)[^。\n.]*query_tasks[^。\n.]*result/);
+      expect(terminal).not.toMatch(/ids[^。\n.]*(?:前 N|top N)/i);
+      expect(terminal).toMatch(/(?:前 N|top N)[^。\n.]*sort[^。\n.]*limit/i);
       expect(terminal).toMatch(/id_time[^。\n.]*time_field/);
+      expect(terminal).toMatch(/count_ids[^。\n.]*(?:匹配总数和编号|matching total and IDs)/);
+      expect(terminal).toMatch(/id_title[^。\n.]*(?:编号和原始标题|IDs and original titles)/);
       for (const name of ["ask_user", "submit_intake", "propose_changes"])
         expect(terminal).not.toContain(name);
       for (const rule of [
@@ -283,11 +292,12 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
       limit: {},
     },
   });
-  expect(system.includes("id_time")).toBe(terminal);
+  for (const mode of ["id_time", "count_ids", "id_title"])
+    expect(system.includes(mode)).toBe(terminal);
   if (terminal) {
     expect(query.inputSchema).toMatchObject({
       properties: {
-        result: { enum: ["count", "ids", "id_time"] },
+        result: { enum: ["count", "ids", "id_time", "count_ids", "id_title"] },
         time_field: { enum: ["due", "scheduled", "defer"] },
         exclude_project_ref: {},
         start: {},
@@ -305,7 +315,7 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
     expect(system).toContain("exclude_project_ref");
   } else {
     expect(query.inputSchema).not.toHaveProperty("properties.result");
-    expect(query.description).not.toContain("id_time");
+    expect(query.description).not.toMatch(/id_time|count_ids|id_title/);
   }
   if (!write) return;
   const submit = tool("submit_intake");
@@ -417,6 +427,11 @@ for (const lang of ["zh", "en"] as const) {
             /日程用 query_agenda|query_agenda.*for schedules|换算相对日期|Convert relative dates/,
           );
           expect(sys.includes(lang === "zh" ? "仅总数" : "total only")).toBe(enableTerminalResults);
+          for (const clause of lang === "zh"
+            ? ["筛选、排序", "所求字段", "直接结束", "标题加归属"]
+            : ["filters and sorting", "ends the turn", "title plus project"])
+            expect(sys.includes(clause)).toBe(enableTerminalResults);
+          expect(sys).toContain(lang === "zh" ? "未要求的日期" : "unsolicited dates");
           expect(sys.includes("before=true")).toBe(!readOnly);
           if (lang === "en") expect(sys).toContain("date-only placeholders");
           if (!readOnly && !ask) expect(sys).toContain(lang === "zh" ? "本轮不反问" : "Do not ask");

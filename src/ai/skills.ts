@@ -202,15 +202,15 @@ export function queryAccountingRule(
   return [
     terminalResults
       ? zh
-        ? "一次 query_tasks 能完整回答纯查询时优先直接输出 result（count 仅总数、ids 仅编号含排序前 N、id_time 仅编号和指定时间，必配 time_field）。不加前言或其他动作。普通列表、叙述、建议、额外字段、计算、复合问题和写前查证省略 result，先取证。排除项目用 exclude_project_ref。time_field 选截止 due 或日程 scheduled，含 start 不含 before，精确钟点用 precise_time_only 排除日期占位。"
-        : "When one call to query_tasks fully answers a pure query, prefer direct result output (count for total only, ids for IDs only including top N, id_time for IDs and times only with required time_field). No preamble or other actions. For ordinary lists, narrative, advice, extra fields, calculations, compound questions or pre-write checks omit result and gather evidence. Use exclude_project_ref for exclusions. Set time_field to due for deadlines or scheduled for appointments. Include start, exclude before and use precise_time_only for exact clocks."
+        ? "区分筛选、排序与所求字段。一次 query_tasks 恰好答全才优先用 result，直接结束，勿加前言或动作。count 仅总数，ids 仅编号，id_time 仅编号和指定时间，必配 time_field。count_ids 匹配总数和编号，id_title 编号和原始标题。标题加归属等其他组合、普通列表、建议、计算、复合或写前查询省略 result。排除项目用 exclude_project_ref。time_field 截止 due、日程 scheduled，含 start 不含 before，精确钟点用 precise_time_only。"
+        : "Separate filters and sorting from requested fields. When one call to query_tasks exactly fits, prefer result. It ends the turn. No preamble or other actions. count: total only, ids: IDs only, id_time: IDs and specified time only (requires time_field). count_ids: matching total and IDs, id_title: IDs and original titles. For other combinations (title plus project), ordinary lists, advice, math, compound or pre-write queries, omit result. Exclude via exclude_project_ref. time_field: due (deadline), scheduled (appointment). Include start, exclude before. Exact clocks: precise_time_only."
       : "",
     zh
-      ? "日历总览用 query_agenda。时间范围、排他上界、精确钟点、排序或分页用 query_tasks。用 sort 和 limit 取前 N，按全局 rank 原序回答，同日仅日期排在钟点后。日程和截止交集用 has_scheduled 与 has_due 同设 true。"
-      : "Use query_agenda for calendar overviews. Use query_tasks for time ranges, exclusive bounds, exact clocks, sorting or pagination. Use sort and limit for top N. Preserve global rank with date-only placeholders last each day. Set both has_scheduled and has_due true to require both times.",
+      ? "日历总览用 query_agenda。时间范围、排他上界、精确钟点、排序或分页用 query_tasks。前 N 用 sort 和 limit，保留全局 rank 原序，仅日期排在同日精确钟点后。日程与截止交集设 has_scheduled 和 has_due 为 true。"
+      : "Use query_agenda for calendar overviews. Use query_tasks for time ranges, exclusive bounds, exact clocks, sorting or paging. Top N: sort and limit. Keep global rank order. Place date-only placeholders after exact times on the same day. For both times set has_scheduled and has_due true.",
     zh
-      ? "筛选计数用 query_tasks，工作区概况或跨组汇总用 get_workspace_overview。按实际关联区分排除项目与未挂项目（unassigned_by_area）。指定卡直接用 get_task_detail，否则用短字面词检索，缺状态、时间、备注等再查详情。证据足够就回答，不重复确认或重查同页。"
-      : "Use query_tasks for filtered counts. Reserve get_workspace_overview for workspace or cross-group summaries. Use actual links to distinguish project exclusions from unassigned_by_area. Use get_task_detail directly for a specific card. Otherwise search by short literal keywords and fetch only missing status, time or notes. Do not repeat checks or pages.",
+      ? "筛选计数用 query_tasks，工作区概况或跨组汇总用 get_workspace_overview。按关联区分排除与未挂项目（unassigned_by_area）。指定卡直接用 get_task_detail，否则用短字面检索，缺状态、时间、备注等再查详情。证据足够即答全，不重复查，不加未要求的日期或假设。"
+      : "Use query_tasks for filtered counts, get_workspace_overview only for workspace or cross-group summaries. Check links for exclusions vs unassigned_by_area. Use get_task_detail directly for a specific card, else search by short literal terms and fetch missing status, time or notes. Once verified, answer fully with no unsolicited dates or assumptions. Do not repeat queries.",
   ]
     .filter(Boolean)
     .join("\n");
