@@ -12,6 +12,7 @@ import { parseTimeInput } from "./time.ts";
 export type QueryResultMode = "count" | "ids" | "list" | "id_time";
 export type QueryTimeField = "due" | "scheduled" | "defer";
 export type QuerySort = "priority" | "priority_due" | "due" | "scheduled" | "newest";
+export const DEFAULT_QUERY_LIMIT = 25;
 
 export interface TaskQueryInput {
   area_key?: string;
@@ -25,6 +26,8 @@ export interface TaskQueryInput {
   recurrence?: RecurrenceRule;
   has_checklist?: boolean;
   has_open_steps?: boolean;
+  has_due?: boolean;
+  has_scheduled?: boolean;
   unassigned?: boolean;
   unfinished_only?: boolean;
   time_field?: QueryTimeField;
@@ -225,6 +228,12 @@ export function executeTaskQuery(
       ) {
         return false;
       }
+      if (input.has_due !== undefined && input.has_due !== (t.due_at !== null)) {
+        return false;
+      }
+      if (input.has_scheduled !== undefined && input.has_scheduled !== (t.scheduled_at !== null)) {
+        return false;
+      }
       if (input.unassigned !== undefined && input.unassigned !== !t.project_id) return false;
       if (input.unfinished_only && t.status === "done") return false;
       if (timeCol) {
@@ -261,7 +270,9 @@ export function executeTaskQuery(
   const total = rows.length;
   const offset = input.offset ?? 0;
   // Terminal list/ids/id_time return every matching row unless caller explicitly sets limit.
-  const limit = input.limit ?? (input.result && input.result !== "count" ? Math.max(total, 1) : 25);
+  const limit =
+    input.limit ??
+    (input.result && input.result !== "count" ? Math.max(total, 1) : DEFAULT_QUERY_LIMIT);
   const items = rows.slice(offset, offset + limit);
   const next_offset = offset + items.length < total ? offset + items.length : null;
 

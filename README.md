@@ -359,13 +359,17 @@ without a schedule or deadline repeat on completion. Weekdays in notes do not
 trigger reminders. Each command is independent, so include the card number or
 restate the task when following up.
 
-Read-only `slt ask` does not depend on `intake.yaml`. When the model selects a
-single structured `query_tasks` query with `result` set to `count`, `ids`, or
-`id_time` that fully expresses your request, `slt ask` prints deterministic
-exact output instead of relying on model arithmetic. Lists, searches,
-recommendations, intersections, and multi-read steps return bounded structured
-facts for synthesis (legacy `result="list"` downgrades to bounded facts), and
-a turn that requested `result` stays read-only through synthesis.
+Read-only `slt ask` does not depend on `intake.yaml`. Try a specific question
+like “Which cards have both a schedule and a due date? Return only the IDs in
+due order.” Filters apply before counting, sorting, and paging. When the model
+chooses exact output (`count`, `ids`, or `id_time`) for a single query, the app
+prints the ordered result directly. Descriptive answers still involve the model,
+so strict ordering is not guaranteed for arbitrary free text. Older list output
+requests fall back to bounded lookup. Any turn that requests exact or legacy
+list output and moves to synthesis stays read-only. In read-only mode, if two
+consecutive steps each run one identical successful task query and return the
+same data, the next step asks the model to summarize without tools. Normal
+lookups and write paths stay unchanged.
 
 ## Desktop Integration (Arch / Hyprland)
 

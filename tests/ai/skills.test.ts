@@ -143,6 +143,8 @@ describe("ai/skills built-in prompt composition", () => {
         "id_time",
         "time_field",
         "precise_time_only",
+        "scheduled",
+        "due",
         "start",
         "before",
         "exclude_project_ref",
@@ -151,9 +153,10 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
       expect(terminal).not.toMatch(/\blist\b/);
       for (const term of lang === "zh"
-        ? ["默认", "一次", "普通列表", "交集", "写前", "仅总数"]
-        : ["default", "one call", "ordinary lists", "intersections", "pre-write", "total only"])
+        ? ["优先", "一次", "普通列表", "写前", "仅总数", "前 N"]
+        : ["prefer", "one call", "ordinary lists", "pre-write", "total only", "top N"])
         expect(terminal).toContain(term);
+      expect(terminal).toMatch(/id_time[^。\n.]*time_field/);
       for (const name of ["ask_user", "submit_intake", "propose_changes"])
         expect(terminal).not.toContain(name);
       for (const rule of [
@@ -272,6 +275,14 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
     /expected_revision|target_id|target_seq_id|client_id|schema_version/,
   );
   const query = tool("query_tasks");
+  expect(query.inputSchema).toMatchObject({
+    properties: {
+      has_due: { type: "boolean" },
+      has_scheduled: { type: "boolean" },
+      sort: {},
+      limit: {},
+    },
+  });
   expect(system.includes("id_time")).toBe(terminal);
   if (terminal) {
     expect(query.inputSchema).toMatchObject({
@@ -285,7 +296,11 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
         has_open_steps: {},
       },
     });
-    expect(query.description).toContain("precise_time_only");
+    expect(query.inputSchema).toMatchObject({
+      properties: {
+        precise_time_only: { description: expect.stringContaining("date-only placeholders") },
+      },
+    });
     expect(query.description).not.toMatch(/['"`]list['"`]/);
     expect(system).toContain("exclude_project_ref");
   } else {
@@ -380,6 +395,16 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
           expect(sys).toContain(lang === "zh" ? "状态、时间、备注" : "status, time or notes");
           expect(sys).toContain("get_task_detail");
+          expect(sys).toContain(lang === "zh" ? "指定卡直接" : "specific card");
+          expect(sys).toContain(
+            lang === "zh" ? "筛选计数用 query_tasks" : "query_tasks for filtered counts",
+          );
+          expect(sys).toContain(lang === "zh" ? "跨组汇总" : "cross-group summaries");
+          expect(sys).not.toMatch(/汇总用 get_workspace_overview，按|overview for totals/);
+          for (const field of ["rank", "sort", "limit", "has_due", "has_scheduled"])
+            expect(sys).toContain(field);
+          expect(sys).toContain(lang === "zh" ? "短字面" : "short literal");
+          expect(sys).toContain(lang === "zh" ? "不重复" : "Do not repeat");
           expect(sys).toContain(
             lang === "zh" ? "日历总览用 query_agenda" : "query_agenda for calendar overviews",
           );
@@ -406,6 +431,16 @@ for (const lang of ["zh", "en"] as const) {
         for (const tool of model.doStreamCalls[0]?.tools ?? []) {
           if ("description" in tool)
             expect(tool.description ?? "").not.toMatch(/only for explicit edits|仅限修改/);
+          if (tool.name === "query_tasks" && "inputSchema" in tool) {
+            const props = (
+              tool.inputSchema as { properties?: Record<string, { description?: string }> }
+            ).properties;
+            expect(props?.offset?.description).toContain("offset=A-1, limit=B-A+1");
+            expect(props?.before?.description).toContain("exact local datetime");
+            expect(props?.time_field?.description).toContain("start, before");
+            expect(props?.time_field?.description?.includes("id_time")).toBe(enableTerminalResults);
+            expect(Boolean(props?.result)).toBe(enableTerminalResults);
+          }
         }
       } finally {
         db.close();

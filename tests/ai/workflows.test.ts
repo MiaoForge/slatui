@@ -3453,3 +3453,208 @@ test("enableTerminalResults suppresses model preambles on staged writes and rece
     db.close();
   }
 });
+
+function makeQueryLoopModel(
+  inputs: ReadonlyArray<Record<string, unknown>>,
+  opts: { onStep?: (step: number) => void; finalAnswer?: string; maxSteps?: number } = {},
+) {
+  let step = 0;
+  let step3ToolCount = -1;
+  const maxSteps = opts.maxSteps ?? 4;
+  const model = new MockLanguageModelV4({
+    doStream: async (call) => {
+      step += 1;
+      opts.onStep?.(step);
+      const toolsAvailable = (call.tools ?? []).length;
+      if (step === 3) step3ToolCount = toolsAvailable;
+      if (toolsAvailable > 0 && step < maxSteps) {
+        const input = inputs[Math.min(step - 1, inputs.length - 1)] ?? {};
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: `q-${step}`,
+                toolName: "query_tasks",
+                input: JSON.stringify(input),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "sum" },
+            { type: "text-delta", id: "sum", delta: opts.finalAnswer ?? "Done." },
+            { type: "text-end", id: "sum" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: makeUsage(),
+            },
+          ],
+        }),
+      };
+    },
+  });
+  return {
+    model,
+    getStep: () => step,
+    getStep3ToolCount: () => step3ToolCount,
+  };
+}
+
+test("query_tasks returns explicit sort and offset-aware global rank and filters has_due/has_scheduled", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date(2026, 11, 26, 9, 0, 0);
+    const tUrgent = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Urgent both",
+      priority: "urgent",
+      scheduled_at: "2026-12-27T09:00:00.000Z",
+      due_at: "2026-12-28T18:00:00.000Z",
+    });
+    const tHigh = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "High due only",
+      priority: "high",
+      due_at: "2026-12-29T18:00:00.000Z",
+    });
+    const tMed = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Med sched only",
+      priority: "med",
+      scheduled_at: "2026-12-30T09:00:00.000Z",
+    });
+
+    const { buildReadTools } = await import("../../src/ai/tools.ts");
+    const tools = buildReadTools(db, config, now, workspaceScope(db, config, "oss", false), {
+      enableTerminalResults: true,
+    });
+    const exec = tools.query_tasks?.execute as (inp: Record<string, unknown>) => Promise<{
+      sort?: string;
+      total: number;
+      tasks: Array<{ seq_id: number; rank?: number }>;
+    }>;
+
+    const ranked = await exec({ area_key: "oss", sort: "priority", offset: 1, limit: 2 });
+    expect(ranked.sort).toBe("priority");
+    expect(ranked.tasks.map((t) => [t.seq_id, t.rank])).toEqual([
+      [tHigh.seq_id, 2],
+      [tMed.seq_id, 3],
+    ]);
+
+    const unranked = await exec({ area_key: "oss" });
+    expect(unranked.sort).toBeUndefined();
+    expect(unranked.tasks[0]?.rank).toBeUndefined();
+
+    expect(
+      (await exec({ area_key: "oss", has_due: true, has_scheduled: true })).tasks.map(
+        (t) => t.seq_id,
+      ),
+    ).toEqual([tUrgent.seq_id]);
+    expect(
+      (await exec({ area_key: "oss", has_due: true, has_scheduled: false })).tasks.map(
+        (t) => t.seq_id,
+      ),
+    ).toEqual([tHigh.seq_id]);
+    expect(
+      (await exec({ area_key: "oss", has_due: false, has_scheduled: true })).tasks.map(
+        (t) => t.seq_id,
+      ),
+    ).toEqual([tMed.seq_id]);
+  } finally {
+    db.close();
+  }
+});
+
+test("read-only ask converges consecutive identical query_tasks calls without caching or blocking retries/writes", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date(2026, 11, 26, 9, 0, 0);
+    createNode(db, { area_key: "oss", node_type: "task", title: "Task A", priority: "urgent" });
+    createNode(db, { area_key: "oss", node_type: "task", title: "Task B", priority: "high" });
+
+    const cases: Array<{
+      name: string;
+      inputs: [Record<string, unknown>, Record<string, unknown>];
+      readOnly: boolean;
+      mutateOnStep2?: boolean;
+      shouldConverge: boolean;
+    }> = [
+      {
+        name: "identical with default offset/limit and different key order",
+        inputs: [
+          { area_key: "oss", sort: "priority" },
+          { sort: "priority", offset: 0, limit: 25, include_deferred: false, area_key: "oss" },
+        ],
+        readOnly: true,
+        shouldConverge: true,
+      },
+      {
+        name: "different page offset",
+        inputs: [
+          { area_key: "oss", offset: 0 },
+          { area_key: "oss", offset: 1 },
+        ],
+        readOnly: true,
+        shouldConverge: false,
+      },
+      {
+        name: "concurrent DB mutation changes returned facts",
+        inputs: [{ area_key: "oss" }, { area_key: "oss" }],
+        readOnly: true,
+        mutateOnStep2: true,
+        shouldConverge: false,
+      },
+      {
+        name: "writable pre-check turn",
+        inputs: [{ area_key: "oss" }, { area_key: "oss" }],
+        readOnly: false,
+        shouldConverge: false,
+      },
+      {
+        name: "error retry",
+        inputs: [{ project_ref: "@missing" }, { project_ref: "@missing" }],
+        readOnly: true,
+        shouldConverge: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const h = makeQueryLoopModel(c.inputs, {
+        onStep: (step) => {
+          if (c.mutateOnStep2 && step === 2) {
+            createNode(db, { area_key: "oss", node_type: "task", title: "Concurrent task" });
+          }
+        },
+        finalAnswer: c.name,
+      });
+      const res = await runNaturalLanguageCli(db, config, c.name, {
+        now,
+        readOnly: c.readOnly,
+        isTTY: true,
+        explicitRoute: "local",
+        modelFactory: () => h.model,
+      });
+      // Converged read-only duplicates stop at 3 total calls (tools stripped on step 3); all others keep tools and run to step 4.
+      expect(h.getStep()).toBe(c.shouldConverge ? 3 : 4);
+      expect(h.getStep3ToolCount() === 0).toBe(c.shouldConverge);
+      expect(res.text).toBe(c.name);
+    }
+  } finally {
+    db.close();
+  }
+});

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { APICallError, type ModelMessage, stepCountIs, streamText } from "ai";
 import { loadIntakeSpec } from "../config/intake.ts";
 import { type CliWriteMode, getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
@@ -17,6 +18,7 @@ import {
   resolveProjectRef,
 } from "../core/repos/nodes.ts";
 import { DecomposeDraftModelSchema } from "../core/schemas/draft.ts";
+import { DEFAULT_QUERY_LIMIT } from "../core/services/query.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
 import {
@@ -68,6 +70,54 @@ import {
   type StagedWritePlan,
   saveStagedPlanToInbox,
 } from "./tools.ts";
+
+function normalizeQueryTasksInput(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return input;
+  }
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (value !== undefined) normalized[key] = value;
+  }
+  if (normalized.offset === undefined) normalized.offset = 0;
+  if (normalized.include_deferred === undefined) normalized.include_deferred = false;
+  if (normalized.limit === undefined && (!normalized.result || normalized.result === "list")) {
+    normalized.limit = DEFAULT_QUERY_LIMIT;
+  }
+  return normalized;
+}
+
+function isConsecutiveDuplicateQuery(
+  steps: ReadonlyArray<{
+    toolCalls: ReadonlyArray<{ toolName: string; input?: unknown }>;
+    toolResults: ReadonlyArray<{ toolName: string; input?: unknown; output?: unknown }>;
+  }>,
+): boolean {
+  if (steps.length < 2) return false;
+  const prev = steps[steps.length - 2];
+  const curr = steps[steps.length - 1];
+  if (!prev || !curr) return false;
+  if (
+    prev.toolCalls.length !== 1 ||
+    curr.toolCalls.length !== 1 ||
+    prev.toolResults.length !== 1 ||
+    curr.toolResults.length !== 1
+  ) {
+    return false;
+  }
+  const pr = prev.toolResults[0];
+  const cr = curr.toolResults[0];
+  if (!pr || !cr || pr.toolName !== "query_tasks" || cr.toolName !== "query_tasks") {
+    return false;
+  }
+  const isErrorOutput = (out: unknown) =>
+    !out || typeof out !== "object" || (out as { status?: unknown }).status === "error";
+  if (isErrorOutput(pr.output) || isErrorOutput(cr.output)) return false;
+  return (
+    isDeepStrictEqual(normalizeQueryTasksInput(pr.input), normalizeQueryTasksInput(cr.input)) &&
+    isDeepStrictEqual(pr.output, cr.output)
+  );
+}
 
 export interface CommonAiWorkflowOptions {
   areaKey?: string;
@@ -428,7 +478,8 @@ export async function runNaturalLanguageCli(
       prepareStep: ({ stepNumber, steps, messages: stepMessages }) => {
         if (
           stepNumber >= config.ai.max_tool_steps ||
-          steps.reduce((n, step) => n + step.toolCalls.length, 0) >= 12
+          steps.reduce((n, step) => n + step.toolCalls.length, 0) >= 12 ||
+          (options.readOnly && isConsecutiveDuplicateQuery(steps))
         ) {
           return {
             activeTools: [],

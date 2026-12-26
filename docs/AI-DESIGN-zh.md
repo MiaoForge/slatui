@@ -210,7 +210,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | 工具名 | 职责 | 关键入参 |
 | :--- | :--- | :--- |
 | `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
-| `query_tasks` | 基于 `src/core/services/query.ts` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `kind?`, `include_deferred?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
+| `query_tasks` | 基于 `src/core/services/query.ts` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
@@ -220,9 +220,10 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
 
 - `result` 仅在具备终端结果能力的入口（CLI 与 TUI 问答，`enableTerminalResults: true`）
-  开放。模型可见 schema 仅宣传 `count`、`ids`、`id_time` 三种精确投影（仅在单一查询可完整
-  回答时使用）；列表、搜索、推荐、交集、详情与写前查证一律返回有界结构化事实（含卡号、
-  标题、项目、状态、两种时间、`total`、`next_offset`）。
+  开放。模型可见 schema 仅宣传 `count`、`ids`、`id_time` 三种精确投影，只要单一查询能完整
+  回答数量、编号或编号加时间（含单查 `has_due` 与 `has_scheduled` 交集）即可直出。多字段
+  详情、推荐、后续查证与写前核查返回有界结构化事实（含卡号、标题、项目、状态、两种时间、
+  `total`、`next_offset`）。
 - 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
   不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
   程序内部调用。
@@ -235,6 +236,20 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   `today` / `tomorrow` / `tmr` 按本地 `00:00:00.000` 解析，绝不使用 `23:59:59` 作为日界下界。
   `precise_time_only` 仅保留含明确钟点的任务；日期占位哨兵（`23:59:59.000`）在同日排序中
   置于明确钟点之后，展示时不显示伪钟点。
+- **过滤、排序与 `rank`**：所有过滤（含可组合的 `has_due` / `has_scheduled` 布尔存在筛选与
+  `scope.node` 隐私过滤）均在计数、排序与分页之前执行。显式传入 `sort` 时返回顶层 `sort`
+  及逐项 1 起始全局 `rank`（含 `offset`），未传 `sort` 时不附加额外字段。第 A 到 B 名
+  （含首尾）使用 `offset=A-1`、`limit=B-A+1`。使用 `start`、`before`、`precise_time_only`
+  或 `result: "id_time"` 时必传 `time_field`；涉及钟点上界时 `before` 须传精确本地日期时间
+  （左闭右开），禁止取全天后口算。精确时间边界、数量与编号请用 `query_tasks`，`query_agenda`
+  仅用于今日及未来 N 天的日历总览。未启用终态能力的内部入口不宣传 `result` 或 `id_time`。
+  不承诺模型自由文本回答绝对按序。
+- **只读连续重复查询收敛**：仅在 `options.readOnly` 下，若连续两步均为单个成功的
+  `query_tasks` 读取、使用 `node:util` 的 `isDeepStrictEqual`（复用 `DEFAULT_QUERY_LIMIT`
+  补齐默认分页与省略 `undefined` 键）比对有效入参和实际返回事实均一致，则复用既有无工具
+  总结步骤（`activeTools: []`、`toolChoice: "none"`）提前收束，不缓存旧结果。不同页或条件、
+  返回事实已因并发更新而改变、错误重试、多工具/非 `query_tasks` 步骤及可写查证均不提前
+  收束。
 - `count` 在完整授权与隐私过滤后统计总数；未传 `limit` 时，单步终态 `ids` / `id_time`
   返回全部匹配行，空集合输出本地化说明。`query_agenda` 同样采用本地自然日边界，避免 DST
   按 24 小时偏移及漏掉末日傍晚。

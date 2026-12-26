@@ -249,4 +249,104 @@ describe("core/services/query", () => {
       db.close();
     }
   });
+
+  test("filters composable has_due and has_scheduled flags before counting, sorting, and paging while honoring scope", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const pubScope = workspaceScope(db, config, "oss", true);
+
+      const both = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Both times",
+        privacy: "public",
+        scheduled_at: "2026-12-27T09:00:00.000Z",
+        due_at: "2026-12-28T18:00:00.000Z",
+      });
+      const dueOnly = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Due only",
+        privacy: "public",
+        due_at: "2026-12-29T18:00:00.000Z",
+      });
+      const schedOnly = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Sched only",
+        privacy: "public",
+        scheduled_at: "2026-12-30T09:00:00.000Z",
+      });
+      const neither = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "No times",
+        privacy: "public",
+      });
+      // Private task with both times must stay excluded under cloud scope.
+      createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Private both",
+        privacy: "private",
+        scheduled_at: "2026-12-27T09:00:00.000Z",
+        due_at: "2026-12-28T18:00:00.000Z",
+      });
+
+      const run = (has_due?: boolean, has_scheduled?: boolean) =>
+        executeTaskQuery(
+          db,
+          { has_due, has_scheduled, sort: "newest" },
+          { now, areaKey: "oss", scope: pubScope },
+        );
+
+      expect(run(true, true).items.map((t) => t.seq_id)).toEqual([both.seq_id]);
+      expect(run(true, false).items.map((t) => t.seq_id)).toEqual([dueOnly.seq_id]);
+      expect(run(false, true).items.map((t) => t.seq_id)).toEqual([schedOnly.seq_id]);
+      expect(run(false, false).items.map((t) => t.seq_id)).toEqual([neither.seq_id]);
+      expect(run(true, undefined).total).toBe(2);
+      expect(run(undefined, true).total).toBe(2);
+      const pagedDue = executeTaskQuery(
+        db,
+        { has_due: true, sort: "newest", offset: 1, limit: 1 },
+        { now, areaKey: "oss", scope: pubScope },
+      );
+      expect(pagedDue.total).toBe(2);
+      expect(pagedDue.items.map((t) => t.seq_id)).toEqual([both.seq_id]);
+      expect(pagedDue.next_offset).toBeNull();
+
+      // Out-of-range offset returns empty slice with accurate total and null next_offset.
+      const pastEnd = executeTaskQuery(
+        db,
+        { has_due: true, sort: "newest", offset: 10, limit: 2 },
+        { now, areaKey: "oss", scope: pubScope },
+      );
+      expect(pastEnd.total).toBe(2);
+      expect(pastEnd.items).toEqual([]);
+      expect(pastEnd.next_offset).toBeNull();
+
+      // Middle rank window (ranks 2..3 via offset=1, limit=2) and exclusive clock upper bound.
+      const midWindow = executeTaskQuery(
+        db,
+        { sort: "scheduled", offset: 1, limit: 2 },
+        { now, areaKey: "oss", scope: pubScope },
+      );
+      expect(midWindow.offset).toBe(1);
+      expect(midWindow.items.map((t) => t.seq_id)).toEqual([schedOnly.seq_id, dueOnly.seq_id]);
+      expect(midWindow.next_offset).toBe(3);
+
+      const exactBefore = executeTaskQuery(
+        db,
+        {
+          time_field: "scheduled",
+          start: "2026-12-27T00:00:00.000Z",
+          before: "2026-12-30T09:00:00.000Z",
+        },
+        { now, areaKey: "oss", scope: pubScope },
+      );
+      expect(exactBefore.items.map((t) => t.seq_id)).toEqual([both.seq_id]);
+    } finally {
+      db.close();
+    }
+  });
 });

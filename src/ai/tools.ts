@@ -25,6 +25,7 @@ import {
   StrictDraftChecklistItemSchema,
 } from "../core/schemas/draft.ts";
 import {
+  DEFAULT_QUERY_LIMIT,
   executeTaskQuery,
   formatTerminalQueryResult,
   type QueryResultMode,
@@ -815,7 +816,10 @@ export function buildReadTools(
   const queryTasksBaseShape = {
     area_key: z.string().optional(),
     project_ref: z.string().optional(),
-    exclude_project_ref: z.string().optional(),
+    exclude_project_ref: z
+      .string()
+      .optional()
+      .describe("Exclude one project. Keeps other projects and unassigned."),
     status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
     kind: z.string().optional(),
     include_deferred: z.boolean().optional(),
@@ -827,17 +831,39 @@ export function buildReadTools(
     recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
     has_checklist: z.boolean().optional(),
     has_open_steps: z.boolean().optional(),
+    has_due: z.boolean().optional(),
+    has_scheduled: z.boolean().optional(),
     unassigned: z.boolean().optional(),
     unfinished_only: z.boolean().optional(),
-    time_field: z.enum(["due", "scheduled", "defer"]).optional(),
-    start: z.string().optional(),
-    before: z.string().optional(),
-    precise_time_only: z.boolean().optional(),
+    time_field: z
+      .enum(["due", "scheduled", "defer"])
+      .optional()
+      .describe(
+        enableTerminalResults
+          ? "Required with start, before, precise_time_only, or id_time."
+          : "Required with start, before, or precise_time_only.",
+      ),
+    start: z.string().optional().describe("Inclusive bound (YYYY-MM-DD, local datetime, ISO8601)."),
+    before: z
+      .string()
+      .optional()
+      .describe("Exclusive upper bound. Use exact local datetime for clocks."),
+    precise_time_only: z.boolean().optional().describe("Excludes date-only placeholders."),
     sort: z
       .enum(["priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
-      .describe("Ascending time or highest priority first. Ties break by card number."),
-    ...pageOptions,
+      .describe(
+        "Time ascending or highest priority first. Returns sort and rank. Ties break by #seq_id ascending. Date-only sorts after clocks within each day.",
+      ),
+    // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
+    offset: pageOptions.offset.describe(
+      "Skip this many rows. For 1-based ranks A..B use offset=A-1, limit=B-A+1.",
+    ),
+    limit: pageOptions.limit.describe(
+      enableTerminalResults
+        ? "Max rows after offset. Omit for all matching IDs/times."
+        : "Max rows after offset (default 25, max 50).",
+    ),
   };
   const publicQueryTasksSchema = z
     .object({
@@ -918,8 +944,8 @@ export function buildReadTools(
 
     query_tasks: tool({
       description: enableTerminalResults
-        ? "Find tasks by filters or a short literal keyword. Supports project_ref, exclude_project_ref (keeps other projects & unassigned), unassigned, has_open_steps, time_field ('due'|'scheduled'|'defer') with inclusive start and exclusive before (YYYY-MM-DD, local datetime, or ISO8601), precise_time_only (excludes date-only placeholders), global sort (ties by #seq_id ascending; date-only sorts after explicit clocks within the same day), and limit/offset. Returns bounded structured task facts (both scheduled_at and due_at, totals, next_offset). Set result ('count'|'ids'|'id_time') only when one single query completely answers the request directly; omit result for lists, searches, recommendations, intersections, detail checks, or pre-write lookup."
-        : "Find tasks by filters or a short literal keyword in titles, notes, checklists and references. Results include schedules, recurrence, blockers and checklist progress. Limit applies after filtering and sorting. Use next_offset if present.",
+        ? "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Returns bounded facts (both times, totals, next_offset). Prefer result='count'|'ids'|'id_time' when one query suffices; omit for details, advice, or pre-write lookup."
+        : "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Use next_offset if present.",
       inputSchema: queryTasksInputSchema,
       execute: async (input) => {
         markRead("query_tasks");
@@ -962,18 +988,20 @@ export function buildReadTools(
         }
 
         // Always return bounded structured facts so degraded multi-read steps can synthesize safely.
-        const pageLimit = Math.min(input.limit ?? 25, 50);
+        const pageLimit = Math.min(input.limit ?? DEFAULT_QUERY_LIMIT, 50);
         const boundedItems = queryRes.items.slice(0, pageLimit);
         const boundedNextOffset =
           queryRes.offset + boundedItems.length < queryRes.total
             ? queryRes.offset + boundedItems.length
             : null;
         return {
+          ...(input.sort ? { sort: input.sort } : {}),
           ...(resultMode ? { result_mode: resultMode } : {}),
           total: queryRes.total,
           offset: queryRes.offset,
           next_offset: boundedNextOffset,
-          tasks: boundedItems.map((item) => ({
+          tasks: boundedItems.map((item, idx) => ({
+            ...(input.sort ? { rank: queryRes.offset + idx + 1 } : {}),
             seq_id: item.seq_id,
             title: item.title,
             area_key: item.area_key,
@@ -1170,7 +1198,7 @@ export function buildReadTools(
 
     query_agenda: tool({
       description:
-        "Query scheduled items, due tasks, and future deferred items across today and the next N local calendar days (half-open [today 00:00, day N+1 00:00)); excludes prior days and past deferred items.",
+        "Query scheduled items, due tasks, and future deferred items across today and the next N local calendar days (half-open [today 00:00, day N+1 00:00)); excludes prior days and past deferred items. For exact time bounds, counts, IDs, or precise clocks use query_tasks.",
       inputSchema: z.object({
         days: z.number().int().min(1).max(60).optional(),
         event_type: z.enum(["scheduled", "due", "defer"]).optional(),
