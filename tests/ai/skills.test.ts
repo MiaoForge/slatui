@@ -119,6 +119,7 @@ describe("ai/skills built-in prompt composition", () => {
         expect(prompt).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
         expect(prompt).toContain(lang === "zh" ? "权限" : "permissions");
         expect(prompt).toContain('priority="high"');
+        expect(prompt).toContain("sort=due");
         expect(prompt).toContain("priority_due");
       }
       for (const rule of [
@@ -132,6 +133,7 @@ describe("ai/skills built-in prompt composition", () => {
           "exclude_project_ref",
           "time_field",
           "precise_time_only",
+          "next_hours",
           "result",
         ])
           expect(rule).not.toContain(key);
@@ -163,6 +165,9 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toMatch(/(?:一次|one call)[^。\n.]*query_tasks[^。\n.]*result/);
       expect(terminal).not.toMatch(/ids[^。\n.]*(?:前 N|top N)/i);
       expect(terminal).toMatch(/(?:前 N|top N)[^。\n.]*sort[^。\n.]*limit/i);
+      expect(terminal).toMatch(/next_hours[^。\n.]*time_field/);
+      expect(terminal).toMatch(/start\/before[^。\n.]*now/);
+      expect(terminal).toContain(lang === "zh" ? "中间步骤" : "intermediate steps");
       expect(terminal).toMatch(/id_time[^。\n.]*time_field/);
       expect(terminal).toMatch(/count_ids[^。\n.]*(?:匹配总数和编号|matching total and IDs)/);
       expect(terminal).toMatch(/id_title[^。\n.]*(?:编号和原始标题|IDs and original titles)/);
@@ -286,6 +291,8 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
   const query = tool("query_tasks");
   expect(query.inputSchema).toMatchObject({
     properties: {
+      next_hours: { type: "integer" },
+      exclude_status: { enum: ["backlog", "in_progress", "waiting", "done"] },
       has_due: { type: "boolean" },
       has_scheduled: { type: "boolean" },
       sort: {},
@@ -423,6 +430,11 @@ for (const lang of ["zh", "en"] as const) {
           );
           expect(sys).toContain(lang === "zh" ? "排他上界" : "exclusive bounds");
           expect(sys.includes("precise_time_only")).toBe(enableTerminalResults);
+          expect(sys.includes("next_hours")).toBe(enableTerminalResults);
+          expect(sys).toContain("exclude_status");
+          expect(sys).toContain("unfinished_only=true");
+          expect(sys).toContain(lang === "zh" ? "工作区语言" : "workspace language");
+          expect(sys).toContain(lang === "zh" ? "筛选条件" : "filters as search");
           expect(sys).not.toMatch(
             /日程用 query_agenda|query_agenda.*for schedules|换算相对日期|Convert relative dates/,
           );

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { stripVTControlCharacters } from "node:util";
-import { listBoardTasks, resolveProjectRef } from "../repos/nodes.ts";
+import { type ListBoardTasksOptions, listBoardTasks, resolveProjectRef } from "../repos/nodes.ts";
 import type {
   BoardTaskItem,
   NodePriority,
@@ -15,11 +15,14 @@ export type QueryTimeField = "due" | "scheduled" | "defer";
 export type QuerySort = "priority" | "priority_due" | "due" | "scheduled" | "newest";
 export const DEFAULT_QUERY_LIMIT = 25;
 
+const HOUR_MS = 3_600_000;
+
 export interface TaskQueryInput {
   area_key?: string;
   project_ref?: string;
   exclude_project_ref?: string;
   status?: NodeStatus;
+  exclude_status?: NodeStatus;
   kind?: string;
   include_deferred?: boolean;
   search?: string;
@@ -34,11 +37,52 @@ export interface TaskQueryInput {
   time_field?: QueryTimeField;
   start?: string;
   before?: string;
+  next_hours?: number;
   precise_time_only?: boolean;
   sort?: QuerySort;
   offset?: number;
   limit?: number;
   result?: QueryResultMode;
+}
+
+export interface CompiledTimeWindow {
+  field: QueryTimeField;
+  column: "due_at" | "scheduled_at" | "defer_until";
+  startMs: number | null;
+  beforeMs: number | null;
+  preciseOnly: boolean;
+}
+
+export interface TaskQueryPlan {
+  nowIso: string;
+  boardOptions: Pick<
+    ListBoardTasksOptions,
+    "areaKey" | "scopeNodeId" | "status" | "kind" | "includeDeferred" | "search"
+  >;
+  excludedProjectId?: string;
+  excludedStatus?: NodeStatus;
+  filters: Pick<
+    TaskQueryInput,
+    | "priority"
+    | "recurrence"
+    | "has_checklist"
+    | "has_open_steps"
+    | "has_due"
+    | "has_scheduled"
+    | "unassigned"
+    | "unfinished_only"
+  >;
+  timeWindow: CompiledTimeWindow | null;
+  sort: QuerySort | null;
+  offset: number;
+  /** `null` returns all matching rows from `offset` (terminal modes except `count`). */
+  limit: number | null;
+}
+
+export interface TaskQueryOptions {
+  now: Date;
+  areaKey?: string;
+  scope: { node(node: NodeRecord | null): boolean };
 }
 
 export interface TaskQueryResult {
@@ -102,6 +146,9 @@ export function parseQueryBound(raw: string, now: Date, fieldLabel: "start" | "b
   if (!trimmed) {
     throw new Error(`Invalid ${fieldLabel} bound: cannot be empty.`);
   }
+  if (trimmed.toLowerCase() === "now") {
+    return now.getTime();
+  }
   if (RELATIVE_DAY_RE.test(trimmed)) {
     const offsetDays = /^today$/i.test(trimmed) ? 0 : 1;
     return new Date(
@@ -145,15 +192,20 @@ function compareTimestamps(a: string | null, b: string | null): number {
   return Date.parse(a) - Date.parse(b);
 }
 
-export function executeTaskQuery(
+/**
+ * Compiles and validates flat task query input into a single execution plan before scanning rows.
+ * Rejects missing dimensions, invalid bounds/durations/paging, and direct filter contradictions.
+ */
+export function compileTaskQueryPlan(
   db: Database,
   input: TaskQueryInput,
-  opts: {
-    now: Date;
-    areaKey?: string;
-    scope: { node(node: NodeRecord | null): boolean };
-  },
-): TaskQueryResult {
+  opts: TaskQueryOptions,
+): TaskQueryPlan {
+  const nowMs = opts.now.getTime();
+  if (Number.isNaN(nowMs)) {
+    throw new Error("Invalid reference timestamp for task query.");
+  }
+
   let scopeNodeId: string | undefined;
   if (input.project_ref?.trim()) {
     const proj = resolveProjectRef(db, input.project_ref.trim());
@@ -180,76 +232,182 @@ export function executeTaskQuery(
       "Conflicting filters: project_ref and exclude_project_ref match the same project.",
     );
   }
+  if (input.status && input.exclude_status && input.status === input.exclude_status) {
+    throw new Error(
+      `Conflicting filters: status and exclude_status cannot both be "${input.status}".`,
+    );
+  }
+  if (input.status === "done" && input.unfinished_only === true) {
+    throw new Error(
+      'Conflicting filters: status="done" cannot be combined with unfinished_only=true.',
+    );
+  }
+  if (input.has_checklist === false && input.has_open_steps === true) {
+    throw new Error(
+      "Conflicting filters: has_checklist=false cannot be combined with has_open_steps=true.",
+    );
+  }
 
   const timeField = input.time_field ?? null;
   if (
     !timeField &&
     (input.start !== undefined ||
       input.before !== undefined ||
+      input.next_hours !== undefined ||
       input.precise_time_only !== undefined)
   ) {
-    throw new Error("time_field is required when using start, before, or precise_time_only.");
+    throw new Error(
+      "time_field is required when using start, before, next_hours, or precise_time_only.",
+    );
   }
   if (input.result === "id_time" && !timeField) {
     throw new Error('time_field is required when result="id_time".');
   }
-
-  const startMs =
-    input.start !== undefined ? parseQueryBound(input.start, opts.now, "start") : null;
-  const beforeMs =
-    input.before !== undefined ? parseQueryBound(input.before, opts.now, "before") : null;
-  if (startMs !== null && beforeMs !== null && startMs >= beforeMs) {
+  if (timeField === "due" && input.has_due === false) {
+    throw new Error('Conflicting filters: time_field="due" cannot be combined with has_due=false.');
+  }
+  if (timeField === "scheduled" && input.has_scheduled === false) {
     throw new Error(
-      `Invalid half-open time range: start ("${input.start}") must be earlier than before ("${input.before}").`,
+      'Conflicting filters: time_field="scheduled" cannot be combined with has_scheduled=false.',
     );
   }
 
-  const timeCol = timeField ? TIME_COLUMN[timeField] : null;
-  const rows = listBoardTasks(db, {
-    areaKey: opts.areaKey,
-    scopeNodeId,
-    status: input.status,
-    kind: input.kind,
-    includeDeferred: input.include_deferred ?? false,
+  let timeWindow: CompiledTimeWindow | null = null;
+  if (timeField) {
+    let startMs: number | null = null;
+    let beforeMs: number | null = null;
+    if (input.next_hours !== undefined) {
+      if (input.start !== undefined || input.before !== undefined) {
+        throw new Error("Conflicting filters: next_hours cannot be combined with start or before.");
+      }
+      if (
+        typeof input.next_hours !== "number" ||
+        !Number.isSafeInteger(input.next_hours) ||
+        input.next_hours <= 0
+      ) {
+        throw new Error("Invalid next_hours: must be a positive safe integer.");
+      }
+      const durationMs = input.next_hours * HOUR_MS;
+      const endMs = nowMs + durationMs;
+      if (
+        !Number.isSafeInteger(durationMs) ||
+        !Number.isFinite(endMs) ||
+        Number.isNaN(new Date(endMs).getTime())
+      ) {
+        throw new Error(`Invalid next_hours: ${input.next_hours} overflows valid date range.`);
+      }
+      startMs = nowMs;
+      beforeMs = endMs;
+    } else {
+      startMs = input.start !== undefined ? parseQueryBound(input.start, opts.now, "start") : null;
+      beforeMs =
+        input.before !== undefined ? parseQueryBound(input.before, opts.now, "before") : null;
+      if (startMs !== null && beforeMs !== null && startMs >= beforeMs) {
+        throw new Error(
+          `Invalid half-open time range: start ("${input.start}") must be earlier than before ("${input.before}").`,
+        );
+      }
+    }
+    timeWindow = {
+      field: timeField,
+      column: TIME_COLUMN[timeField],
+      startMs,
+      beforeMs,
+      preciseOnly: input.precise_time_only ?? false,
+    };
+  }
+
+  const offset = input.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error("Invalid offset: must be a non-negative safe integer.");
+  }
+  if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0)) {
+    throw new Error("Invalid limit: must be a positive safe integer.");
+  }
+  const result = input.result ?? null;
+  // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
+  const limit = input.limit ?? (result && result !== "count" ? null : DEFAULT_QUERY_LIMIT);
+
+  return {
     nowIso: opts.now.toISOString(),
-    search: input.search,
+    boardOptions: {
+      areaKey: opts.areaKey,
+      scopeNodeId,
+      status: input.status,
+      kind: input.kind,
+      includeDeferred: input.include_deferred ?? false,
+      search: input.search,
+    },
+    excludedProjectId,
+    excludedStatus: input.exclude_status,
+    filters: {
+      priority: input.priority,
+      recurrence: input.recurrence,
+      has_checklist: input.has_checklist,
+      has_open_steps: input.has_open_steps,
+      has_due: input.has_due,
+      has_scheduled: input.has_scheduled,
+      unassigned: input.unassigned,
+      unfinished_only: input.unfinished_only ?? false,
+    },
+    timeWindow,
+    sort: input.sort ?? null,
+    offset,
+    limit,
+  };
+}
+
+function runTaskQueryPlan(
+  db: Database,
+  plan: TaskQueryPlan,
+  scope: TaskQueryOptions["scope"],
+): TaskQueryResult {
+  const { filters } = plan;
+  const rows = listBoardTasks(db, {
+    ...plan.boardOptions,
+    nowIso: plan.nowIso,
     searchChecklist: true,
   })
-    .filter(opts.scope.node)
+    .filter(scope.node)
     .filter((t) => {
-      if (excludedProjectId && t.project_id === excludedProjectId) return false;
-      if (input.priority && input.priority !== t.priority) return false;
-      if (input.recurrence && t.recurrence !== input.recurrence) return false;
-      if (input.has_checklist !== undefined && input.has_checklist !== t.checklist_total > 0) {
+      if (plan.excludedProjectId && t.project_id === plan.excludedProjectId) return false;
+      if (plan.excludedStatus && t.status === plan.excludedStatus) return false;
+      if (filters.priority && filters.priority !== t.priority) return false;
+      if (filters.recurrence && t.recurrence !== filters.recurrence) return false;
+      if (filters.has_checklist !== undefined && filters.has_checklist !== t.checklist_total > 0) {
         return false;
       }
       if (
-        input.has_open_steps !== undefined &&
-        input.has_open_steps !== t.checklist_total > t.checklist_done
+        filters.has_open_steps !== undefined &&
+        filters.has_open_steps !== t.checklist_total > t.checklist_done
       ) {
         return false;
       }
-      if (input.has_due !== undefined && input.has_due !== (t.due_at !== null)) {
+      if (filters.has_due !== undefined && filters.has_due !== (t.due_at !== null)) {
         return false;
       }
-      if (input.has_scheduled !== undefined && input.has_scheduled !== (t.scheduled_at !== null)) {
+      if (
+        filters.has_scheduled !== undefined &&
+        filters.has_scheduled !== (t.scheduled_at !== null)
+      ) {
         return false;
       }
-      if (input.unassigned !== undefined && input.unassigned !== !t.project_id) return false;
-      if (input.unfinished_only && t.status === "done") return false;
-      if (timeCol) {
-        const value = t[timeCol];
+      if (filters.unassigned !== undefined && filters.unassigned !== !t.project_id) return false;
+      if (filters.unfinished_only && t.status === "done") return false;
+      if (plan.timeWindow) {
+        const { column, startMs, beforeMs, preciseOnly } = plan.timeWindow;
+        const value = t[column];
         if (!value) return false;
         const ms = Date.parse(value);
         if (Number.isNaN(ms)) return false;
         if (startMs !== null && ms < startMs) return false;
         if (beforeMs !== null && ms >= beforeMs) return false;
-        if (input.precise_time_only && isDateOnlySentinel(value)) return false;
+        if (preciseOnly && isDateOnlySentinel(value)) return false;
       }
       return true;
     });
 
-  const sort = input.sort;
+  const sort = plan.sort;
   if (sort) {
     rows.sort((a, b) => {
       if (sort === "newest") return b.seq_id - a.seq_id;
@@ -269,15 +427,28 @@ export function executeTaskQuery(
   }
 
   const total = rows.length;
-  const offset = input.offset ?? 0;
-  // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
-  const limit =
-    input.limit ??
-    (input.result && input.result !== "count" ? Math.max(total, 1) : DEFAULT_QUERY_LIMIT);
-  const items = rows.slice(offset, offset + limit);
-  const next_offset = offset + items.length < total ? offset + items.length : null;
+  const items =
+    plan.limit === null
+      ? rows.slice(plan.offset)
+      : rows.slice(plan.offset, plan.offset + plan.limit);
+  const next_offset = plan.offset + items.length < total ? plan.offset + items.length : null;
 
-  return { total, offset, next_offset, items, time_field: timeField };
+  return {
+    total,
+    offset: plan.offset,
+    next_offset,
+    items,
+    time_field: plan.timeWindow?.field ?? null,
+  };
+}
+
+export function executeTaskQuery(
+  db: Database,
+  input: TaskQueryInput,
+  opts: TaskQueryOptions,
+): TaskQueryResult {
+  const plan = compileTaskQueryPlan(db, input, opts);
+  return runTaskQueryPlan(db, plan, opts.scope);
 }
 
 export interface FormatTerminalQueryOptions {

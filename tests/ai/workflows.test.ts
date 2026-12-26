@@ -3855,3 +3855,108 @@ test("count_ids and id_title return direct single-call output and reject mixing 
     db.close();
   }
 });
+
+test("query_tasks self-corrects semantic plan errors and supports next_hours and exclude_status via SDK", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-31T10:00:00.000Z");
+    const dueSoon = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Due soon",
+      due_at: "2027-01-01T09:59:59.000Z",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Waiting public",
+      status: "waiting",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Done public",
+      status: "done",
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Private due soon",
+      due_at: "2027-01-01T08:00:00.000Z",
+      privacy: "private",
+    });
+
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    let step = 0;
+    const correctModel = new MockLanguageModelV4({
+      doStream: async () => {
+        step += 1;
+        const input =
+          step === 1
+            ? { area_key: "oss", time_field: "due", has_due: false, result: "count" }
+            : {
+                area_key: "oss",
+                exclude_status: "waiting",
+                unfinished_only: true,
+                result: "count",
+              };
+        return stageToolStream(input, `q-${step}`, "query_tasks");
+      },
+    });
+    const corrected = await runNaturalLanguageCli(
+      db,
+      config,
+      "Remaining unfinished oss tasks excluding waiting",
+      {
+        now,
+        readOnly: true,
+        enableTerminalResults: true,
+        explicitRoute: "cloud",
+        areaKey: "oss",
+        modelFactory: () => correctModel,
+      },
+    );
+    expect(step).toBe(2);
+    expect(corrected.text).toBe("1");
+    expect(JSON.stringify(correctModel.doStreamCalls[1]?.prompt)).toContain("Conflicting filters");
+
+    const qt = correctModel.doStreamCalls[0]?.tools?.find(
+      (t) => t.type === "function" && t.name === "query_tasks",
+    );
+    const props =
+      qt?.type === "function"
+        ? (qt.inputSchema as { properties?: Record<string, { description?: string }> })?.properties
+        : undefined;
+    expect(props?.sort?.description?.toLowerCase()).toContain("due: earliest due first");
+    expect(props?.sort?.description?.toLowerCase()).toContain(
+      "priority_due: priority first, then due",
+    );
+    expect(props?.next_hours?.description).toContain("[now, now+N hours)");
+    expect(props?.exclude_status?.description).toContain("unfinished_only=true");
+
+    const hoursModel = makeToolThenTextModel("query_tasks", {
+      time_field: "due",
+      next_hours: 24,
+      result: "ids",
+    });
+    const hoursRes = await runNaturalLanguageCli(db, config, "Public tasks due within 24h", {
+      now,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => hoursModel.model,
+    });
+    expect(hoursModel.model.doStreamCalls.length).toBe(1);
+    expect(hoursRes.text).toBe(`#${dueSoon.seq_id}`);
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});

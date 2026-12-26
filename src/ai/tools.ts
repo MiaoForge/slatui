@@ -827,6 +827,10 @@ export function buildReadTools(
       .optional()
       .describe("Exclude one project. Keeps other projects and unassigned."),
     status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+    exclude_status: z
+      .enum(["backlog", "in_progress", "waiting", "done"])
+      .optional()
+      .describe("Exclude one status. Combine with unfinished_only=true for remaining counts."),
     kind: z.string().optional(),
     include_deferred: z.boolean().optional(),
     search: z.string().optional(),
@@ -846,14 +850,26 @@ export function buildReadTools(
       .optional()
       .describe(
         enableTerminalResults
-          ? "Required with start, before, precise_time_only, or id_time."
-          : "Required with start, before, or precise_time_only.",
+          ? "Required with start, before, next_hours, precise_time_only, or id_time."
+          : "Required with start, before, next_hours, or precise_time_only.",
       ),
-    start: z.string().optional().describe("Inclusive bound (YYYY-MM-DD, local datetime, ISO8601)."),
+    start: z
+      .string()
+      .optional()
+      .describe("Inclusive bound (now, today, tomorrow, YYYY-MM-DD, local datetime, ISO8601)."),
     before: z
       .string()
       .optional()
-      .describe("Exclusive upper bound. Use exact local datetime for clocks."),
+      .describe("Exclusive upper bound (same formats). Use exact local datetime for clocks."),
+    next_hours: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .optional()
+      .describe(
+        "Window [now, now+N hours) in exact elapsed hours (requires time_field). Do not combine with start or before.",
+      ),
     precise_time_only: z
       .boolean()
       .optional()
@@ -864,7 +880,7 @@ export function buildReadTools(
       .enum(["priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
       .describe(
-        "Default: #seq_id ascending. newest: #seq_id descending. Others sort time ascending or highest priority first, breaking ties by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
+        "Default: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled first. priority: highest priority first. newest: #seq_id descending. Ties break by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
     offset: pageOptions.offset.describe(

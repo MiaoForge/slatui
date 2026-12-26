@@ -74,7 +74,7 @@ slatui/
 │   │   │   ├── activity.ts     # 状态变更流水（周报聚合与单步撤销）
 │   │   │   └── notifications.ts# 提醒窗口判定与防重表
 │   │   └── services/
-│   │       ├── query.ts        # 授权后任务查询、本地半开区间 `[start, before)` 与终态精确输出
+│   │       ├── query.ts        # `TaskQueryPlan` 预校验/编译、授权后任务查询、`[start, before)`/`next_hours` 与终态输出
 │   │       ├── report.ts       # 按 Area / Project 分组的 Markdown 组会周报与全量导出
 │   │       └── time.ts         # AoE / UTC±N 时区解析、相对时间与周期递增（daily/weekly/monthly/yearly）
 │   ├── sync/

@@ -4,7 +4,11 @@ import { ConfigSchema } from "../../src/config/schema.ts";
 import { openDatabase } from "../../src/core/db.ts";
 import { addChecklistItem } from "../../src/core/repos/checklists.ts";
 import { createNode } from "../../src/core/repos/nodes.ts";
-import { executeTaskQuery, formatTerminalQueryResult } from "../../src/core/services/query.ts";
+import {
+  executeTaskQuery,
+  formatTerminalQueryResult,
+  type TaskQueryInput,
+} from "../../src/core/services/query.ts";
 
 const config = ConfigSchema.parse({});
 const now = new Date(2026, 11, 26, 6, 0, 0);
@@ -421,6 +425,168 @@ describe("core/services/query", () => {
         { now, areaKey: "oss", scope: pubScope },
       );
       expect(exactBefore.items.map((t) => t.seq_id)).toEqual([both.seq_id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("compiles TaskQueryPlan with next_hours, literal now, exclude_status, sort semantics, and pre-scan conflict rejection", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const yearNow = new Date("2026-12-31T10:00:00.500Z");
+      const tooEarly = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "1ms before now",
+        due_at: "2026-12-31T10:00:00.499Z",
+      });
+      const lateUrgent = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Late urgent",
+        priority: "urgent",
+        due_at: "2027-01-01T10:00:00.499Z",
+      });
+      const earlyMed = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Early med at now",
+        priority: "med",
+        scheduled_at: "2026-12-31T12:00:00.000Z",
+        due_at: "2026-12-31T10:00:00.500Z",
+      });
+      const atEnd = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "At exclusive upper bound",
+        due_at: "2027-01-01T10:00:00.500Z",
+      });
+      const waiting = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Waiting task",
+        status: "waiting",
+      });
+      const done = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Done task",
+        status: "done",
+      });
+
+      const scope = workspaceScope(db, config);
+      const next24 = executeTaskQuery(
+        db,
+        { time_field: "due", next_hours: 24, sort: "due" },
+        { now: yearNow, areaKey: "oss", scope },
+      );
+      expect(next24.items.map((t) => t.seq_id)).toEqual([earlyMed.seq_id, lateUrgent.seq_id]);
+      expect(next24.items.map((t) => t.seq_id)).not.toContain(tooEarly.seq_id);
+      expect(next24.items.map((t) => t.seq_id)).not.toContain(atEnd.seq_id);
+
+      const prioDue = executeTaskQuery(
+        db,
+        { time_field: "due", next_hours: 24, sort: "priority_due" },
+        { now: yearNow, areaKey: "oss", scope },
+      );
+      expect(prioDue.items.map((t) => t.seq_id)).toEqual([lateUrgent.seq_id, earlyMed.seq_id]);
+
+      const nowBound = executeTaskQuery(
+        db,
+        { time_field: "due", start: "now", before: "2027-01-01T10:00:00.500Z" },
+        { now: yearNow, areaKey: "oss", scope },
+      );
+      expect(nowBound.total).toBe(2);
+
+      // Elapsed hours across US fall-back DST (2026-11-01 00:30 EDT -> +24h = 2026-11-02T04:30:00Z).
+      const dstNow = new Date("2026-11-01T04:30:00.000Z");
+      const dstIn = createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "DST 23.5h",
+        due_at: "2026-11-02T04:00:00.000Z",
+      });
+      createNode(db, {
+        area_key: "life",
+        node_type: "task",
+        title: "DST 24.5h",
+        due_at: "2026-11-02T05:00:00.000Z",
+      });
+      expect(
+        executeTaskQuery(
+          db,
+          { time_field: "due", next_hours: 24 },
+          { now: dstNow, areaKey: "life", scope },
+        ).items.map((t) => t.seq_id),
+      ).toEqual([dstIn.seq_id]);
+
+      // exclude_status + unfinished_only filters after scope authorization; omitting unfinished_only keeps done.
+      const remaining = executeTaskQuery(
+        db,
+        { exclude_status: "waiting", unfinished_only: true, result: "count" },
+        { now: yearNow, areaKey: "oss", scope },
+      );
+      expect(remaining.total).toBe(4);
+      const exclOnly = executeTaskQuery(
+        db,
+        { exclude_status: "waiting", result: "count" },
+        { now: yearNow, areaKey: "oss", scope },
+      );
+      expect(exclOnly.total).toBe(5);
+      expect(exclOnly.items.map((t) => t.seq_id)).not.toContain(waiting.seq_id);
+      expect(done.status).toBe("done");
+
+      // Valid cross-filter (has_scheduled + sort=due) and consistent checklist filter must remain allowed.
+      expect(
+        executeTaskQuery(
+          db,
+          { has_scheduled: true, sort: "due" },
+          { now: yearNow, areaKey: "oss", scope },
+        ).items.map((t) => t.seq_id),
+      ).toEqual([earlyMed.seq_id]);
+      expect(
+        executeTaskQuery(
+          db,
+          { has_checklist: false, has_open_steps: false },
+          { now: yearNow, areaKey: "oss", scope },
+        ).total,
+      ).toBe(6);
+
+      // Pre-scan validation rejects contradictions via executeTaskQuery without invoking scope.node on task rows.
+      let scopeCalls = 0;
+      const countingScope = {
+        node: () => {
+          scopeCalls += 1;
+          return true;
+        },
+      };
+      const invalidCases: Array<[TaskQueryInput, RegExp]> = [
+        [{ next_hours: 24 }, /time_field is required/],
+        [{ time_field: "due", next_hours: 24, start: "now" }, /Conflicting filters/],
+        [{ time_field: "due", next_hours: 24, before: "tomorrow" }, /Conflicting filters/],
+        [{ time_field: "due", next_hours: 0 }, /Invalid next_hours/],
+        [{ time_field: "due", next_hours: -2 }, /Invalid next_hours/],
+        [{ time_field: "due", next_hours: 1.5 }, /Invalid next_hours/],
+        [
+          { time_field: "due", next_hours: Number.MAX_SAFE_INTEGER },
+          /overflows|Invalid next_hours/,
+        ],
+        [{ time_field: "due", next_hours: 100_000_000_000 }, /overflows/],
+        [{ status: "waiting", exclude_status: "waiting" }, /Conflicting filters/],
+        [{ status: "done", unfinished_only: true }, /Conflicting filters/],
+        [{ has_checklist: false, has_open_steps: true }, /Conflicting filters/],
+        [{ time_field: "due", has_due: false }, /Conflicting filters/],
+        [{ time_field: "scheduled", has_scheduled: false }, /Conflicting filters/],
+        [{ time_field: "due", start: "now", before: "now" }, /half-open time range/],
+        [{ offset: -1 }, /Invalid offset/],
+        [{ limit: 0 }, /Invalid limit/],
+      ];
+      for (const [bad, pattern] of invalidCases) {
+        expect(() => executeTaskQuery(db, bad, { now: yearNow, scope: countingScope })).toThrow(
+          pattern,
+        );
+      }
+      expect(scopeCalls).toBe(0);
     } finally {
       db.close();
     }

@@ -210,7 +210,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | 工具名 | 职责 | 关键入参 |
 | :--- | :--- | :--- |
 | `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
-| `query_tasks` | 基于 `src/core/services/query.ts` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
+| `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
@@ -236,6 +236,17 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   触发写工具或 `ask_user`）。凡显式传过 `result`（含旧 `list`）后需继续汇总的回合全程保持
   只读；普通不传 `result` 的写前查证保留原有写入流程。终态查询与写/澄清/无效工具混用仍
   整轮拒绝、零写入。
+- **`TaskQueryPlan` 编译与执行前校验**：`executeTaskQuery`（唯一对外执行入口）统一通过
+  `compileTaskQueryPlan` 在扫描任务行前生成冻结 `nowIso` 的纯 TS `TaskQueryPlan`，并在
+  模块内部直接消费同一份计划完成过滤、排序、分页与输出。支持 `next_hours` 正安全整数（需
+  `time_field`，按真实耗时毫秒生成 `[now, now + N * 3600_000)` 半开区间，覆盖跨年与 DST；
+  禁止与 `start` / `before` 并用并校验日期溢出）、`start` / `before` 字面量 `now`（请求时刻
+  毫秒精度）及 `exclude_status`（在授权后的任务过滤中剔除指定状态，可与 `unfinished_only: true`
+  组合直接计算剩余任务）。扫描前拒绝缺 `time_field`、时间窗冲突、同状态 `status`/`exclude_status`
+  矛盾、`status="done"` 与 `unfinished_only=true`、`has_checklist=false` 与 `has_open_steps=true`、
+  `time_field="due"` 与 `has_due=false`、`time_field="scheduled"` 与 `has_scheduled=false` 及
+  非法分页参数，同时保留合法交叉筛选（如 `has_scheduled: true` 配 `sort: "due"`、
+  `has_checklist: false` 配 `has_open_steps: false`）。
 - `start` / `before` 构成左闭右开的本地半开区间 `[start, before)`；`YYYY-MM-DD` 与
   `today` / `tomorrow` / `tmr` 按本地 `00:00:00.000` 解析，绝不使用 `23:59:59` 作为日界下界。
   `precise_time_only` 仅保留含明确钟点的任务；日期占位哨兵（`23:59:59.000`）在同日排序中
