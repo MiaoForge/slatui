@@ -226,11 +226,18 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   无其他字段，清洗换行与控制字符并保留正常文字与路径，空页同 `ids`）五种。`answer_fields`
   （枚举 `count` / `id` / `title` / `status` / `time` / `project`，非空、无重复、顺序无关）
   由程序确定性推导已有五种精确投影及内部 `id_status`（输出 `#编号 状态中文 (status)` /
-  `#编号 status`，空页同 `ids`，不新增第六个公开 `result`）；其余组合（如 `title` +
-  `project`）返回有界结构化事实供只读汇总。含 `time` 时必传 `time_field`；与 `result`
-  同传不匹配时返回可重试错误。校验覆盖模型声明的字段。若模型漏报了用户要求的字段，
-  仍可能得到不完整的答复。默认及 `sort: "id"` 按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序。
+  `#编号 status`，空页同 `ids`）。含 `time` 时必传 `time_field`。若同时传入的 `result`
+  与字段不匹配，返回可重试错误。程序只能核验模型声明的字段，模型漏报时答复仍可能不完整。
+- `query_tasks` 对标题、备注、标签、外部引用和清单条目启用字面检索，转义 SQLite `LIKE`
+  中的 `%`、`_` 和反斜杠。数字和 `#数字` 还会匹配卡号，单独的 `#` 和 `#非数字` 按原文查找。
+  默认及 `sort: "id"` 按 `#seq_id` 升序，`newest` 按 `#seq_id` 降序。
   `precise_time_only` 仅在明确要求有钟点时启用。
+- 另有三组字段支持单卡直接输出，分别为 `title+project`、`id+title+project` 和
+  `id+title+time`。必须有非空 `search`，权限和条件过滤后 `total === 1`，且当前页包含该行。
+  项目优先显示 `@slug`，其次显示项目标题，无归属时显示「未挂项目」或 `unassigned`。
+  标题和项目信息清除控制字符与换行，时间沿用 `formatQueryDisplayTime`，仅日期时不补钟点。
+  这三组字段在未检索、无命中、多命中（即使 `limit=1`）或越页时只返回有限条记录供只读汇总，
+  允许换词重试。其他未支持的字段组合（如 `id+title+status`）同样交由模型汇总。
 - 旧模型传入 `result: "list"` 时运行期兼容并自动降级为有界检索（默认 `limit=25`、上限 50），
   不再直出且不注入无界上下文；core 层 `formatTerminalQueryResult(..., "list")` 仍保留供
   程序内部调用。

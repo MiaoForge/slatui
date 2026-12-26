@@ -766,4 +766,215 @@ describe("core/services/query", () => {
       db.close();
     }
   });
+
+  test("shortcuts unique in-page literal-search hits for title+project, id+title+project, and id+title+time without expanding other combos", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const pubScope = workspaceScope(db, config, "oss", true);
+      const slugProj = createNode(db, {
+        area_key: "oss",
+        node_type: "project",
+        title: "Harbor",
+        slug: "harbor",
+        privacy: "public",
+      });
+      const titleOnlyProj = createNode(db, {
+        area_key: "oss",
+        node_type: "project",
+        title: "My\n\u001b[31mProj\u001b[0m",
+        privacy: "public",
+      });
+      const tSlug = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        parent_id: slugProj.id,
+        title: "A11y nav",
+        due_at: new Date(2026, 11, 27, 10, 30, 0).toISOString(),
+        privacy: "public",
+      });
+      const tTitleOnly = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        parent_id: titleOnlyProj.id,
+        title: "Clean\tTask",
+        privacy: "public",
+      });
+      const tUnassigned = createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: "Elevator card",
+        due_at: new Date(2026, 11, 27, 23, 59, 59, 0).toISOString(),
+        privacy: "public",
+      });
+      createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        title: "A11y private duplicate",
+        privacy: "private",
+      });
+
+      const tpSlug = executeTaskQuery(
+        db,
+        { search: "A11y", answer_fields: ["project", "title"] },
+        { now, scope: pubScope },
+      );
+      expect(tpSlug.resolved_answer_mode).toBe("title_project");
+      expect(formatTerminalQueryResult(tpSlug, "title_project", { lang: "en" })).toBe(
+        "A11y nav (@harbor)",
+      );
+
+      const itpNoSlug = executeTaskQuery(
+        db,
+        { search: "Clean", answer_fields: ["title", "project", "id"] },
+        { now, scope: pubScope },
+      );
+      expect(itpNoSlug.resolved_answer_mode).toBe("id_title_project");
+      expect(formatTerminalQueryResult(itpNoSlug, "id_title_project", { lang: "zh" })).toBe(
+        `#${tTitleOnly.seq_id} Clean Task (My Proj)`,
+      );
+
+      const tpUnassigned = executeTaskQuery(
+        db,
+        { search: "Elevator", answer_fields: ["title", "project"] },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(tpUnassigned, "title_project", { lang: "zh" })).toBe(
+        "Elevator card (未挂项目)",
+      );
+      expect(formatTerminalQueryResult(tpUnassigned, "title_project", { lang: "en" })).toBe(
+        "Elevator card (unassigned)",
+      );
+
+      const ittClock = executeTaskQuery(
+        db,
+        { search: "A11y", time_field: "due", answer_fields: ["time", "id", "title"] },
+        { now, scope: pubScope },
+      );
+      expect(ittClock.resolved_answer_mode).toBe("id_title_time");
+      expect(formatTerminalQueryResult(ittClock, "id_title_time", { lang: "en" })).toBe(
+        `#${tSlug.seq_id} A11y nav 2026-12-27 10:30`,
+      );
+
+      const ittSentinel = executeTaskQuery(
+        db,
+        { search: "Elevator", time_field: "due", answer_fields: ["id", "title", "time"] },
+        { now, scope: pubScope },
+      );
+      expect(formatTerminalQueryResult(ittSentinel, "id_title_time", { lang: "zh" })).toBe(
+        `#${tUnassigned.seq_id} Elevator card 2026-12-27`,
+      );
+
+      // Non-qualifying conditions must never shortcut.
+      const nonShortcutCases: TaskQueryInput[] = [
+        { answer_fields: ["title", "project"] }, // no search
+        { search: "   ", answer_fields: ["title", "project"] }, // whitespace search
+        { search: "no-match-term", answer_fields: ["id", "title", "project"] }, // empty hit
+        { search: "e", answer_fields: ["title", "project"] }, // ambiguous (total > 1)
+        { search: "A11y", offset: 1, answer_fields: ["id", "title", "project"] }, // out of page
+        { search: "A11y", answer_fields: ["id", "title", "status"] }, // unexpanded combo
+        { search: "A11y", answer_fields: ["id", "title", "project", "status"] }, // extra field
+      ];
+      for (const q of nonShortcutCases) {
+        expect(
+          executeTaskQuery(db, q, { now, scope: pubScope }).resolved_answer_mode,
+        ).toBeUndefined();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("escapes LIKE wildcards and preserves bare # / #non-digit literally in query_tasks searches", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const proj = createNode(db, {
+        area_key: "research",
+        node_type: "project",
+        title: "Probe Proj",
+        privacy: "private",
+      });
+      const decoys = createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        parent_id: proj.id,
+        title: "abcXdefProbe",
+        notes: "tagfoo without hash",
+        privacy: "private",
+      });
+      const scope = workspaceScope(db, config);
+      const projectRef = `#${proj.seq_id}`;
+
+      // Wildcard characters and bare # / #non-digit must NOT falsely match abcXdefProbe.
+      for (const term of ["abc_defProbe", "abc%defProbe", "#", "#tagfoo"]) {
+        const res = executeTaskQuery(
+          db,
+          { project_ref: projectRef, search: term, answer_fields: ["title", "project"] },
+          { now, scope },
+        );
+        expect(res.total).toBe(0);
+        expect(res.resolved_answer_mode).toBeUndefined();
+      }
+
+      // Numeric #seq_id and plain digits still resolve the card, while a single task without search does not shortcut.
+      for (const idTerm of [`#${decoys.seq_id}`, String(decoys.seq_id)]) {
+        expect(
+          executeTaskQuery(
+            db,
+            { project_ref: projectRef, search: idTerm, answer_fields: ["title", "project"] },
+            { now, scope },
+          ).total,
+        ).toBe(1);
+      }
+      expect(
+        executeTaskQuery(
+          db,
+          { project_ref: projectRef, answer_fields: ["title", "project"] },
+          { now, scope },
+        ).resolved_answer_mode,
+      ).toBeUndefined();
+
+      // Literal hits across title (with %/_/\ path), notes, tags, external_ref, checklist, and #non-digit.
+      const literalWin = createNode(db, {
+        area_key: "research",
+        node_type: "task",
+        parent_id: proj.id,
+        title: "Path D:\\Demo_Files\\100%.txt",
+        notes: "contains literal #tagfoo",
+        tags: ["v1_beta"],
+        external_ref: "issue_42%",
+        privacy: "private",
+      });
+      addChecklistItem(db, literalWin.id, "verify_step_50%");
+
+      for (const term of [
+        "D:\\Demo_Files\\100%.txt",
+        "d:\\demo_files\\100%.txt",
+        "#tagfoo",
+        "v1_beta",
+        "issue_42%",
+        "verify_step_50%",
+      ]) {
+        const hit = executeTaskQuery(
+          db,
+          { project_ref: projectRef, search: term, answer_fields: ["title", "project"] },
+          { now, scope },
+        );
+        expect(hit.total).toBe(1);
+        expect(hit.items[0]?.seq_id).toBe(literalWin.seq_id);
+        expect(hit.resolved_answer_mode).toBe("title_project");
+      }
+
+      // Multiple matches with limit:1 must NOT shortcut.
+      const multiBoth = executeTaskQuery(
+        db,
+        { project_ref: projectRef, search: "a", limit: 1, answer_fields: ["title", "project"] },
+        { now, scope },
+      );
+      expect(multiBoth.total).toBe(2);
+      expect(multiBoth.items).toHaveLength(1);
+      expect(multiBoth.resolved_answer_mode).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 });

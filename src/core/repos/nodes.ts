@@ -91,6 +91,8 @@ export interface ListNodesOptions {
 
 export interface ListBoardTasksOptions {
   searchChecklist?: boolean;
+  /** Escapes SQLite LIKE wildcards (`%`, `_`, `\`) and only strips `#` for numeric `#seq_id` lookups. */
+  literalSearch?: boolean;
   areaKey?: string;
   scopeNodeId?: string;
   status?: NodeStatus;
@@ -1127,14 +1129,20 @@ export function listBoardTasks(db: Database, options: ListBoardTasksOptions = {}
   }
   if (options.search?.trim()) {
     const rawQuery = options.search.trim();
-    const pattern = `%${rawQuery.replace(/^#/, "")}%`;
+    const isLiteral = Boolean(options.literalSearch);
+    const seqIdQuery = isLiteral
+      ? (/^#(\d+)$/.exec(rawQuery)?.[1] ?? rawQuery)
+      : rawQuery.replace(/^#/, "");
+    const likeTerm = isLiteral ? rawQuery.replace(/[\\%_]/g, "\\$&") : seqIdQuery;
+    const pattern = `%${likeTerm}%`;
+    const escapeSql = isLiteral ? " ESCAPE '\\'" : "";
     const checklist = options.searchChecklist
-      ? " OR EXISTS (SELECT 1 FROM checklists c WHERE c.node_id = nodes.id AND c.title LIKE ?)"
+      ? ` OR EXISTS (SELECT 1 FROM checklists c WHERE c.node_id = nodes.id AND c.title LIKE ?${escapeSql})`
       : "";
     clauses.push(
-      `(title LIKE ? OR notes LIKE ? OR tags_json LIKE ? OR external_ref LIKE ? OR CAST(seq_id AS TEXT) = ?${checklist})`,
+      `(title LIKE ?${escapeSql} OR notes LIKE ?${escapeSql} OR tags_json LIKE ?${escapeSql} OR external_ref LIKE ?${escapeSql} OR CAST(seq_id AS TEXT) = ?${checklist})`,
     );
-    params.push(pattern, pattern, pattern, pattern, rawQuery.replace(/^#/, ""));
+    params.push(pattern, pattern, pattern, pattern, seqIdQuery);
     if (options.searchChecklist) params.push(pattern);
   }
 

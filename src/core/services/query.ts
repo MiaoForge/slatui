@@ -15,7 +15,17 @@ export type QueryAnswerField = (typeof QUERY_ANSWER_FIELDS)[number];
 export const QUERY_REMAINING_AFTER_STATUSES = ["waiting", "in_progress", "backlog"] as const;
 export type QueryRemainingAfter = (typeof QUERY_REMAINING_AFTER_STATUSES)[number];
 export type QueryResultMode =
-  "count" | "ids" | "count_ids" | "id_title" | "id_status" | "list" | "id_time";
+  | "count"
+  | "ids"
+  | "count_ids"
+  | "id_title"
+  | "id_status"
+  | "title_project"
+  | "id_title_project"
+  | "id_title_time"
+  | "list"
+  | "id_time";
+type SingleHitAnswerMode = "title_project" | "id_title_project" | "id_title_time";
 export type QueryTimeField = "due" | "scheduled" | "defer";
 export type QuerySort = "id" | "priority" | "priority_due" | "due" | "scheduled" | "newest";
 export const DEFAULT_QUERY_LIMIT = 25;
@@ -29,6 +39,11 @@ const ANSWER_FIELD_PROJECTIONS: Record<string, QueryResultMode> = {
   "id+title": "id_title",
   "id+status": "id_status",
   "id+time": "id_time",
+};
+const SINGLE_HIT_ANSWER_PROJECTIONS: Record<string, SingleHitAnswerMode> = {
+  "project+title": "title_project",
+  "id+project+title": "id_title_project",
+  "id+time+title": "id_title_time",
 };
 
 export interface ResolvedAnswerFields {
@@ -131,6 +146,8 @@ export interface TaskQueryPlan {
   limit: number | null;
   /** Set only when explicit `answer_fields` resolves to an exact terminal projection. */
   resolvedAnswerMode?: QueryResultMode;
+  /** Set only when explicit `answer_fields` + non-empty `search` may shortcut on a unique in-page hit. */
+  singleHitAnswerMode?: SingleHitAnswerMode;
 }
 
 export interface TaskQueryOptions {
@@ -333,6 +350,7 @@ export function compileTaskQueryPlan(
 
   let effectiveResult: QueryResultMode | null = input.result ?? null;
   let resolvedAnswerMode: QueryResultMode | undefined;
+  let singleHitAnswerMode: SingleHitAnswerMode | undefined;
   if (input.answer_fields !== undefined) {
     const resolved = resolveAnswerFieldsMode(input.answer_fields);
     if (resolved.hasTime && !timeField) {
@@ -345,6 +363,10 @@ export function compileTaskQueryPlan(
     }
     effectiveResult = resolved.mode;
     resolvedAnswerMode = resolved.mode ?? undefined;
+    if (!resolved.mode && input.search?.trim()) {
+      const canonicalKey = [...resolved.fields].sort().join("+");
+      singleHitAnswerMode = SINGLE_HIT_ANSWER_PROJECTIONS[canonicalKey];
+    }
   }
   if (effectiveResult === "id_time" && !timeField) {
     throw new Error('time_field is required when result="id_time".');
@@ -442,6 +464,7 @@ export function compileTaskQueryPlan(
     offset,
     limit,
     ...(resolvedAnswerMode ? { resolvedAnswerMode } : {}),
+    ...(singleHitAnswerMode ? { singleHitAnswerMode } : {}),
   };
 }
 
@@ -455,6 +478,7 @@ function runTaskQueryPlan(
     ...plan.boardOptions,
     nowIso: plan.nowIso,
     searchChecklist: true,
+    literalSearch: true,
   })
     .filter(scope.node)
     .filter((t) => {
@@ -522,13 +546,19 @@ function runTaskQueryPlan(
       : rows.slice(plan.offset, plan.offset + plan.limit);
   const next_offset = plan.offset + items.length < total ? plan.offset + items.length : null;
 
+  const resolvedMode =
+    plan.resolvedAnswerMode ??
+    (plan.singleHitAnswerMode && total === 1 && items.length === 1
+      ? plan.singleHitAnswerMode
+      : undefined);
+
   return {
     total,
     offset: plan.offset,
     next_offset,
     items,
     time_field: plan.timeWindow?.field ?? null,
-    ...(plan.resolvedAnswerMode ? { resolved_answer_mode: plan.resolvedAnswerMode } : {}),
+    ...(resolvedMode ? { resolved_answer_mode: resolvedMode } : {}),
   };
 }
 
@@ -550,11 +580,21 @@ export interface FormatTerminalQueryOptions {
 
 // Strip VT/ANSI/OSC sequences, collapse line breaks/tabs (incl. U+2028/U+2029) to spaces,
 // and drop remaining control characters while preserving normal spaces, Unicode, and paths.
-function sanitizeSingleLineTitle(raw: string): string {
+function sanitizeSingleLineText(raw: string): string {
   return stripVTControlCharacters(raw)
     .replace(/[\t-\r\u2028\u2029]+/gu, " ")
     .replace(/\p{Cc}/gu, "")
     .trimEnd();
+}
+
+function formatProjectLabel(item: BoardTaskItem, isZh: boolean): string {
+  if (item.project_slug) {
+    return `@${sanitizeSingleLineText(item.project_slug)}`;
+  }
+  if (item.project_title) {
+    return sanitizeSingleLineText(item.project_title);
+  }
+  return isZh ? "未挂项目" : "unassigned";
 }
 
 export function formatTerminalQueryResult(
@@ -576,7 +616,29 @@ export function formatTerminalQueryResult(
       return [header, res.items.map((t) => `#${t.seq_id}`).join(", ")].join("\n");
     case "id_title":
       if (res.items.length === 0) return emptyText;
-      return res.items.map((t) => `#${t.seq_id} ${sanitizeSingleLineTitle(t.title)}`).join("\n");
+      return res.items.map((t) => `#${t.seq_id} ${sanitizeSingleLineText(t.title)}`).join("\n");
+    case "title_project":
+      if (res.items.length === 0) return emptyText;
+      return res.items
+        .map((t) => `${sanitizeSingleLineText(t.title)} (${formatProjectLabel(t, isZh)})`)
+        .join("\n");
+    case "id_title_project":
+      if (res.items.length === 0) return emptyText;
+      return res.items
+        .map(
+          (t) => `#${t.seq_id} ${sanitizeSingleLineText(t.title)} (${formatProjectLabel(t, isZh)})`,
+        )
+        .join("\n");
+    case "id_title_time": {
+      if (res.items.length === 0) return emptyText;
+      const col = res.time_field ? TIME_COLUMN[res.time_field] : "due_at";
+      return res.items
+        .map((t) => {
+          const val = t[col];
+          return `#${t.seq_id} ${sanitizeSingleLineText(t.title)} ${val ? formatQueryDisplayTime(val) : "-"}`;
+        })
+        .join("\n");
+    }
     case "id_status":
       if (res.items.length === 0) return emptyText;
       return res.items

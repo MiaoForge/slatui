@@ -156,7 +156,8 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toContain(lang === "zh" ? "省略 result" : "omit result");
       expect(terminal).not.toMatch(/\blist\b|id_status/);
       expect(terminal).toMatch(/answer_fields[^。\n.]*(?:勿同传|never alongside) result/);
-      expect(terminal).toContain("[id,status]");
+      expect(terminal).not.toMatch(/\[id,|id_title|count_ids|id_time/);
+      expect(terminal).toContain(lang === "zh" ? "仅作筛选或排序" : "only to filter or sort");
       for (const field of ["include_deferred=true", "time_field=defer", "start=now"])
         expect(terminal).toContain(field);
       for (const term of lang === "zh"
@@ -322,10 +323,12 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
       },
     });
     const { properties } = query.inputSchema as {
-      properties: { result: { description: string } };
+      properties: { result: { description: string }; answer_fields: { description: string } };
     };
     for (const mode of ["count", "ids", "id_time", "count_ids", "id_title"])
       expect(properties.result.description).toContain(mode);
+    for (const fields of ["id+status", "title+project", "id+title+project", "id+title+time"])
+      expect(properties.answer_fields.description).toContain(fields);
     expect(JSON.stringify(query)).not.toContain("id_status");
     expect(query.description).not.toMatch(/['"`]list['"`]/);
     expect(system).toContain("exclude_project_ref");
@@ -420,7 +423,10 @@ for (const lang of ["zh", "en"] as const) {
 
           const sys = systemText(req);
           expect(sys).toContain(lang === "zh" ? "快照不完整" : "snapshot is partial");
-          expect(sys).toContain(lang === "zh" ? "状态、时间、备注" : "status, time or notes");
+          for (const term of lang === "zh"
+            ? ["证据足即答", "缺备注或步骤", "空集", "延期后果"]
+            : ["sufficient evidence", "missing notes or steps", "empty", "consequences of delay"])
+            expect(sys).toContain(term);
           expect(sys).toContain("get_task_detail");
           expect(sys).toContain(lang === "zh" ? "指定卡直接" : "specific card");
           expect(sys).toContain(
@@ -454,8 +460,8 @@ for (const lang of ["zh", "en"] as const) {
           );
 
           for (const clause of lang === "zh"
-            ? ["筛选、排序", "所求字段", "直接结束", "标题加归属"]
-            : ["filters and sorting", "ends the turn", "title plus project"])
+            ? ["所求字段", "直接结束", "编号和标题"]
+            : ["all requested fields", "ends the turn", "IDs and titles"])
             expect(sys.includes(clause)).toBe(enableTerminalResults);
           expect(sys).toContain(lang === "zh" ? "未要求的日期" : "unsolicited dates");
           expect(sys.includes("before=true")).toBe(!readOnly);

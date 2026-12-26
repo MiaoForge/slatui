@@ -829,25 +829,20 @@ export function buildReadTools(
     exclude_project_ref: z
       .string()
       .optional()
-      .describe("Exclude one project. Keeps other projects and unassigned."),
+      .describe("Exclude one project (keeps others and unassigned)."),
     status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
-    exclude_status: z
-      .enum(["backlog", "in_progress", "waiting", "done"])
-      .optional()
-      .describe("Exclude one status. Combine with unfinished_only=true for remaining counts."),
+    exclude_status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
     remaining_after: z
       .enum(QUERY_REMAINING_AFTER_STATUSES)
       .optional()
-      .describe(
-        "Unfinished tasks remaining after assuming this status finishes (sets unfinished_only=true and excludes it). Do not combine with status.",
-      ),
+      .describe("Unfinished tasks if this status finishes (sets unfinished_only=true)."),
     kind: z.string().optional(),
     include_deferred: z.boolean().optional(),
     search: z.string().optional(),
     priority: z
       .enum(["urgent", "high", "med", "low"])
       .optional()
-      .describe("Exact tier. High (高优先级) excludes urgent (紧急)."),
+      .describe("Exact tier (high excludes urgent)."),
     recurrence: z.enum(["daily", "weekly", "monthly", "yearly"]).optional(),
     has_checklist: z.boolean().optional(),
     has_open_steps: z.boolean().optional(),
@@ -860,65 +855,56 @@ export function buildReadTools(
       .optional()
       .describe(
         enableTerminalResults
-          ? "Required with start, before, next_hours, precise_time_only, or id_time."
+          ? "Required with start, before, next_hours, precise_time_only, id_time, or time in answer_fields."
           : "Required with start, before, next_hours, or precise_time_only.",
       ),
     start: z
       .string()
       .optional()
-      .describe("Inclusive bound (now, today, tomorrow, YYYY-MM-DD, local datetime, ISO8601)."),
+      .describe("Inclusive (now, today, tomorrow, YYYY-MM-DD, local datetime, ISO8601)."),
     before: z
       .string()
       .optional()
-      .describe("Exclusive upper bound (same formats). Use exact local datetime for clocks."),
+      .describe("Exclusive upper bound; use exact local datetime for clocks."),
     next_hours: z
       .number()
       .int()
       .positive()
       .safe()
       .optional()
-      .describe(
-        "Window [now, now+N hours) in exact elapsed hours (requires time_field). Do not combine with start or before.",
-      ),
+      .describe("[now, now+N hours) elapsed (needs time_field; not with start/before)."),
     precise_time_only: z
       .boolean()
       .optional()
-      .describe(
-        "Excludes date-only placeholders. Set only when explicit clock times are requested.",
-      ),
+      .describe("Exclude date-only placeholders (only when explicit clocks are requested)."),
     sort: z
       .enum(["id", "priority", "priority_due", "due", "scheduled", "newest"])
       .optional()
       .describe(
-        "Default/id: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled first. priority: highest priority first. newest: #seq_id descending. Ties break by #seq_id ascending (date-only after clocks within each day). Returns sort and rank.",
+        "Default/id: #seq_id ascending. due: earliest due first. priority_due: priority first, then due. scheduled: earliest scheduled. priority: highest first. newest: #seq_id descending. Ties: #seq_id ascending (date-only after clocks within each day). Returns sort/rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
-    offset: pageOptions.offset.describe(
-      "Skip this many rows. For 1-based ranks A..B use offset=A-1, limit=B-A+1.",
-    ),
+    offset: pageOptions.offset.describe("Skip rows. Ranks A..B: offset=A-1, limit=B-A+1."),
     limit: pageOptions.limit.describe(
       enableTerminalResults
-        ? "Max rows after offset. Omit for all matching IDs/titles/statuses/times."
+        ? "Max rows after offset (omit for all direct outputs)."
         : "Max rows after offset (default 25, max 50).",
     ),
   };
+  const answerFieldsSchema = z.array(z.enum(QUERY_ANSWER_FIELDS)).min(1).optional();
   const publicQueryTasksSchema = z
     .object({
       ...queryTasksBaseShape,
       ...(enableTerminalResults
         ? {
-            answer_fields: z
-              .array(z.enum(QUERY_ANSWER_FIELDS))
-              .min(1)
-              .optional()
-              .describe(
-                "Final fields requested (order-independent, unique): count, id, title, status, time (requires time_field), project. Supported combos (count, id, count+id, id+title, id+status, id+time) return directly and end the turn. Others (e.g. title+project) return bounded facts for read-only synthesis.",
-              ),
+            answer_fields: answerFieldsSchema.describe(
+              "Final fields (unique, any order): count, id, title, status, time (needs time_field), project. Ends turn directly for count, id, count+id, id+title, id+status, id+time, or unique literal-search hit (title+project, id+title+project, id+title+time). Otherwise returns bounded facts.",
+            ),
             result: z
               .enum(PUBLIC_QUERY_RESULT_MODES)
               .optional()
               .describe(
-                "Direct final output (ends turn): count (total only), ids (#seq_id only), count_ids (filtered total + current-page #seq_id), id_title (#seq_id + title only), or id_time (#seq_id + selected time_field value only). Omit if the answer needs projects, other fields, or compound details.",
+                "Legacy direct alias (ends turn): count, ids, count_ids, id_title, id_time. Prefer answer_fields; omit when extra fields are needed.",
               ),
           }
         : {}),
@@ -930,7 +916,7 @@ export function buildReadTools(
       ...queryTasksBaseShape,
       ...(enableTerminalResults
         ? {
-            answer_fields: z.array(z.enum(QUERY_ANSWER_FIELDS)).min(1).optional(),
+            answer_fields: answerFieldsSchema,
             result: z.enum(RUNTIME_QUERY_RESULT_MODES).optional(),
           }
         : {}),
@@ -1002,8 +988,8 @@ export function buildReadTools(
 
     query_tasks: tool({
       description: enableTerminalResults
-        ? "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Returns bounded facts (both times, total, next_offset)."
-        : "Filter globally (literal search, scope/unassigned, has_due/has_scheduled/has_open_steps, time bounds), sort, then page. Use next_offset if present.",
+        ? "Filter, sort, then page tasks (returns bounded facts with both times, total, next_offset)."
+        : "Filter, sort, then page tasks (use next_offset if present).",
       inputSchema: queryTasksInputSchema,
       execute: async (input) => {
         markRead("query_tasks");

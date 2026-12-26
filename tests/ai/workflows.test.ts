@@ -3723,13 +3723,14 @@ test("query_tasks exposes terminal result contract on the field itself and suppo
       "count_ids",
       "id_title",
       "id_time",
-      "time_field",
       "ends turn",
-      "projects",
-      "total",
+      "answer_fields",
     ]) {
       expect(fieldDesc("result")).toContain(token);
     }
+    expect(fieldDesc("answer_fields")).toContain("unique");
+    expect(fieldDesc("answer_fields")).toContain("time_field");
+    expect(fieldDesc("answer_fields")).toContain("literal-search");
     expect(fieldDesc("sort")).toContain("ascending");
     expect(fieldDesc("sort")).toContain("newest");
     expect(fieldDesc("sort")).toContain("descending");
@@ -3938,7 +3939,10 @@ test("query_tasks self-corrects semantic plan errors and supports next_hours and
       "priority_due: priority first, then due",
     );
     expect(props?.next_hours?.description).toContain("[now, now+N hours)");
-    expect(props?.exclude_status?.description).toContain("unfinished_only=true");
+    expect(props?.exclude_status).toBeDefined();
+    expect(
+      (props as Record<string, { description?: string }> | undefined)?.remaining_after?.description,
+    ).toContain("unfinished_only=true");
 
     const hoursModel = makeToolThenTextModel("query_tasks", {
       time_field: "due",
@@ -4177,7 +4181,7 @@ test("answer_fields enforces order-independent projections, id_status, remaining
     expect(JSON.stringify(nonTermModel.model.doStreamCalls[1]?.prompt)).toContain("answer_fields");
     expect(totalChanges()).toBe(beforeChanges);
 
-    // 7. Non-exact answer_fields locks degradedTerminal so shortening step 2 never exits with partial fields.
+    // 7. Empty search (miss) does not terminate and locks degradedTerminal so a later hit never drops project.
     const project = createNode(db, {
       area_key: "oss",
       node_type: "project",
@@ -4185,11 +4189,12 @@ test("answer_fields enforces order-independent projections, id_status, remaining
       slug: "harbor",
       privacy: "public",
     });
-    createNode(db, {
+    const a11yTask = createNode(db, {
       area_key: "oss",
       node_type: "task",
       parent_id: project.id,
       title: "A11y nav",
+      due_at: new Date(2026, 11, 31, 23, 59, 59, 0).toISOString(),
       privacy: "public",
     });
     const afterSetupChanges = totalChanges();
@@ -4199,7 +4204,7 @@ test("answer_fields enforces order-independent projections, id_status, remaining
         degradeStep += 1;
         if (degradeStep === 1) {
           return stageToolStream(
-            { area_key: "oss", search: "A11y", answer_fields: ["id", "title", "project"] },
+            { area_key: "oss", search: "MissingEN", answer_fields: ["id", "title", "project"] },
             "d-1",
             "query_tasks",
           );
@@ -4234,6 +4239,34 @@ test("answer_fields enforces order-independent projections, id_status, remaining
     });
     expect(degradeStep).toBe(3);
     expect(degradeRes.text).toBe("A11y nav @harbor");
+
+    // Direct unique literal-search hit ends in 1 call with complete formatted fields.
+    const directHitModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      search: "A11y",
+      answer_fields: ["id", "title", "project"],
+    });
+    const directHitRes = await runNaturalLanguageCli(db, config, "A11y 编号标题项目", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => directHitModel.model,
+    });
+    expect(directHitModel.model.doStreamCalls.length).toBe(1);
+    expect(directHitRes.text).toBe(`#${a11yTask.seq_id} A11y nav (@harbor)`);
+
+    const directTimeModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      search: "A11y",
+      time_field: "due",
+      answer_fields: ["id", "title", "time"],
+    });
+    const directTimeRes = await runNaturalLanguageCli(db, config, "A11y due", {
+      ...baseOpts,
+      readOnly: true,
+      modelFactory: () => directTimeModel.model,
+    });
+    expect(directTimeModel.model.doStreamCalls.length).toBe(1);
+    expect(directTimeRes.text).toBe(`#${a11yTask.seq_id} A11y nav 2026-12-31`);
 
     // 8. Schema-rejected query_tasks tool-error also clears pre-tool preamble from text and onTextDelta.
     const emitted: string[] = [];

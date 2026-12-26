@@ -49,11 +49,11 @@ function recommendation(lang: PromptLanguage): string {
 function readRules(lang: PromptLanguage): string {
   return [
     lang === "zh"
-      ? '查询和建议只读，核实范围、状态、延期、本地日界。全局排序后截取。高仅 priority="high"，不含 urgent。最早截止 sort=due，最高优先级 sort="priority"（同级编号升序），先优先级再截止才用 priority_due。编号升序 sort=id，降序 newest。'
-      : 'Read-only queries and advice. Check scope, status, deferral and local dates. Sort globally before limiting. High: priority="high" excludes urgent. Earliest deadline: sort=due. Highest priority: sort="priority" (ties by ID). Priority then deadline only: priority_due. IDs ascending: sort=id, descending: newest.',
+      ? '查询和建议只读，核实范围、状态、延期和本地日界。高仅 priority="high"，不含 urgent。截止升序 sort=due，优先级降序 sort="priority"（同级按编号），优先级相同再比截止用 priority_due。编号升序 sort=id，降序 newest。'
+      : 'Read-only queries and advice. Check scope, status, deferral and local dates. priority="high" excludes urgent. Earliest deadline: sort=due. Highest priority: sort="priority" (ties by ID). Priority then deadline: priority_due. IDs ascending: sort=id, descending: newest.',
     lang === "zh"
-      ? "任务数不含项目和不可见的收件箱。翻页去重，注明未查全，放宽检索后再报无匹配。只答所求，允许时引 #seq_id，不追问。"
-      : "Exclude projects and hidden Inbox from task counts. Page, deduplicate, disclose gaps. Broaden searches before reporting no match. Only requested fields, #seq_id when allowed. No follow-up offers.",
+      ? "计数排除项目和隐藏收件箱，翻页去重，注明未查全。只答所求，允许时引 #seq_id。空集勿补日程，勿推断延期后果，不追问。"
+      : "Exclude projects and hidden Inbox from task counts. Deduplicate pages, disclose gaps. Only requested fields, #seq_id if allowed. Never infer schedules from empty matches or consequences of delay. No follow-ups.",
     recommendation(lang),
   ].join("\n");
 }
@@ -202,15 +202,15 @@ export function queryAccountingRule(
   return [
     terminalResults
       ? zh
-        ? "先定筛选、排序。一次 query_tasks 能答全才优先用 answer_fields 数组列全所求字段，勿同传 result。[id,status] 等精确组合直接结束，勿加前言或动作。time 必配 time_field。标题加归属等组合按返回证据汇总。普通列表、建议、中间步骤、写前查证省略 result 和 answer_fields。排除项目用 exclude_project_ref。time_field 截止 due、日程 scheduled，查延后用 include_deferred=true、time_field=defer、start=now。仅明确钟点用 precise_time_only。未来 N 小时用 next_hours=N 配 time_field，勿计算或传边界。另用 [start,before)，start/before 可填 now。"
-        : "Plan filters and sorting. If one call to query_tasks suffices, prefer answer_fields with all requested fields, never alongside result. Supports [id,status]. Exact output ends the turn without preamble or actions. time requires time_field. Summarize evidence for unsupported combinations like title plus project. For ordinary lists, advice, intermediate steps or pre-write checks omit result and answer_fields. Exclude via exclude_project_ref. time_field: due deadlines, scheduled appointments. Deferrals: include_deferred=true, time_field=defer, start=now. Explicit clocks only: precise_time_only. Next N hours: next_hours=N with time_field, never calculate or add bounds. Otherwise [start,before), start/before accept now."
+        ? "一次 query_tasks 能答全时优先用 answer_fields 列全所求字段，勿同传 result。仅作筛选或排序的字段不输出，排行未指定字段时给编号和标题。精确输出直接结束，勿加前言或动作。普通列表、建议、中间步骤、写前查证省略 result 和 answer_fields。time 必配 time_field（截止 due、日程 scheduled）。延后用 include_deferred=true、time_field=defer、start=now。未来 N 小时用 next_hours=N 配 time_field，勿传边界。另用 [start,before)，start/before 可填 now。仅明确钟点用 precise_time_only。排除项目用 exclude_project_ref。"
+        : "When one call to query_tasks suffices, prefer answer_fields for all requested fields, never alongside result. Omit fields used only to filter or sort. For rankings with no fields specified, give IDs and titles. Direct output ends the turn without preamble or actions. For ordinary lists, advice, intermediate steps or pre-write checks omit result and answer_fields. time requires time_field (due deadlines, scheduled appointments). Deferred: include_deferred=true, time_field=defer, start=now. Next N hours: next_hours=N with time_field, no bounds. Else [start,before), start/before accept now. Explicit clocks only: precise_time_only. Exclude via exclude_project_ref."
       : "",
     zh
       ? "日历总览用 query_agenda。时间范围、排他上界、精确钟点、排序或分页用 query_tasks。前 N 用 sort 和 limit，保留全局 rank 原序，仅日期排在同日精确钟点后。日程与截止交集设 has_scheduled 和 has_due 为 true。"
       : "Use query_agenda for calendar overviews. Use query_tasks for time ranges, exclusive bounds, exact clocks, sorting or paging. Top N: sort and limit. Keep global rank order, date-only placeholders last each day. For both times set has_scheduled and has_due true.",
     zh
-      ? "筛选计数用 query_tasks。假设某状态全完成后的未完成量用 remaining_after 指定该状态，勿传 status 或只数该组。未完成排除用 unfinished_only=true 配 exclude_status。概况或跨组汇总用 get_workspace_overview。按关联排除项目，未挂看 unassigned_by_area。指定卡直接用 get_task_detail，缺状态、时间、备注再查详情。短字面检索，筛选条件勿作 search，未命中可换工作区语言。不重复查，不加未要求的日期或假设。"
-      : "Use query_tasks for filtered counts. For unfinished work after completing one status, set remaining_after to that status. Never combine with status or just count that group. Exclusions: unfinished_only=true with exclude_status. Use get_workspace_overview for workspace or cross-group summaries. Exclude by links. For unassigned counts use unassigned_by_area. Use get_task_detail for a specific card or missing status, time or notes. Use short literal terms, never filters as search. Try the workspace language on misses. Do not repeat queries or add unsolicited dates or assumptions.",
+      ? "筛选计数用 query_tasks。某状态全完成后的未完成量用 remaining_after 指定该状态，勿同传 status 或只数该组。排除用 unfinished_only=true 配 exclude_status。概况或跨组汇总用 get_workspace_overview。按关联排除，未挂看 unassigned_by_area。短字面检索，筛选条件勿作 search，未命中换短词或工作区语言重试。证据足即答，不重复查。指定卡直接用 get_task_detail，否则缺备注或步骤才查。勿加未要求的日期或假设。"
+      : "Use query_tasks for filtered counts. For unfinished tasks after completing one status use remaining_after. Omit status and never just count that group. Exclusions: unfinished_only=true with exclude_status. get_workspace_overview for workspace or cross-group summaries. Check links and unassigned_by_area. Use short literal terms, never filters as search. Retry misses with shorter terms or workspace language. Answer on sufficient evidence. Do not repeat queries. Use get_task_detail for a specific card or missing notes or steps. No unsolicited dates or assumptions.",
   ]
     .filter(Boolean)
     .join("\n");
