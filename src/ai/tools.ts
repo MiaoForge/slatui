@@ -52,6 +52,7 @@ import {
   validateWritePlan,
   writePlanToInboxPayload,
 } from "../core/write-plan.ts";
+import { formatLocalIsoMs } from "./context.ts";
 import {
   type IntakeState,
   IntakeStateWireSchema,
@@ -885,7 +886,7 @@ export function buildReadTools(
       .safe()
       .optional()
       .describe(
-        "Exact relative [now, now+N hours) (needs time_field; not with start/before). Prefer over rounded before.",
+        "Exact relative [now, now+N hours) computed by program (needs time_field; not with start/before). Avoid manual before.",
       ),
     precise_time_only: z
       .boolean()
@@ -1081,11 +1082,28 @@ export function buildReadTools(
           queryRes.offset + boundedItems.length < queryRes.total
             ? queryRes.offset + boundedItems.length
             : null;
+        const tw = executedPlan?.timeWindow;
+        const timeWindowFact =
+          tw && (tw.startMs !== null || tw.beforeMs !== null)
+            ? {
+                field: tw.field,
+                start: tw.startMs !== null ? formatLocalIsoMs(new Date(tw.startMs)) : null,
+                before: tw.beforeMs !== null ? formatLocalIsoMs(new Date(tw.beforeMs)) : null,
+                half_open: true,
+              }
+            : undefined;
         return {
           ...(input.sort ? { sort: input.sort } : {}),
           ...(input.remaining_after ? { remaining_after: input.remaining_after } : {}),
           ...(input.status ? { status_filter: input.status } : {}),
           ...(resultMode ? { result_mode: resultMode } : {}),
+          ...(timeWindowFact ? { time_window: timeWindowFact } : {}),
+          ...(input.search?.trim() && queryRes.total === 0
+            ? {
+                search_hint:
+                  "No literal match under these filters. For descriptive lookup, retry a short concept term in the snapshot tasks' language; do not substitute exact literals, codes, IDs, or paths.",
+              }
+            : {}),
           total: queryRes.total,
           offset: queryRes.offset,
           next_offset: boundedNextOffset,

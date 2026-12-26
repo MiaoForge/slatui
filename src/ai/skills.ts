@@ -16,13 +16,27 @@ export interface SkillPromptOptions {
   intakeSchemaPrompt?: string;
 }
 
-function languageRule(lang: PromptLanguage, includeInternalKeyBan = false): string {
-  if (lang === "zh") {
-    return includeInternalKeyBan
-      ? "所有输出（标题、备注、清单、说明、反问及回答）使用自然简洁的中文；领域说明用「科研 / 开源 / 生活」，勿在自然语言中暴露 research / oss / life 或内部字段/工具名。"
-      : "所有输出（标题、备注、清单、说明及回答）使用自然简洁的中文。";
+function languageRule(
+  lang: PromptLanguage,
+  mode: "read_query" | "capture_and_revise" | "merge" | "decompose",
+) {
+  const query = mode === "read_query" || mode === "capture_and_revise";
+  if (lang === "en") {
+    return query
+      ? "Write new explanations and content strictly in English. Keep existing titles and direct quotes verbatim. Search terms may use the workspace language."
+      : "Write all outputs (titles, notes, checklists, explanations, and answers) strictly in English.";
   }
-  return "Write all outputs (titles, notes, checklists, explanations, and answers) strictly in English.";
+  const guide =
+    "领域说明用「科研 / 开源 / 生活」，勿在自然语言中暴露 research / oss / life 或内部字段/工具名。";
+  if (query) {
+    return (
+      "新写的说明和内容用自然简洁的中文。已有标题和直接引文逐字保留。检索词可用工作区语言。" +
+      (mode === "capture_and_revise" ? guide : "")
+    );
+  }
+  return mode === "merge"
+    ? `所有输出（标题、备注、清单、说明、反问及回答）使用自然简洁的中文；${guide}`
+    : "所有输出（标题、备注、清单、说明及回答）使用自然简洁的中文。";
 }
 
 function areaAndKindGuide(lang: PromptLanguage, areaField: "area" | "area_key"): string {
@@ -123,7 +137,7 @@ export function composeSkillPrompt(skill: BuiltinSkillId, options: SkillPromptOp
         trustLine,
         readOnly ? undefined : intakeSchemaPrompt,
         readRules(lang),
-        languageRule(lang, !readOnly),
+        languageRule(lang, skill),
       ]
         .filter(Boolean)
         .join("\n");
@@ -136,7 +150,7 @@ export function composeSkillPrompt(skill: BuiltinSkillId, options: SkillPromptOp
           : "You convert unstructured notes, emails, or messages into structured slatui tasks, optional project creation, and optional hard milestones. Convert relative dates using the current local time below.",
         trustLine,
         structuredDraftRules(lang),
-        languageRule(lang),
+        languageRule(lang, "decompose"),
       ].join("\n");
 
     case "checklist_split":
@@ -202,15 +216,15 @@ export function queryAccountingRule(
   return [
     terminalResults
       ? zh
-        ? "一次 query_tasks 能答全时优先用 answer_fields 列全所求字段，勿同传 result。仅作筛选或排序的字段不输出，排行未指定字段时给编号和标题。精确输出直接结束，勿加前言、汇总或动作。普通列表、建议、中间步骤、写前查证省略 result 和 answer_fields。time 必配 time_field，日程选 scheduled，截止选 due。仅列有时间的卡按时间排时，sort 与 time_field 同值（仅 due 或 scheduled）。要保留无时间项只设 sort，勿传 time_field。延后用 include_deferred=true、time_field=defer、start=now。未来 N 小时只用 next_hours=N 配 time_field，勿拼 start 或 before。绝对区间用 [start,before)，start/before 可填 now。仅明确钟点用 precise_time_only。排除项目用 exclude_project_ref。"
-        : "When one call to query_tasks suffices, prefer answer_fields for all requested fields, never alongside result. Omit fields used only to filter or sort. For rankings with no fields specified, give IDs and titles. Direct output ends the turn without preamble, summary or actions. For ordinary lists, advice, intermediate steps or pre-write checks omit result and answer_fields. time requires time_field: scheduled for appointments, due for deadlines. Only for dated entries in time order, match sort to time_field (due or scheduled only). To keep undated tasks use sort alone and omit time_field. Deferred: include_deferred=true, time_field=defer, start=now. Next N hours: only next_hours=N with time_field, omit start and before. Fixed ranges: [start,before), start/before accept now. Explicit clocks only: precise_time_only. Exclude via exclude_project_ref."
+        ? "一次 query_tasks 能答全时优先用 answer_fields 列全所求字段，勿同传 result。仅作筛选或排序的字段不输出，排行未指定字段时给编号和标题。精确输出直接结束，勿加前言、汇总或动作。普通列表、建议、中间步骤、写前查证省略 result 和 answer_fields。time 必配 time_field，日程选 scheduled，截止选 due。仅列有时间的卡按时间排时，sort 与 time_field 同值（仅 due 或 scheduled）。要保留无时间项只设 sort，勿传 time_field。延后用 include_deferred=true、time_field=defer、start=now。未来 N 小时只用 next_hours=N 配 time_field，勿传 start 或 before，勿用快照时间推算。固定时刻用 [start,before)，start/before 可填 now。仅明确钟点用 precise_time_only。排除项目用 exclude_project_ref。"
+        : "If one call to query_tasks suffices, prefer answer_fields for all requested fields, never alongside result. Omit fields used only to filter or sort. Rankings default to IDs and titles. Direct output ends the turn without preamble, summary or actions. For ordinary lists, advice, intermediate steps or pre-write checks omit result and answer_fields. time requires time_field: scheduled for appointments, due for deadlines. Only for dated entries in time order, match sort to time_field (due or scheduled only). To keep undated tasks use sort alone, omit time_field. Deferred: include_deferred=true, time_field=defer, start=now. Next N hours: next_hours=N with time_field, no start or before. Never calculate from snapshot time. Fixed times: [start,before), start/before accept now. Explicit clocks only: precise_time_only. Exclude via exclude_project_ref."
       : "",
     zh
       ? "跨类别日历总览用 query_agenda。指定日期的日程或截止、时间范围、排他上界、排序或分页用 query_tasks。按所问类别查，默认含仅日期项，要求明确钟点时除外。前 N 用 sort 和 limit，严格按全局 rank 输出，仅日期排在同日精确钟点后。日程与截止交集设 has_scheduled 和 has_due 为 true。"
       : "Use query_agenda for calendar overviews across categories. Use query_tasks for time ranges, appointments or deadlines on a specific date, exclusive bounds, sorting or paging. Match the category and include date-only entries unless exact clocks are required. Top N: sort and limit. Follow global rank exactly, date-only placeholders last each day. For both times set has_scheduled and has_due true.",
     zh
-      ? "筛选计数用 query_tasks。查当前状态用 status。假设某组全部完成后查剩余用 remaining_after=X，X 是该组完成前的原状态，勿填剩余状态，勿同传 status。排除用 unfinished_only=true 配 exclude_status。概况或跨组汇总用 get_workspace_overview。按关联排除，未挂看 unassigned_by_area。短字面检索，筛选条件勿作 search，未命中换短词或工作区语言重试。证据足即答，不重复查。指定卡直接用 get_task_detail，否则缺备注或步骤才查。勿加未要求的日期或假设。"
-      : "Use query_tasks for filtered counts. Filter by status for current matches. After hypothetical completion use remaining_after=X and omit status. X is the group’s original status, never a remaining status. Exclusions: unfinished_only=true with exclude_status. get_workspace_overview for workspace or cross-group summaries. Check links and unassigned_by_area. Use short literal terms, never filters as search. Retry misses with shorter terms or workspace language. Answer on sufficient evidence. Do not repeat queries. Use get_task_detail for a specific card or missing notes or steps. No unsolicited dates or assumptions.",
+      ? "筛选计数用 query_tasks。查当前状态用 status。假设某组全部完成后查剩余用 remaining_after=X，X 是该组完成前的原状态，勿填剩余状态，勿同传 status。排除用 unfinished_only=true 配 exclude_status。概况或跨组汇总用 get_workspace_overview。按关联排除，未挂看 unassigned_by_area。描述检索优先用快照卡片语言中有区分度的短词，未命中换词。原文、代码、路径和编号保持原样，译名不能作证。筛选条件勿作 search。证据足即答，不重复查。指定卡直接用 get_task_detail，否则缺备注或步骤才查。勿加未要求的日期或假设。"
+      : "Use query_tasks for filtered counts. Filter by status for current matches. After hypothetical completion use remaining_after=X and omit status. X is the group’s original status, never a remaining status. Exclusions: unfinished_only=true with exclude_status. get_workspace_overview for workspace or cross-group summaries. Check links and unassigned_by_area. For descriptions use short distinctive terms in the language of snapshot cards. Retry misses with new terms. Keep quotes, code, paths and IDs exact. Translations are not evidence. Never use filters as search. Answer on sufficient evidence. Do not repeat queries. Use get_task_detail for a specific card or missing notes or steps. No unsolicited dates or assumptions.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -230,6 +244,6 @@ export function composeIntakeMergePrompt(lang: PromptLanguage, { itemTimes = fal
     intakeFormattingRules(lang),
     itemTimes ? timesRule(lang) : zoneRule(lang),
     areaAndKindGuide(lang, "area"),
-    languageRule(lang, true),
+    languageRule(lang, "merge"),
   ].join("\n");
 }

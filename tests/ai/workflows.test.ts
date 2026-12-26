@@ -38,7 +38,7 @@ import {
   moveNodeStatus,
   updateNode,
 } from "../../src/core/repos/nodes.ts";
-import { formatQueryDisplayTime } from "../../src/core/services/query.ts";
+import { formatQueryDisplayTime, parseQueryBound } from "../../src/core/services/query.ts";
 import { buildReport } from "../../src/core/services/report.ts";
 
 function makeConfig(cliWriteMode: "confirm" | "smart" | "inbox" = "confirm") {
@@ -4806,6 +4806,170 @@ test("remaining_after=X followed by terminal status=X degrades across project re
       const finalPrompt = JSON.stringify(alias.model.doStreamCalls[2]?.prompt);
       expect(finalPrompt).toContain('"remaining_after":"backlog"');
       expect(finalPrompt).toContain('"status_filter":"backlog"');
+    }
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("snapshot Now header is lossless local ISO+offset and query_tasks emits search_hint and time_window only when applicable", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-26T02:51:21.045Z");
+    const pubScope = workspaceScope(db, config, "oss", true);
+    const skeleton = buildWorkspaceContextSkeleton(db, config, now, pubScope);
+    const firstLine = skeleton.split("\n")[0] ?? "";
+    const nowMatch = /^Now: (\S+) \((Sun|Mon|Tue|Wed|Thu|Fri|Sat)\)$/.exec(firstLine);
+    expect(nowMatch?.[1]).toBeTruthy();
+    expect(parseQueryBound(nowMatch?.[1] ?? "", now, "start")).toBe(now.getTime());
+
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Secret needle",
+      privacy: "private",
+    });
+    const pubTask = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Public guide",
+      due_at: new Date(now.getTime() + 24 * 3_600_000 - 1).toISOString(),
+      privacy: "public",
+    });
+
+    const tools = buildReadTools(db, config, now, pubScope, { enableTerminalResults: true });
+    const exec = tools.query_tasks?.execute as (inp: Record<string, unknown>) => Promise<{
+      total: number;
+      search_hint?: string;
+      time_window?: {
+        field: string;
+        start: string | null;
+        before: string | null;
+        half_open: boolean;
+      };
+      tasks: Array<{ seq_id: number }>;
+    }>;
+
+    // Zero hit under restricted cloud scope emits non-echoing hint without leaking private task.
+    const zeroHit = await exec({ search: "Secret needle" });
+    expect(zeroHit.total).toBe(0);
+    expect(zeroHit.search_hint).toContain("under these filters");
+    expect(zeroHit.search_hint).not.toContain("Secret needle");
+    expect(zeroHit.time_window).toBeUndefined();
+
+    // Out-of-page, hit, and omitted/blank search must NOT emit search_hint.
+    expect((await exec({ search: "Public", offset: 5 })).search_hint).toBeUndefined();
+    expect((await exec({ search: "Public" })).search_hint).toBeUndefined();
+    expect((await exec({ search: "   " })).search_hint).toBeUndefined();
+    expect((await exec({})).search_hint).toBeUndefined();
+
+    // Relative next_hours returns exact lossless bounds including the tail ms before +24h.
+    const relWin = await exec({ time_field: "due", next_hours: 24 });
+    expect(relWin.tasks.map((t) => t.seq_id)).toEqual([pubTask.seq_id]);
+    expect(relWin.time_window?.field).toBe("due");
+    expect(relWin.time_window?.half_open).toBe(true);
+    expect(parseQueryBound(relWin.time_window?.start ?? "", now, "start")).toBe(now.getTime());
+    expect(parseQueryBound(relWin.time_window?.before ?? "", now, "before")).toBe(
+      now.getTime() + 24 * 3_600_000,
+    );
+
+    // Explicit rounded absolute before stays untouched.
+    const absBeforeIso = "2026-12-27T02:51:00.000Z";
+    const absWin = await exec({ time_field: "due", start: "now", before: absBeforeIso });
+    expect(absWin.total).toBe(0);
+    expect(parseQueryBound(absWin.time_window?.before ?? "", now, "before")).toBe(
+      Date.parse(absBeforeIso),
+    );
+
+    // One-sided windows emit null for the omitted end; unbounded time_field omits time_window.
+    const startOnly = await exec({ time_field: "due", start: "now" });
+    expect(startOnly.time_window?.before).toBeNull();
+    expect(parseQueryBound(startOnly.time_window?.start ?? "", now, "start")).toBe(now.getTime());
+    const beforeOnly = await exec({ time_field: "due", before: absBeforeIso });
+    expect(beforeOnly.time_window?.start).toBeNull();
+    expect(parseQueryBound(beforeOnly.time_window?.before ?? "", now, "before")).toBe(
+      Date.parse(absBeforeIso),
+    );
+    expect((await exec({ time_field: "due" })).time_window).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});
+
+test("zero-hit answer_fields search exposes search_hint on retry, stays read-only, and passes matched facts without hint", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig("smart");
+    const now = new Date("2026-12-26T02:51:21.045Z");
+    const proj = createNode(db, {
+      area_key: "oss",
+      node_type: "project",
+      title: "Studio",
+      slug: "studio",
+      privacy: "public",
+    });
+    const target = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      parent_id: proj.id,
+      title: "键位映射调整",
+      privacy: "public",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    const inputs = [
+      { area_key: "oss", search: "keyboard layout", answer_fields: ["id", "title", "project"] },
+      { area_key: "oss", search: "键位", answer_fields: ["id", "title", "project"] },
+    ];
+    const loop = makeQueryLoopModel(inputs, { maxSteps: inputs.length + 1 });
+    await runNaturalLanguageCli(db, config, "Find the keyboard layout card and its project", {
+      now,
+      lang: "en",
+      enableTerminalResults: true,
+      isTTY: true,
+      writeMode: "smart",
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => loop.model,
+    });
+
+    expect(loop.getStep()).toBe(3);
+    const getLastToolValue = (stepIdx: number) => {
+      const toolMsgs = (loop.model.doStreamCalls[stepIdx]?.prompt ?? []).filter(
+        (m) => m.role === "tool",
+      );
+      const lastPart = toolMsgs.at(-1)?.content.find((p) => p.type === "tool-result");
+      return lastPart?.type === "tool-result"
+        ? (lastPart.output as { value?: Record<string, unknown> })?.value
+        : undefined;
+    };
+
+    const step2ToolVal = getLastToolValue(1);
+    expect(step2ToolVal?.total).toBe(0);
+    expect(step2ToolVal?.search_hint).toContain("under these filters");
+    expect(String(step2ToolVal?.search_hint)).not.toContain("keyboard layout");
+
+    const step3ToolVal = getLastToolValue(2);
+    expect(step3ToolVal?.search_hint).toBeUndefined();
+    expect(step3ToolVal).toMatchObject({
+      total: 1,
+      tasks: [
+        {
+          seq_id: target.seq_id,
+          title: "键位映射调整",
+          project: "@studio",
+        },
+      ],
+    });
+
+    for (const stepIdx of [1, 2]) {
+      const toolNames = (loop.model.doStreamCalls[stepIdx]?.tools ?? []).map((t) => t.name);
+      expect(toolNames).not.toContain("propose_changes");
+      expect(toolNames).not.toContain("submit_intake");
+      expect(toolNames).not.toContain("ask_user");
     }
     expect(totalChanges()).toBe(beforeChanges);
   } finally {

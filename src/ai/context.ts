@@ -41,17 +41,21 @@ function earliestTaskTimeMs(task: BoardTaskItem): number {
   return times.length > 0 ? Math.min(...times) : Number.POSITIVE_INFINITY;
 }
 
-function formatNowHeader(now: Date): string {
-  const offsetMin = -now.getTimezoneOffset();
+/** Formats a Date in local timezone with seconds, milliseconds, and ±HH:MM offset for lossless round-tripping. */
+export function formatLocalIsoMs(dt: Date): string {
+  const offsetMin = -dt.getTimezoneOffset();
   const sign = offsetMin >= 0 ? "+" : "-";
   const absMin = Math.abs(offsetMin);
-  const hh = String(Math.floor(absMin / 60)).padStart(2, "0");
-  const mm = String(absMin % 60).padStart(2, "0");
-  const tz = mm === "00" ? `UTC${sign}${Number(hh)}` : `UTC${sign}${hh}:${mm}`;
-  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const offH = String(Math.floor(absMin / 60)).padStart(2, "0");
+  const offM = String(absMin % 60).padStart(2, "0");
+  const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  const timeStr = `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}:${String(dt.getSeconds()).padStart(2, "0")}.${String(dt.getMilliseconds()).padStart(3, "0")}`;
+  return `${dateStr}T${timeStr}${sign}${offH}:${offM}`;
+}
+
+function formatNowHeader(now: Date): string {
   const day = WEEKDAYS[now.getDay()] ?? "";
-  return `Now: ${dateStr} (${day}) ${timeStr} ${tz}`;
+  return `Now: ${formatLocalIsoMs(now)} (${day})`;
 }
 
 /**

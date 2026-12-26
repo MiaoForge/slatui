@@ -230,6 +230,15 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   与字段不匹配，返回可重试错误。程序只能核验模型声明的字段，模型漏报时答复仍可能不完整。
 - `query_tasks` 对标题、备注、标签、外部引用和清单条目启用字面检索，转义 SQLite `LIKE`
   中的 `%`、`_` 和反斜杠。数字和 `#数字` 还会匹配卡号，单独的 `#` 和 `#非数字` 按原文查找。
+  当 `search` 去除首尾空白后非空，且权限和条件过滤后的总数为零时，工具结果附带
+  `search_hint`。提示只说明本次筛选未命中，不回显输入、额外查库或透露范围外的卡片。
+  翻页超出范围但总数大于零时没有提示。直接输出仍按原规则结束本轮，只有继续调用模型时
+  它才能看到提示并决定是否换词。
+- 工作区快照首行 `Now:` 和工具使用同一请求时刻。快照用带本地时区偏移的 ISO 时间，
+  精确到毫秒。指定 `start`、`before` 或 `next_hours` 时，`query_tasks` 在工具结果中
+  附上实际执行的 `time_window`，包含时间字段 `field`、含起点的 `start`、不含终点的
+  `before` 以及 `half_open: true`。未指定的一端为 `null`。滚动时长由程序计算，用户
+  明确指定的上界保持不变。
 - 默认及 `sort: "id"` 按编号升序，`newest` 按编号降序。`priority` 按优先级从高到低，
   同级按编号升序。只有明确要求同级再比截止时间时使用 `priority_due`，同级无截止的排在
   该级最后，截止相同再按编号升序。`due` 和 `scheduled` 按相应时间升序，缺少时间的排最后。
@@ -455,13 +464,16 @@ export const ChecklistSplitSchema = z.object({
   `queryAccountingRule(lang, { terminalResults })` 仅在支持终态输出的入口说明
   `answer_fields` 与 `result`。只读查询不注入建卡规则或 `submit_intake`、`propose_changes`、
   `ask_user` 等工具说明，也不加载 `intake.yaml`，损坏的录入配置不阻塞查询。
+- **问答和录入修订共用的语言规则**只约束模型新写的内容。已有标题和直接引文逐字保留。
+  描述性检索优先用快照里卡片所用语言的短关键词，未命中可换词。精确引文、代码、路径和
+  编号按原文查找。译词只用来检索，答复依据可见卡片和工具返回的事实。
 - **`capture_and_revise`（可写 `slt <text>` / `slt do`）**：按 `allowClarification` 开关切换澄清规则（非 TTY 与续轮/修订轮不指令调用 `ask_user`），启用 `captureItemCheckRule(lang, { itemTimes: true })` 并与动态 `intake.yaml` 槽位说明拼装；明确纯新建走 `submit_intake`（优先 `items[].times[]`）、修改或混合新建+修改仅交一份 `propose_changes`。无指定时区用本地 `YYYY-MM-DD` + 明确 `HH:mm`，明确 UTC/GMT 或固定偏移时保留原区日期与 `HH:mm UTC` / `HH:mm GMT±HH:mm` 由程序换算，模糊时段/时长留 `notes`，回执由程序生成。
 - **`decompose_ingest` / `checklist_split` / `daily_triage` / `report_polish`**：各自使用最小必要规则集合与安全边界，不暴露不可用工具。
 - **`composeIntakeMergePrompt`**：供澄清/修订 JSON 合并专用，启用 `{ itemTimes: true }` 复用共享排版/领域/时间规则且不提及任何工具名。
 
 每次调用 AI 前，由 `src/ai/context.ts` 构造一份控制在 **~350–500 tokens** 的轻量工作区骨架注入 System Prompt（包含当前本机日期与时区，确保“下周三 / 明天”时间换算精准）：
 
-- **当前时间**：`Now: 2026-12-19 (Sat) 02:14 UTC+8`
+- **当前时间**：`Now: 2026-12-19T02:14:00.000+08:00 (Sat)`
 - **Areas**：`research (private) | oss (public) | life (private)`
 - **活跃 Projects & Stages**：仅列 `{ slug, area, title, next_ddl, stages[] }`
 - **关注会议**：`CVPR '27 (12d), SIGGRAPH (34d), ICCV '27 (88d)...`

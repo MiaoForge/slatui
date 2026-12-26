@@ -70,6 +70,8 @@ describe("ai/skills built-in prompt composition", () => {
           /ZTE|submit_intake|propose_changes|ask_user|slt undo|query_tasks|answer_fields|id_time/,
         );
       }
+      for (const prompt of [merge, composeSkillPrompt("decompose_ingest", { lang })])
+        expect(prompt).toContain(lang === "zh" ? "所有输出" : "Write all outputs");
       expect(merge).toContain(lang === "zh" ? "原时区日期" : "source-zone calendar date");
       expect(merge).toContain(lang === "zh" ? "无指定时区时" : "Default to local dates");
       expect(merge).toContain(lang === "zh" ? "勿只把时区写入" : "Never keep zones only");
@@ -99,7 +101,15 @@ describe("ai/skills built-in prompt composition", () => {
       });
       const quiet = composeSkillPrompt("capture_and_revise", { lang });
       for (const prompt of [read, write, quiet]) {
-        expect(prompt).not.toMatch(/ZTE|2026-12-22/);
+        expect(prompt).not.toMatch(/ZTE|2026-12-22|所有输出|Write all outputs/);
+        expect(prompt).toContain(
+          lang === "zh" ? "新写的说明和内容" : "new explanations and content",
+        );
+        expect(prompt).toContain(
+          lang === "zh"
+            ? "已有标题和直接引文逐字保留。检索词可用工作区语言"
+            : "existing titles and direct quotes verbatim. Search terms may use the workspace language",
+        );
       }
       expect(read).toContain('sort="priority"');
       expect(write).toContain(lang === "zh" ? "仅用 ask_user" : "without proposing changes");
@@ -173,6 +183,10 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toMatch(/(?:前 N|top N)[^。\n.]*sort[^。\n.]*limit/i);
       expect(terminal).toMatch(/next_hours=N[^。\n.]*time_field[^。\n.]*start[^。\n.]*before/);
       expect(terminal).toContain("[start,before)");
+      expect(terminal).toContain(
+        lang === "zh" ? "勿用快照时间推算" : "Never calculate from snapshot time",
+      );
+      expect(terminal).toContain(lang === "zh" ? "固定时刻" : "Fixed times");
       expect(terminal).toContain(
         lang === "zh"
           ? "日程选 scheduled，截止选 due"
@@ -462,7 +476,22 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).not.toMatch(/汇总用 get_workspace_overview，按|overview for totals/);
           for (const field of ["rank", "sort", "limit", "has_due", "has_scheduled"])
             expect(sys).toContain(field);
-          expect(sys).toContain(lang === "zh" ? "短字面" : "short literal");
+          for (const term of lang === "zh"
+            ? [
+                "快照卡片语言",
+                "有区分度的短词",
+                "未命中换词",
+                "原文、代码、路径和编号",
+                "译名不能作证",
+              ]
+            : [
+                "snapshot cards",
+                "short distinctive",
+                "Retry misses",
+                "quotes, code, paths and IDs",
+                "Translations are not evidence",
+              ])
+            expect(sys).toContain(term);
           expect(sys).toContain(lang === "zh" ? "不重复" : "Do not repeat");
           expect(sys).toContain(
             lang === "zh" ? "日历总览用 query_agenda" : "query_agenda for calendar overviews",
@@ -490,7 +519,6 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).not.toContain("id_status");
           expect(sys).toContain("exclude_status");
           expect(sys).toContain("unfinished_only=true");
-          expect(sys).toContain(lang === "zh" ? "工作区语言" : "workspace language");
           expect(sys).toContain(lang === "zh" ? "筛选条件" : "filters as search");
           expect(sys).not.toMatch(
             /日程用 query_agenda|query_agenda.*for schedules|换算相对日期|Convert relative dates/,
