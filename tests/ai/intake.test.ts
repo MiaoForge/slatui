@@ -2111,6 +2111,55 @@ describe("Declarative Intake Paradigm Engine", () => {
         ["Please file before tomorrow 14:00"],
       );
       expect(beforeWithClock?.due_at).toBe(new Date(2026, 11, 27, 14, 0, 0).toISOString());
+
+      // 10. Compound modifier evidence ("下个月第一周的周二，十点半") must not override valid ISO to bare "周二", while standalone "下周一下午" still corrects.
+      const compoundMonthWeek = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "chore",
+          items: [
+            {
+              archetype: "chore",
+              title: "换身份证",
+              area: "life",
+              times: [
+                {
+                  role: "scheduled",
+                  date: "2027-01-05",
+                  time_window: "10:30",
+                  evidence: "下个月第一周的周二，十点半",
+                },
+              ],
+            },
+          ],
+        },
+        ["下个月第一周的周二，十点半去柜台换身份证，上午啊。"],
+      );
+      expect(compoundMonthWeek?.scheduled_at).toBe(new Date(2027, 0, 5, 10, 30, 0).toISOString());
+
+      const nextMonAfternoon = compileWithTexts(
+        {
+          shape: "single_card",
+          archetype: "event",
+          items: [
+            {
+              archetype: "event",
+              title: "组会",
+              area: "research",
+              times: [
+                {
+                  role: "scheduled",
+                  date: "2026-12-29",
+                  time_window: "15:00",
+                  evidence: "下周一下午",
+                },
+              ],
+            },
+          ],
+        },
+        ["下周一下午 3 点组会"],
+      );
+      expect(nextMonAfternoon?.scheduled_at).toBe(new Date(2026, 11, 28, 15, 0, 0).toISOString());
     } finally {
       db.close();
     }

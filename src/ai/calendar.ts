@@ -424,6 +424,46 @@ const UNSUPPORTED_PREFIX_RE =
 const UNSUPPORTED_SUFFIX_RE =
   /^\s*(?:之后|以后|后\s*\d+\s*天|前\s*\d+\s*天|前[一二三两]天|后[一二三两]天|上旬|中旬|下旬)/;
 
+// Narrow compound/ordinal/recurrence/unit-offset guards scoped strictly to bare weekday tokens of each language,
+// avoiding false positives on ordinary nouns ending in "本"/"周"/"月"/"季" or English "in the first <room>".
+const ZH_WEEKDAY_ORDINAL_PREFIX_RE =
+  /(?:(?:第\s*[一二三四五六七八九十\d]+|最后\s*一?|首)\s*个?\s*(?:周|星期|礼拜)|(?:第\s*[一二三四五六七八九十\d]+|最后\s*一?)\s*个)\s*(?:的|之)?\s*$/;
+const ZH_WEEKDAY_REPEAT_PREFIX_RE = /(?:每隔|每|逢|隔)\s*(?:个|周|星期|礼拜)?\s*(?:的|之)?\s*$/;
+const ZH_WEEKDAY_UNIT_PREFIX_RE =
+  /(?:\d{4}\s*年|(?:\d{1,2}|[一二三四五六七八九十]{1,2})\s*(?:个?月|季度)|(?:今年|明年|去年|下个?月|上个?月|本个?月|这个?月)(?:\s*(?:初|中旬?|底|末))?|(?:上|中|下)旬|第\s*[一二三四\d]\s*季度)\s*(?:的|之)?\s*$/;
+const ZH_WEEKDAY_OFFSET_PREFIX_RE =
+  /(?:[一二三两四五六七八九十\d]+\s*(?:天|日|周|星期|礼拜|个?月|年)|(?:周|星期|礼拜)[一二三四五六日天]|\d+\s*[日号])\s*(?:之后|以后|[前后])\s*(?:的|之)?\s*$/;
+
+const EN_ORDINAL_OR_REL = "(?:first|second|third|fourth|fifth|last|next|this|\\d+(?:st|nd|rd|th))";
+const EN_TIME_UNIT = `(?:week|month|year|${EN_MONTH_PATTERN})`;
+const EN_WEEKDAY_PREFIX_RE =
+  /\b(?:every|each|first|second|third|fourth|fifth|final|following|\d+(?:st|nd|rd|th)|(?:next|last|this)\s+(?:week|month|year)['’]?s?|(?:a|one|two|three|four|\d+)\s+(?:days?|weeks?|months?|years?)\s+(?:from|after|before))\s+$/i;
+const EN_WEEKDAY_SUFFIX_RE = new RegExp(
+  `^\\s+(?:(?:of|in)\\s+(?:the\\s+)?(?:${EN_ORDINAL_OR_REL}\\s+)?${EN_TIME_UNIT}|after\\s+next|(?:next|this)\\s+(?:week|month|year))\\b`,
+  "i",
+);
+
+function hasUnsupportedWeekdayContext(
+  phrase: string,
+  beforeIdx: string,
+  afterIdx: string,
+): boolean {
+  // Reuse existing weekday regexes: group 3 is bare Chinese weekday; English without group 1 is bare.
+  if (ZH_WEEKDAY_RE.exec(phrase)?.[3]) {
+    return (
+      ZH_WEEKDAY_ORDINAL_PREFIX_RE.test(beforeIdx) ||
+      ZH_WEEKDAY_REPEAT_PREFIX_RE.test(beforeIdx) ||
+      ZH_WEEKDAY_UNIT_PREFIX_RE.test(beforeIdx) ||
+      ZH_WEEKDAY_OFFSET_PREFIX_RE.test(beforeIdx)
+    );
+  }
+  const enMatch = EN_WEEKDAY_RE.exec(phrase);
+  if (enMatch && !enMatch[1]) {
+    return EN_WEEKDAY_PREFIX_RE.test(beforeIdx) || EN_WEEKDAY_SUFFIX_RE.test(afterIdx);
+  }
+  return false;
+}
+
 function normalizeWhitespace(raw: string): string {
   return raw.replace(/\s+/g, " ").trim();
 }
@@ -437,7 +477,11 @@ function buildEvidenceHintAtToken(
   const startIdx = match.index ?? 0;
   const beforeIdx = fullText.slice(0, startIdx);
   const afterIdx = fullText.slice(startIdx + phrase.length);
-  if (UNSUPPORTED_PREFIX_RE.test(beforeIdx) || UNSUPPORTED_SUFFIX_RE.test(afterIdx)) {
+  if (
+    UNSUPPORTED_PREFIX_RE.test(beforeIdx) ||
+    UNSUPPORTED_SUFFIX_RE.test(afterIdx) ||
+    hasUnsupportedWeekdayContext(phrase, beforeIdx, afterIdx)
+  ) {
     return null;
   }
   const parsed = resolveCalendarDate(phrase, now);

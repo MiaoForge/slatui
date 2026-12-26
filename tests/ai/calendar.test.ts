@@ -162,4 +162,85 @@ describe("ai/calendar", () => {
       "2026-12-30",
     );
   });
+
+  test("findVerifiedCalendarEvidence rejects compound/ordinal weekday modifiers while keeping standalone phrases and adjacent independent dates", () => {
+    const compound: Array<[string, string]> = [
+      ["下个月第一周的周二，十点半", "下个月第一周的周二，十点半去柜台换身份证，上午啊。"],
+      ["周二", "下个月第一周的周二，十点半去柜台换身份证，上午啊。"],
+      ["星期二", "下月第二周 星期二去办理"],
+      ["星期二", "下个月第一个星期的星期二十点半开会"],
+      ["周二", "下个月第二个礼拜的周二十点半开会"],
+      ["周二", "下个月最后一周的周二十点半开会"],
+      ["礼拜三", "下个月首周礼拜三交材料"],
+      ["周二", "一月第一个周二开会"],
+      ["周二", "一月的周二复盘"],
+      ["周二", "第一季度的周二复盘"],
+      ["周五", "2027年最后一个周五复盘"],
+      ["周二", "每周的周二例会"],
+      ["周五", "两周后的周五交付"],
+      ["Tuesday", "first Tuesday of next month"],
+      ["Tuesday", "Tuesday of the first week of next month"],
+      ["Monday", "Monday in January"],
+      ["Friday", "every Friday standup"],
+      ["Wednesday", "Wednesday next week"],
+      ["周五", "周二后的周五复盘"],
+      ["周二", "12号之后的周二交表"],
+      ["Tuesday", "Schedule next month’s second Tuesday at 10:30."],
+      ["Tuesday", "Tuesday after next"],
+      ["Friday", "Friday this week"],
+      ["Tuesday", "a week from Tuesday"],
+    ];
+    for (const [quote, text] of compound) {
+      expect(findVerifiedCalendarEvidence(quote, [text], sat)).toBeNull();
+      expect(extractSingleCalendarEvidence(text, sat)).toBeNull();
+    }
+
+    // Valid standalone phrases, ordinary nouns ending in "本"/"周", and "in the first <room>" must keep resolving.
+    expect(findVerifiedCalendarEvidence("下周一下午", ["下周一下午去拿报告"], sat)?.ymd).toBe(
+      "2026-12-28",
+    );
+    expect(findVerifiedCalendarEvidence("明天", ["笔记本明天十点半送修"], sat)?.ymd).toBe(
+      "2026-12-27",
+    );
+    expect(findVerifiedCalendarEvidence("下周二", ["约小周下周二上午十点半开会"], sat)?.ymd).toBe(
+      "2026-12-29",
+    );
+    expect(
+      findVerifiedCalendarEvidence("下周一", ["把我的笔记本下周一上午十点半送修"], sat)?.ymd,
+    ).toBe("2026-12-28");
+    expect(findVerifiedCalendarEvidence("周三", ["约小季周三上午十点半开会"], sat)?.ymd).toBe(
+      "2026-12-30",
+    );
+    expect(findVerifiedCalendarEvidence("周二", ["约小月周二上午十点半开会"], sat)?.ymd).toBe(
+      "2026-12-29",
+    );
+    expect(
+      findVerifiedCalendarEvidence(
+        "Tuesday",
+        ["Meet Tuesday in the first conference room at 10:30."],
+        sat,
+      )?.ymd,
+    ).toBe("2026-12-29");
+    expect(
+      findVerifiedCalendarEvidence(
+        "tomorrow",
+        ["Meet tomorrow in the first conference room at 10:30."],
+        sat,
+      )?.ymd,
+    ).toBe("2026-12-27");
+    expect(findVerifiedCalendarEvidence("周二", ["买下这个周二去取"], sat)?.ymd).toBe("2026-12-29");
+    expect(
+      findVerifiedCalendarEvidence("明天", ["明天寄票，下个月第一周的周二去换证"], sat)?.ymd,
+    ).toBe("2026-12-27");
+    expect(
+      findVerifiedCalendarEvidence("周三先确认", ["下个月第一周的周二到场，周三先确认名单"], sat)
+        ?.ymd,
+    ).toBe("2026-12-30");
+    expect(findVerifiedCalendarEvidence("这周一", ["下月开会，这周一上午取文件"], sat)?.ymd).toBe(
+      "2026-12-21",
+    );
+    expect(
+      findVerifiedCalendarEvidence("周二", ["下个月第一周的周二，明天先准备材料"], sat),
+    ).toBeNull();
+  });
 });
