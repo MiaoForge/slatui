@@ -18,8 +18,9 @@ import {
   resolveProjectRef,
 } from "../core/repos/nodes.ts";
 import { DecomposeDraftModelSchema } from "../core/schemas/draft.ts";
-import { DEFAULT_QUERY_LIMIT } from "../core/services/query.ts";
+import { DEFAULT_QUERY_LIMIT, type TaskQueryPlan } from "../core/services/query.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
+import type { NodeStatus } from "../core/types.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
 import {
   applyDeterministicSlotAnswers,
@@ -69,6 +70,18 @@ import {
   type StagedWritePlan,
   saveStagedPlanToInbox,
 } from "./tools.ts";
+
+function toRemainingScope(plan: Readonly<TaskQueryPlan>, targetStatus: NodeStatus) {
+  const { status: _status, ...boardScope } = plan.boardOptions;
+  const { unfinished_only: _unfinished, ...filters } = plan.filters;
+  return {
+    targetStatus,
+    boardScope: { ...boardScope, search: boardScope.search?.trim() || undefined },
+    excludedProjectId: plan.excludedProjectId,
+    filters,
+    timeWindow: plan.timeWindow,
+  };
+}
 
 function normalizeQueryTasksInput(input: unknown): unknown {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -409,6 +422,8 @@ export async function runNaturalLanguageCli(
     let stepLegacyListCount = 0;
     let stepAnswerFieldsCount = 0;
     let stepNonTerminalAnswerFields = false;
+    let stepConflictsWithRemainingAfter = false;
+    const remainingAfterScopes: Array<ReturnType<typeof toRemainingScope>> = [];
     let stepSawQueryToolError = false;
     let sawOutputContract = false;
     let stepTerminalText: string | null = null;
@@ -432,6 +447,16 @@ export async function runNaturalLanguageCli(
       onAnswerFieldsQuery: () => {
         stepAnswerFieldsCount += 1;
         sawOutputContract = true;
+      },
+      onQuerySucceeded: (plan, meta) => {
+        if (meta.remainingAfter) {
+          remainingAfterScopes.push(toRemainingScope(plan, meta.remainingAfter));
+        } else if (meta.isTerminal && plan.boardOptions.status) {
+          const candidate = toRemainingScope(plan, plan.boardOptions.status);
+          if (remainingAfterScopes.some((prev) => isDeepStrictEqual(prev, candidate))) {
+            stepConflictsWithRemainingAfter = true;
+          }
+        }
       },
       onTerminalQuery: (text) => {
         stepTerminalCount += 1;
@@ -533,7 +558,7 @@ export async function runNaturalLanguageCli(
                 stepPlanCount > 0 ||
                 stepIntakeCount > 0 ||
                 stepClarifyCount > 0 ||
-                stepReadCount === 1)) ||
+                (stepReadCount === 1 && !stepConflictsWithRemainingAfter))) ||
               (hasResultIntent &&
                 (stepPlanCount > 0 || stepIntakeCount > 0 || stepClarifyCount > 0)));
           return (
@@ -677,9 +702,10 @@ export async function runNaturalLanguageCli(
             (stepTerminalCount > 1 ||
               (stepTerminalCount === 1 && stepReadCount > 1) ||
               stepLegacyListCount > 0 ||
-              stepNonTerminalAnswerFields)
+              stepNonTerminalAnswerFields ||
+              stepConflictsWithRemainingAfter)
           ) {
-            // Multiple pure-read calls, legacy result="list", or non-exact answer_fields degrade to read-only synthesis.
+            // Multiple pure-read calls, legacy result="list", non-exact answer_fields, or status=X after remaining_after=X degrade to read-only synthesis.
             degradedTerminal = true;
             clearBufferedText();
           } else if (
@@ -708,6 +734,7 @@ export async function runNaturalLanguageCli(
           stepLegacyListCount = 0;
           stepAnswerFieldsCount = 0;
           stepNonTerminalAnswerFields = false;
+          stepConflictsWithRemainingAfter = false;
           stepSawQueryToolError = false;
           stepTerminalText = null;
           stepHasWriteError = false;

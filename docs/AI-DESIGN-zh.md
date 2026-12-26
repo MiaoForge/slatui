@@ -214,7 +214,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
-| `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询今日及未来 N 天日程、截止与未来延后项 | `days?`, `event_type?`, `area_key?` |
+| `query_agenda` | 按本地自然日半开区间 `[今天 00:00, 第 N+1 天 00:00)` 查询日历总览。省略 `event_type` 时会同时列出日程、截止和未来延后项 | `days?`, `event_type?`, `area_key?` |
 | `query_activity` | 按时间范围与 Area 聚合完成/流转流水（支撑组会汇报与复盘） | `since_days`, `area_key?`, `project_ref?` |
 
 **`src/core/services/query.ts` 与精确查询（`result` 终态模式）边界**：
@@ -251,6 +251,11 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   步数/调用预算约束的只读汇总（保留各自有界结果、丢弃已被替代的中间文字，并禁止后续步骤
   触发写工具或 `ask_user`）。若 `answer_fields` 需要汇总，后续步骤不能用字段更少的
   直接输出提前结束本轮。
+- 同一轮已成功查询 `remaining_after=X` 后，若模型在相同筛选范围内又要求直接输出
+  `status=X`，后一次查到的是假设已完成的那组任务。此时转为只读汇总，保留两组有界结果，
+  分别用 `remaining_after` 和 `status_filter` 标明含义。范围比较复用执行成功的查询计划，
+  包含解析后的项目、领域、时间窗口和其他筛选条件，忽略输出字段、排序和分页。
+  失败的查询不形成依据。程序不替模型选择其中一组，自由文本仍需核对。
 - 显式传过 `answer_fields` 或 `result`（含旧 `list`）后，本轮剩余步骤保持只读。
   即使 SDK 拒绝了参数，也要丢弃该步的猜测文字，并允许在只读范围内修正查询。
   终态查询与写入、澄清或无效工具混用时整轮拒绝，零写入。普通写前查证省略两个字段，
@@ -261,10 +266,13 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   `time_field`，按真实耗时毫秒生成 `[now, now + N * 3600_000)` 半开区间，覆盖跨年与 DST；
   禁止与 `start` / `before` 并用并校验日期溢出）、`start` / `before` 字面量 `now`（请求时刻
   毫秒精度）及 `exclude_status`（在授权后的任务过滤中剔除指定状态，可与 `unfinished_only: true`
-  组合直接计算剩余任务）与 `remaining_after`（`waiting` / `in_progress` / `backlog`，
-  等价于授权后 `unfinished_only=true` 加对应 `exclude_status`，再排序分页；拒绝同传
-  `status`、冲突 `exclude_status` 或 `unfinished_only=false`）。扫描前拒绝缺 `time_field`、
-  时间窗冲突、同状态 `status`/`exclude_status` 矛盾、`status="done"` 与 `unfinished_only=true`、
+  组合直接计算剩余任务）与 `remaining_after`（`waiting` / `in_progress` / `backlog`）。
+  `status` 筛选当前状态。`remaining_after` 取假设完成的那组任务的原状态，等价于授权后
+  `unfinished_only=true` 加对应 `exclude_status`，再排序分页。例如假设等待项全部完成，
+  传 `remaining_after="waiting"` 即可得到其他未完成项。同传 `status`、冲突的
+  `exclude_status` 或 `unfinished_only=false` 时仍拒绝执行，提示如何按原问题重试。
+  扫描前拒绝缺 `time_field`、时间窗冲突、同状态 `status`/`exclude_status` 矛盾、
+  `status="done"` 与 `unfinished_only=true`、
   `has_checklist=false` 与 `has_open_steps=true`、
   `time_field="due"` 与 `has_due=false`、`time_field="scheduled"` 与 `has_scheduled=false` 及
   非法分页参数，同时保留合法交叉筛选（如 `has_scheduled: true` 配 `sort: "due"`、
@@ -278,9 +286,11 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   及逐项 1 起始全局 `rank`（含 `offset`），未传 `sort` 时不附加额外字段。第 A 到 B 名
   （含首尾）使用 `offset=A-1`、`limit=B-A+1`。使用 `start`、`before`、`next_hours`、
   `precise_time_only`、`result: "id_time"` 或请求 `time` 字段时必传 `time_field`。
-  涉及钟点上界时 `before` 须传精确本地日期时间
-  （左闭右开），禁止取全天后口算。精确时间边界、数量与编号请用 `query_tasks`，`query_agenda`
-  仅用于今日及未来 N 天的日历总览。未启用终态能力的内部入口不宣传 `answer_fields` 或 `result`。
+  指定日期的日程用 `query_tasks` 和 `time_field="scheduled"`，截止用 `time_field="due"`。
+  默认包括仅日期项。精确时间边界、数量与编号也用 `query_tasks`。涉及钟点上界时
+  `before` 须传精确日期时间。未来 N 小时用 `next_hours=N`，避免用快照中的分钟值手算上界。
+  程序按传入的边界执行，无法判断模型是否把相对时长误写成固定时刻。
+  未启用终态能力的内部入口不宣传 `answer_fields` 或 `result`。
   不承诺模型自由文本回答绝对按序。
 - **只读连续重复查询收敛**：仅在 `options.readOnly` 下，若连续两步均为单个成功的
   `query_tasks` 读取、使用 `node:util` 的 `isDeepStrictEqual`（复用 `DEFAULT_QUERY_LIMIT`

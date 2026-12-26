@@ -154,6 +154,7 @@ export interface TaskQueryOptions {
   now: Date;
   areaKey?: string;
   scope: { node(node: NodeRecord | null): boolean };
+  onExecutedPlan?: (plan: Readonly<TaskQueryPlan>) => void;
 }
 
 export interface TaskQueryResult {
@@ -316,16 +317,18 @@ export function compileTaskQueryPlan(
   }
   if (input.remaining_after !== undefined) {
     if (input.status !== undefined) {
-      throw new Error("Conflicting filters: remaining_after cannot be combined with status.");
+      throw new Error(
+        `Conflicting filters: status="${input.status}" and remaining_after="${input.remaining_after}" cannot be combined. For a normal status filter, omit remaining_after. For remaining tasks after assuming a status finished, omit status and set remaining_after to that group's original status.`,
+      );
     }
     if (input.unfinished_only === false) {
       throw new Error(
-        "Conflicting filters: remaining_after cannot be combined with unfinished_only=false.",
+        `Conflicting filters: remaining_after="${input.remaining_after}" implies unfinished_only=true and cannot be combined with unfinished_only=false. Omit remaining_after if done tasks should stay included.`,
       );
     }
     if (input.exclude_status !== undefined && input.exclude_status !== input.remaining_after) {
       throw new Error(
-        `Conflicting filters: remaining_after="${input.remaining_after}" conflicts with exclude_status="${input.exclude_status}".`,
+        `Conflicting filters: remaining_after="${input.remaining_after}" conflicts with exclude_status="${input.exclude_status}". Use remaining_after set to the assumed-finished group's original status, or unfinished_only=true with exclude_status.`,
       );
     }
   }
@@ -397,7 +400,9 @@ export function compileTaskQueryPlan(
     let beforeMs: number | null = null;
     if (input.next_hours !== undefined) {
       if (input.start !== undefined || input.before !== undefined) {
-        throw new Error("Conflicting filters: next_hours cannot be combined with start or before.");
+        throw new Error(
+          "Conflicting filters: next_hours cannot be combined with start or before. Use next_hours for an exact [now, now+N hours) window, or start/before for explicit absolute bounds.",
+        );
       }
       if (
         typeof input.next_hours !== "number" ||
@@ -579,7 +584,9 @@ export function executeTaskQuery(
   opts: TaskQueryOptions,
 ): TaskQueryResult {
   const plan = compileTaskQueryPlan(db, input, opts);
-  return runTaskQueryPlan(db, plan, opts.scope);
+  const result = runTaskQueryPlan(db, plan, opts.scope);
+  opts.onExecutedPlan?.(plan);
+  return result;
 }
 
 export interface FormatTerminalQueryOptions {

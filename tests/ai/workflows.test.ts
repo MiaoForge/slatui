@@ -38,6 +38,7 @@ import {
   moveNodeStatus,
   updateNode,
 } from "../../src/core/repos/nodes.ts";
+import { formatQueryDisplayTime } from "../../src/core/services/query.ts";
 import { buildReport } from "../../src/core/services/report.ts";
 
 function makeConfig(cliWriteMode: "confirm" | "smart" | "inbox" = "confirm") {
@@ -4488,6 +4489,324 @@ test("ordered id+title+time without search exits in one SDK call while mismatche
     });
     expect(synthModel.model.doStreamCalls.length).toBe(2);
     expect(synthRes.text).toBe("synthesized");
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("query_agenda/query_tasks descriptions distinguish mixed overview, status vs remaining_after retry, and relative vs absolute windows", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-26T10:51:18.045Z");
+    const tSchedClock = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Scheduled noon",
+      scheduled_at: new Date(2026, 11, 27, 12, 0, 0).toISOString(),
+      privacy: "public",
+    });
+    const tSchedDay = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Scheduled day",
+      scheduled_at: new Date(2026, 11, 27, 23, 59, 59, 0).toISOString(),
+      privacy: "public",
+    });
+    const dueTailIso = "2026-12-27T10:51:05.000Z";
+    const tDueTail = createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Due only tail",
+      status: "backlog",
+      due_at: dueTailIso,
+      privacy: "public",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "Waiting task",
+      status: "waiting",
+      privacy: "public",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+    const baseOpts = {
+      now,
+      lang: "en" as const,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud" as const,
+      areaKey: "oss",
+    };
+
+    // 1. status + remaining_after conflict explains both options clearly without guessing; retry succeeds read-only.
+    const retryInputs = [
+      {
+        area_key: "oss",
+        status: "waiting",
+        remaining_after: "backlog",
+        answer_fields: ["count"],
+      },
+      { area_key: "oss", remaining_after: "waiting", answer_fields: ["count"] },
+    ];
+    const retry = makeQueryLoopModel(retryInputs, { maxSteps: retryInputs.length + 1 });
+    const retryRes = await runNaturalLanguageCli(db, config, "Remaining if waiting finishes", {
+      ...baseOpts,
+      modelFactory: () => retry.model,
+    });
+    expect(retry.getStep()).toBe(2);
+    expect(retryRes.text).toBe("3");
+    const errPrompt = JSON.stringify(retry.model.doStreamCalls[1]?.prompt);
+    expect(errPrompt).toContain("omit remaining_after");
+    expect(errPrompt).toContain("original status");
+
+    const tools = retry.model.doStreamCalls[0]?.tools ?? [];
+    const agendaTool = tools.find((t) => t.type === "function" && t.name === "query_agenda");
+    const queryTool = tools.find((t) => t.type === "function" && t.name === "query_tasks");
+    expect(agendaTool?.type === "function" ? agendaTool.description : "").toContain(
+      "Mixed overview",
+    );
+    expect(queryTool?.type === "function" ? queryTool.description : "").toContain(
+      "scheduled-only/due-only",
+    );
+    const agendaProps =
+      agendaTool?.type === "function"
+        ? (agendaTool.inputSchema as { properties?: Record<string, { description?: string }> })
+            ?.properties
+        : undefined;
+    expect(agendaProps?.event_type?.description).toContain("omitting mixes all three");
+    const qProps =
+      queryTool?.type === "function"
+        ? (queryTool.inputSchema as { properties?: Record<string, { description?: string }> })
+            ?.properties
+        : undefined;
+    expect(qProps?.remaining_after?.description).toContain("original status");
+    expect(qProps?.next_hours?.description).toContain("Exact relative");
+    expect(qProps?.before?.description).toContain("exact local datetime");
+
+    // 2. Scheduled-only query excludes due-only tasks and preserves clock-before-date-only order.
+    const schedModel = makeToolThenTextModel("query_tasks", {
+      area_key: "oss",
+      time_field: "scheduled",
+      sort: "scheduled",
+      start: "2026-12-27",
+      before: "2026-12-28",
+      answer_fields: ["id", "title", "time"],
+    });
+    const schedRes = await runNaturalLanguageCli(db, config, "Scheduled Dec 27 only", {
+      ...baseOpts,
+      modelFactory: () => schedModel.model,
+    });
+    expect(schedModel.model.doStreamCalls.length).toBe(1);
+    expect(schedRes.text).toBe(
+      [
+        `#${tSchedClock.seq_id} Scheduled noon 2026-12-27 12:00`,
+        `#${tSchedDay.seq_id} Scheduled day 2026-12-27`,
+      ].join("\n"),
+    );
+
+    // 3. Relative next_hours keeps final sub-minute tail while explicit absolute before stays unchanged.
+    const dueWindowBase = {
+      area_key: "oss",
+      time_field: "due",
+      sort: "due",
+      answer_fields: ["id", "title", "time"],
+    };
+    const relModel = makeToolThenTextModel("query_tasks", {
+      ...dueWindowBase,
+      next_hours: 24,
+    });
+    const relRes = await runNaturalLanguageCli(db, config, "Due in next 24h", {
+      ...baseOpts,
+      modelFactory: () => relModel.model,
+    });
+    expect(relModel.model.doStreamCalls.length).toBe(1);
+    expect(relRes.text).toBe(
+      `#${tDueTail.seq_id} Due only tail ${formatQueryDisplayTime(dueTailIso)}`,
+    );
+
+    const absModel = makeToolThenTextModel("query_tasks", {
+      ...dueWindowBase,
+      start: "now",
+      before: "2026-12-27T10:51:00.000Z",
+    });
+    const absRes = await runNaturalLanguageCli(db, config, "Due before rounded minute", {
+      ...baseOpts,
+      modelFactory: () => absModel.model,
+    });
+    expect(absModel.model.doStreamCalls.length).toBe(1);
+    expect(absRes.text).toBe("No matching tasks.");
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("terminal status=X after successful remaining_after=X in the same scope degrades to read-only synthesis with labeled facts", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Backlog A",
+      status: "backlog",
+      privacy: "private",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Backlog B",
+      status: "backlog",
+      privacy: "private",
+    });
+    const tProg = createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Active card",
+      status: "in_progress",
+      privacy: "private",
+    });
+    const tWait = createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      title: "Waiting card",
+      status: "waiting",
+      privacy: "private",
+    });
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "OSS backlog",
+      status: "backlog",
+      privacy: "public",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+    const baseOpts = {
+      now,
+      lang: "zh" as const,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "local" as const,
+    };
+
+    // Reproduce 801: error -> remaining_after=backlog success -> same-scope status=backlog terminal attempt.
+    const conflictInputs = [
+      {
+        area_key: "research",
+        status: "backlog",
+        remaining_after: "backlog",
+        unfinished_only: true,
+      },
+      { area_key: "research", remaining_after: "backlog", unfinished_only: true },
+      { area_key: "科研", status: "backlog", answer_fields: ["count", "id"] },
+    ];
+    const conflictAnswer = `剩余 2 张：#${tProg.seq_id}、#${tWait.seq_id}`;
+    const conflict = makeQueryLoopModel(conflictInputs, {
+      maxSteps: conflictInputs.length + 1,
+      finalAnswer: conflictAnswer,
+    });
+    const conflictRes = await runNaturalLanguageCli(
+      db,
+      config,
+      "科研区的待办（backlog）假如都清完，其他还没做完的有几张？",
+      { ...baseOpts, modelFactory: () => conflict.model },
+    );
+    expect(conflict.getStep()).toBe(4);
+    expect(conflictRes.text).toBe(conflictAnswer);
+    const step4Prompt = JSON.stringify(conflict.model.doStreamCalls[3]?.prompt);
+    expect(step4Prompt).toContain('"remaining_after":"backlog"');
+    expect(step4Prompt).toContain('"status_filter":"backlog"');
+
+    // Different scope (oss vs research) must NOT degrade a normal status=backlog terminal query.
+    const diffInputs = [
+      { area_key: "research", remaining_after: "backlog" },
+      { area_key: "oss", status: "backlog", answer_fields: ["count"] },
+    ];
+    const diffScope = makeQueryLoopModel(diffInputs, { maxSteps: diffInputs.length + 1 });
+    const diffRes = await runNaturalLanguageCli(db, config, "Check research then oss backlog", {
+      ...baseOpts,
+      modelFactory: () => diffScope.model,
+    });
+    expect(diffScope.getStep()).toBe(2);
+    expect(diffRes.text).toBe("1");
+
+    // Valid same-group remaining_after query after an error must still exit directly.
+    const okRetryInputs = [
+      { area_key: "research", status: "backlog", remaining_after: "backlog" },
+      { area_key: "research", remaining_after: "backlog", answer_fields: ["count"] },
+    ];
+    const okRetry = makeQueryLoopModel(okRetryInputs, { maxSteps: okRetryInputs.length + 1 });
+    const okRetryRes = await runNaturalLanguageCli(db, config, "Retry remaining count", {
+      ...baseOpts,
+      modelFactory: () => okRetry.model,
+    });
+    expect(okRetry.getStep()).toBe(2);
+    expect(okRetryRes.text).toBe("2");
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("remaining_after=X followed by terminal status=X degrades across project ref aliases", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig();
+    const now = new Date("2026-12-26T10:00:00.000Z");
+    const atlas = createNode(db, {
+      area_key: "research",
+      node_type: "project",
+      title: "Atlas",
+      slug: "atlas",
+      privacy: "private",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      parent_id: atlas.id,
+      title: "Atlas backlog",
+      status: "backlog",
+      privacy: "private",
+    });
+    createNode(db, {
+      area_key: "research",
+      node_type: "task",
+      parent_id: atlas.id,
+      title: "Atlas waiting",
+      status: "waiting",
+      privacy: "private",
+    });
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    for (const altRef of ["atlas", `#${atlas.seq_id}`, atlas.id]) {
+      const inputs = [
+        { project_ref: "@atlas", remaining_after: "backlog" },
+        { project_ref: altRef, status: "backlog", answer_fields: ["count"] },
+      ];
+      const alias = makeQueryLoopModel(inputs, {
+        maxSteps: inputs.length + 1,
+        finalAnswer: "USE_BOTH",
+      });
+      const aliasRes = await runNaturalLanguageCli(db, config, "Atlas remaining", {
+        now,
+        lang: "zh",
+        readOnly: true,
+        enableTerminalResults: true,
+        explicitRoute: "local",
+        modelFactory: () => alias.model,
+      });
+      expect(alias.getStep()).toBe(3);
+      expect(aliasRes.text).toBe("USE_BOTH");
+      const finalPrompt = JSON.stringify(alias.model.doStreamCalls[2]?.prompt);
+      expect(finalPrompt).toContain('"remaining_after":"backlog"');
+      expect(finalPrompt).toContain('"status_filter":"backlog"');
+    }
     expect(totalChanges()).toBe(beforeChanges);
   } finally {
     db.close();

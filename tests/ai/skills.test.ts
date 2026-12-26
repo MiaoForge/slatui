@@ -171,12 +171,20 @@ describe("ai/skills built-in prompt composition", () => {
       expect(terminal).toMatch(/(?:一次|one call)[^。\n.]*query_tasks[^。\n.]*answer_fields/);
       expect(terminal).not.toMatch(/(?:answer_fields|ids)[^。\n.]*(?:前 N|top N)/i);
       expect(terminal).toMatch(/(?:前 N|top N)[^。\n.]*sort[^。\n.]*limit/i);
-      expect(terminal).toMatch(/next_hours[^。\n.]*time_field/);
+      expect(terminal).toMatch(/next_hours=N[^。\n.]*time_field[^。\n.]*start[^。\n.]*before/);
+      expect(terminal).toContain("[start,before)");
+      expect(terminal).toContain(
+        lang === "zh"
+          ? "日程选 scheduled，截止选 due"
+          : "scheduled for appointments, due for deadlines",
+      );
       expect(terminal).toMatch(/start\/before[^。\n.]*now/);
       expect(terminal).toContain(lang === "zh" ? "中间步骤" : "intermediate steps");
       expect(terminal).toMatch(/\btime (?:必配|requires) time_field/);
-      expect(terminal).toContain("time_field=due, sort=due");
-      expect(terminal).toContain("time_field=scheduled, sort=scheduled");
+      expect(terminal).toContain(
+        lang === "zh" ? "sort 与 time_field 同值" : "match sort to time_field",
+      );
+      expect(terminal).toContain(lang === "zh" ? "仅 due 或 scheduled" : "due or scheduled only");
       expect(terminal).toContain(lang === "zh" ? "仅列有时间的卡" : "Only for dated entries");
       expect(terminal).toMatch(
         lang === "zh"
@@ -467,7 +475,18 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys.includes("next_hours")).toBe(enableTerminalResults);
           expect(sys).toContain("sort=id");
           expect(sys).toContain("newest");
-          expect(sys).toContain("remaining_after");
+          expect(sys).toContain("remaining_after=X");
+          expect(sys).toContain(lang === "zh" ? "完成前的原状态" : "original status");
+          expect(sys).toContain(lang === "zh" ? "勿同传 status" : "omit status");
+          expect(sys).toContain(
+            lang === "zh" ? "跨类别日历总览" : "calendar overviews across categories",
+          );
+          expect(sys).toContain(lang === "zh" ? "指定日期" : "specific date");
+          expect(sys).toContain(
+            lang === "zh"
+              ? "默认含仅日期项，要求明确钟点时除外"
+              : "include date-only entries unless exact clocks are required",
+          );
           expect(sys).not.toContain("id_status");
           expect(sys).toContain("exclude_status");
           expect(sys).toContain("unfinished_only=true");

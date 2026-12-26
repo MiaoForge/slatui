@@ -32,6 +32,7 @@ import {
   QUERY_REMAINING_AFTER_STATUSES,
   type QueryAnswerField,
   type QueryResultMode,
+  type TaskQueryPlan,
 } from "../core/services/query.ts";
 import { buildReport } from "../core/services/report.ts";
 import { formatCountdown, parseConferenceDeadline, parseTimeInput } from "../core/services/time.ts";
@@ -798,6 +799,10 @@ export interface ReadToolOptions {
   enableTerminalResults?: boolean;
   lang?: PromptLanguage;
   onTerminalQuery?: (text: string, mode: QueryResultMode, total: number) => void;
+  onQuerySucceeded?: (
+    plan: Readonly<TaskQueryPlan>,
+    meta: { isTerminal: boolean; remainingAfter?: NodeStatus },
+  ) => void;
   onLegacyListQuery?: () => void;
   onAnswerFieldsQuery?: () => void;
   onReadToolCall?: (toolName: string) => void;
@@ -830,12 +835,17 @@ export function buildReadTools(
       .string()
       .optional()
       .describe("Exclude one project (keeps others and unassigned)."),
-    status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
+    status: z
+      .enum(["backlog", "in_progress", "waiting", "done"])
+      .optional()
+      .describe("Current status filter only."),
     exclude_status: z.enum(["backlog", "in_progress", "waiting", "done"]).optional(),
     remaining_after: z
       .enum(QUERY_REMAINING_AFTER_STATUSES)
       .optional()
-      .describe("Unfinished tasks if this status finishes (sets unfinished_only=true)."),
+      .describe(
+        "What-if: unfinished tasks left after the group in this original status finishes (implies unfinished_only=true).",
+      ),
     kind: z.string().optional(),
     include_deferred: z.boolean().optional(),
     search: z.string().optional(),
@@ -861,18 +871,22 @@ export function buildReadTools(
     start: z
       .string()
       .optional()
-      .describe("Inclusive (now, today, tomorrow, YYYY-MM-DD, local datetime, ISO8601)."),
+      .describe(
+        "Absolute inclusive bound (now, today, tomorrow, YYYY-MM-DD, local datetime, ISO8601).",
+      ),
     before: z
       .string()
       .optional()
-      .describe("Exclusive upper bound; use exact local datetime for clocks."),
+      .describe("Absolute exclusive upper bound (use exact local datetime for clocks)."),
     next_hours: z
       .number()
       .int()
       .positive()
       .safe()
       .optional()
-      .describe("[now, now+N hours) elapsed (needs time_field; not with start/before)."),
+      .describe(
+        "Exact relative [now, now+N hours) (needs time_field; not with start/before). Prefer over rounded before.",
+      ),
     precise_time_only: z
       .boolean()
       .optional()
@@ -988,8 +1002,8 @@ export function buildReadTools(
 
     query_tasks: tool({
       description: enableTerminalResults
-        ? "Filter, sort, then page tasks (returns bounded facts with both times, total, next_offset)."
-        : "Filter, sort, then page tasks (use next_offset if present).",
+        ? "Filter, sort, then page tasks (including scheduled-only/due-only or exact-time lists). Returns bounded facts (both times, total, next_offset)."
+        : "Filter, sort, then page tasks (including scheduled-only/due-only or exact-time lists). Use next_offset if present.",
       inputSchema: queryTasksInputSchema,
       execute: async (input) => {
         markRead("query_tasks");
@@ -1017,11 +1031,19 @@ export function buildReadTools(
               ? rawResult
               : undefined;
         let queryRes: ReturnType<typeof executeTaskQuery>;
+        let executedPlan: Readonly<TaskQueryPlan> | undefined;
         try {
           queryRes = executeTaskQuery(
             db,
             { ...input, answer_fields: rawAnswerFields, result: passResult },
-            { now, areaKey, scope },
+            {
+              now,
+              areaKey,
+              scope,
+              onExecutedPlan: (plan) => {
+                executedPlan = plan;
+              },
+            },
           );
         } catch (error) {
           options.onToolError?.("query_tasks");
@@ -1033,6 +1055,13 @@ export function buildReadTools(
         }
         const resultMode =
           rawAnswerFields !== undefined ? queryRes.resolved_answer_mode : passResult;
+        // Invoke synchronously inside execute so workflows stopWhen sees compiled plan conflicts without stream races.
+        if (executedPlan) {
+          options.onQuerySucceeded?.(executedPlan, {
+            isTerminal: Boolean(resultMode),
+            remainingAfter: input.remaining_after,
+          });
+        }
 
         if (resultMode && options.onTerminalQuery) {
           const lang = options.lang ?? "en";
@@ -1054,6 +1083,8 @@ export function buildReadTools(
             : null;
         return {
           ...(input.sort ? { sort: input.sort } : {}),
+          ...(input.remaining_after ? { remaining_after: input.remaining_after } : {}),
+          ...(input.status ? { status_filter: input.status } : {}),
           ...(resultMode ? { result_mode: resultMode } : {}),
           total: queryRes.total,
           offset: queryRes.offset,
@@ -1256,10 +1287,13 @@ export function buildReadTools(
 
     query_agenda: tool({
       description:
-        "Query scheduled items, due tasks, and future deferred items across today and the next N local calendar days (half-open [today 00:00, day N+1 00:00)); excludes prior days and past deferred items. For exact time bounds, counts, IDs, or precise clocks use query_tasks.",
+        "Mixed overview of scheduled, due, and future deferred items in [today 00:00, day N+1 00:00) local (excludes prior days and past deferred). For single-type lists, exact bounds, sorting, counts, or IDs, use query_tasks.",
       inputSchema: z.object({
         days: z.number().int().min(1).max(60).optional(),
-        event_type: z.enum(["scheduled", "due", "defer"]).optional(),
+        event_type: z
+          .enum(["scheduled", "due", "defer"])
+          .optional()
+          .describe("One event type only; omitting mixes all three."),
         ...pageOptions,
         area_key: z.string().optional(),
       }),
