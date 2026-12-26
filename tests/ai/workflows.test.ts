@@ -4976,3 +4976,256 @@ test("zero-hit answer_fields search exposes search_hint on retry, stays read-onl
     db.close();
   }
 });
+
+test("query_tasks rank_range preserves >25 rows up to 50, converges with offset/limit, and enforces strict read-only retry", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig("smart");
+    const now = new Date("2026-12-26T02:51:21.045Z");
+    const tasks = Array.from({ length: 35 }, (_, i) =>
+      createNode(db, {
+        area_key: "oss",
+        node_type: "task",
+        title: `Ranked ${i + 1}`,
+        privacy: "public",
+      }),
+    );
+    const totalChanges = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const beforeChanges = totalChanges();
+
+    // >25 rows (1..30) must NOT be silently truncated at default 25.
+    const tools = buildReadTools(db, config, now, workspaceScope(db, config, "oss", true), {
+      enableTerminalResults: true,
+    });
+    const exec = tools.query_tasks?.execute as (inp: Record<string, unknown>) => Promise<{
+      total: number;
+      offset: number;
+      next_offset: number | null;
+      tasks: Array<{ rank?: number; seq_id: number }>;
+    }>;
+    const r30 = await exec({ area_key: "oss", sort: "id", rank_range: { first: 1, last: 30 } });
+    expect(r30.total).toBe(35);
+    expect(r30.offset).toBe(0);
+    expect(r30.next_offset).toBe(30);
+    expect(r30.tasks).toHaveLength(30);
+    expect(r30.tasks[29]).toMatchObject({ rank: 30, seq_id: tasks[29]?.seq_id });
+
+    // Equivalent rank_range and offset/limit converge in read-only mode (3 calls instead of 4).
+    const sameInputs = [
+      { area_key: "oss", sort: "id", rank_range: { first: 2, last: 5 } },
+      { area_key: "oss", sort: "id", offset: 1, limit: 4 },
+    ];
+    const sameLoop = makeQueryLoopModel(sameInputs, { maxSteps: 4 });
+    await runNaturalLanguageCli(db, config, "Ranks 2 to 5", {
+      now,
+      lang: "en",
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => sameLoop.model,
+    });
+    expect(sameLoop.getStep()).toBe(3);
+    expect(sameLoop.getStep3ToolCount()).toBe(0);
+
+    // Distinct rank_range pages must NOT converge.
+    const diffInputs = [
+      { area_key: "oss", sort: "id", rank_range: { first: 1, last: 5 } },
+      { area_key: "oss", sort: "id", rank_range: { first: 6, last: 10 } },
+    ];
+    const diffLoop = makeQueryLoopModel(diffInputs, { maxSteps: 4 });
+    await runNaturalLanguageCli(db, config, "Pages 1 and 2", {
+      now,
+      lang: "en",
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => diffLoop.model,
+    });
+    expect(diffLoop.getStep()).toBe(4);
+
+    // Mixing rank_range with offset + answer_fields errors and locks retry read-only.
+    const retryInputs = [
+      {
+        area_key: "oss",
+        sort: "id",
+        rank_range: { first: 2, last: 3 },
+        offset: 1,
+        answer_fields: ["id"],
+      },
+      { area_key: "oss", sort: "id", rank_range: { first: 2, last: 3 }, answer_fields: ["id"] },
+    ];
+    const retryLoop = makeQueryLoopModel(retryInputs, { maxSteps: 3 });
+    const retryRes = await runNaturalLanguageCli(db, config, "IDs ranked 2 to 3", {
+      now,
+      lang: "en",
+      enableTerminalResults: true,
+      isTTY: true,
+      writeMode: "smart",
+      explicitRoute: "cloud",
+      areaKey: "oss",
+      modelFactory: () => retryLoop.model,
+    });
+    expect(retryLoop.getStep()).toBe(2);
+    expect(retryRes.text).toBe(`#${tasks[1]?.seq_id}, #${tasks[2]?.seq_id}`);
+    expect((retryLoop.model.doStreamCalls[1]?.tools ?? []).map((t) => t.name)).not.toContain(
+      "propose_changes",
+    );
+    expect(totalChanges()).toBe(beforeChanges);
+  } finally {
+    db.close();
+  }
+});
+
+test("terminal Q&A conservatively unwraps one outer <answer> wrapper and gates emission on empty/fake-receipt checks", async () => {
+  const db = openDatabase({ dbPath: ":memory:" });
+  try {
+    const config = makeConfig("smart");
+    const now = new Date("2026-12-26T02:51:21.045Z");
+    const streamChunks = (chunks: string[]) =>
+      new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "a" },
+              ...chunks.map((delta) => ({ type: "text-delta" as const, id: "a", delta })),
+              { type: "text-end", id: "a" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: makeUsage(),
+              },
+            ],
+          }),
+        }),
+      });
+
+    // Split <answer> and <think> tags unwrap cleanly with identical onTextDelta and text.
+    const emitted: string[] = [];
+    const wrapped = await runNaturalLanguageCli(db, config, "Say hi", {
+      now,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "local",
+      onTextDelta: (d) => emitted.push(d),
+      modelFactory: () =>
+        streamChunks(["<th", "ink>draft</thi", "nk>\n<an", "swer>Hello ", "world</ans", "wer>"]),
+    });
+    expect(wrapped.text).toBe("Hello world");
+    expect(emitted.join("")).toBe("Hello world");
+
+    // Nested, embedded, code, quoted, multi-block, attr, and unclosed tags stay untouched.
+    const preserveCases: Array<[string, string]> = [
+      ["<answer><answer>inner</answer></answer>", "<answer><answer>inner</answer></answer>"],
+      ["Here: <answer>ok</answer>", "Here: <answer>ok</answer>"],
+      ["<answer>a</answer><answer>b</answer>", "<answer>a</answer><answer>b</answer>"],
+      ["```xml\n<answer>demo</answer>\n```", "```xml\n<answer>demo</answer>\n```"],
+      ["> <answer>quoted</answer>", "> <answer>quoted</answer>"],
+      ['<answer attr="1">ok</answer>', '<answer attr="1">ok</answer>'],
+      ["<answer>unclosed", "<answer>unclosed"],
+    ];
+    for (const [raw, want] of preserveCases) {
+      const seen: string[] = [];
+      const res = await runNaturalLanguageCli(db, config, "Check wrapper", {
+        now,
+        readOnly: true,
+        enableTerminalResults: true,
+        explicitRoute: "local",
+        onTextDelta: (d) => seen.push(d),
+        modelFactory: () => streamChunks([raw]),
+      });
+      expect(res.text).toBe(want);
+      expect(seen.join("")).toBe(want);
+    }
+
+    // Verbatim <answer> literal from user prompt is preserved.
+    const promptSeen: string[] = [];
+    const promptLit = await runNaturalLanguageCli(
+      db,
+      config,
+      "Echo <answer>data</answer> verbatim.",
+      {
+        now,
+        readOnly: true,
+        enableTerminalResults: true,
+        explicitRoute: "local",
+        onTextDelta: (d) => promptSeen.push(d),
+        modelFactory: () => streamChunks(["<answer>data</answer>"]),
+      },
+    );
+    expect(promptLit.text).toBe("<answer>data</answer>");
+    expect(promptSeen.join("")).toBe("<answer>data</answer>");
+
+    // Verbatim <answer> title visible in workspace snapshot is preserved without tool calls.
+    createNode(db, {
+      area_key: "oss",
+      node_type: "task",
+      title: "<answer>SnapTitle42</answer>",
+      privacy: "public",
+    });
+    const snapSeen: string[] = [];
+    const snapLit = await runNaturalLanguageCli(db, config, "What is that task title?", {
+      now,
+      readOnly: true,
+      enableTerminalResults: true,
+      explicitRoute: "local",
+      onTextDelta: (d) => snapSeen.push(d),
+      modelFactory: () => streamChunks(["<answer>SnapTitle42</answer>"]),
+    });
+    expect(snapLit.text).toBe("<answer>SnapTitle42</answer>");
+    expect(snapSeen.join("")).toBe("<answer>SnapTitle42</answer>");
+
+    // Empty wrapped answer throws with zero emitted deltas.
+    const emptySeen: string[] = [];
+    await expect(
+      runNaturalLanguageCli(db, config, "Empty", {
+        now,
+        readOnly: true,
+        enableTerminalResults: true,
+        explicitRoute: "local",
+        onTextDelta: (d) => emptySeen.push(d),
+        modelFactory: () => streamChunks(["<answer>   </answer>"]),
+      }),
+    ).rejects.toThrow(/no answer/i);
+    expect(emptySeen.join("")).toBe("");
+
+    // Both plain and wrapped fake success claims throw BEFORE emitting any text delta.
+    for (const body of [
+      "I saved the task.",
+      "<answer>I saved the task.</answer>",
+      "已创建任务。",
+      "<answer>好的，已记录「洗羽绒服」。</answer>",
+    ]) {
+      const fakeSeen: string[] = [];
+      await expect(
+        runNaturalLanguageCli(db, config, "洗羽绒服。", {
+          now,
+          readOnly: false,
+          enableTerminalResults: true,
+          isTTY: true,
+          writeMode: "confirm",
+          explicitRoute: "local",
+          onTextDelta: (d) => fakeSeen.push(d),
+          modelFactory: () => streamChunks([body]),
+        }),
+      ).rejects.toThrow(/no changes were applied/i);
+      expect(fakeSeen.join("")).toBe("");
+    }
+
+    // Unbuffered callers (enableTerminalResults: false) stay untouched.
+    const rawSeen: string[] = [];
+    const rawRes = await runNaturalLanguageCli(db, config, "Unbuffered", {
+      now,
+      readOnly: true,
+      enableTerminalResults: false,
+      explicitRoute: "local",
+      onTextDelta: (d) => rawSeen.push(d),
+      modelFactory: () => streamChunks(["<answer>Raw</answer>"]),
+    });
+    expect(rawRes.text).toBe("<answer>Raw</answer>");
+    expect(rawSeen.join("")).toBe("<answer>Raw</answer>");
+  } finally {
+    db.close();
+  }
+});

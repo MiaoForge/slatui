@@ -28,6 +28,7 @@ import {
   DEFAULT_QUERY_LIMIT,
   executeTaskQuery,
   formatTerminalQueryResult,
+  MAX_QUERY_RANK_RANGE,
   QUERY_ANSWER_FIELDS,
   QUERY_REMAINING_AFTER_STATUSES,
   type QueryAnswerField,
@@ -899,11 +900,23 @@ export function buildReadTools(
         "Default/id: #seq_id ascending. priority: highest first (ties by #seq_id ascending only, not due). priority_due: priority first, then due (only when requested), then #seq_id ascending. due/scheduled: earliest first, date-only after clocks within each day, ties by #seq_id ascending. newest: #seq_id descending. Use returned sort/rank.",
       ),
     // Keep shared pageOptions untouched so other tools don't gain rank-specific hints.
-    offset: pageOptions.offset.describe("Skip rows. Ranks A..B: offset=A-1, limit=B-A+1."),
+    rank_range: z
+      .object({
+        first: z.number().int().positive().safe(),
+        last: z.number().int().positive().safe(),
+      })
+      .strict()
+      .optional()
+      .describe(
+        `1-based inclusive ranks (first<=last, max ${MAX_QUERY_RANK_RANGE}). Do not combine with offset/limit.`,
+      ),
+    offset: pageOptions.offset.describe(
+      "Skip rows (prefer rank_range; ranks A..B: offset=A-1, limit=B-A+1).",
+    ),
     limit: pageOptions.limit.describe(
       enableTerminalResults
-        ? "Max rows after offset (omit for all direct outputs)."
-        : "Max rows after offset (default 25, max 50).",
+        ? "Max rows after offset (max 50; not with rank_range). Omit for unpaged direct projections."
+        : "Max rows after offset (default 25, max 50; not with rank_range).",
     ),
   };
   const answerFieldsSchema = z.array(z.enum(QUERY_ANSWER_FIELDS)).min(1).optional();
@@ -1076,7 +1089,7 @@ export function buildReadTools(
         }
 
         // Always return bounded structured facts so degraded multi-read steps can synthesize safely.
-        const pageLimit = Math.min(input.limit ?? DEFAULT_QUERY_LIMIT, 50);
+        const pageLimit = Math.min(executedPlan?.limit ?? DEFAULT_QUERY_LIMIT, 50);
         const boundedItems = queryRes.items.slice(0, pageLimit);
         const boundedNextOffset =
           queryRes.offset + boundedItems.length < queryRes.total

@@ -18,7 +18,11 @@ import {
   resolveProjectRef,
 } from "../core/repos/nodes.ts";
 import { DecomposeDraftModelSchema } from "../core/schemas/draft.ts";
-import { DEFAULT_QUERY_LIMIT, type TaskQueryPlan } from "../core/services/query.ts";
+import {
+  DEFAULT_QUERY_LIMIT,
+  resolveQueryRankRange,
+  type TaskQueryPlan,
+} from "../core/services/query.ts";
 import { buildReport, formatReportMarkdown, type ReportData } from "../core/services/report.ts";
 import type { NodeStatus } from "../core/types.ts";
 import { buildWorkspaceContextSkeleton } from "./context.ts";
@@ -51,7 +55,12 @@ import {
 } from "./schemas.ts";
 import { type WorkspaceScope, workspaceScope } from "./scope.ts";
 import { captureItemCheckRule, composeSkillPrompt, queryAccountingRule } from "./skills.ts";
-import { createThinkStreamFilter, generateStructuredObject, stripThinkTags } from "./structured.ts";
+import {
+  createThinkStreamFilter,
+  generateStructuredObject,
+  stripThinkTags,
+  unwrapOuterAnswerTag,
+} from "./structured.ts";
 import {
   buildReadTools,
   buildStagingTool,
@@ -83,6 +92,20 @@ function toRemainingScope(plan: Readonly<TaskQueryPlan>, targetStatus: NodeStatu
   };
 }
 
+function collectAnswerLiterals(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    if (value.toLowerCase().includes("<answer>")) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectAnswerLiterals(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const entry of Object.values(value)) collectAnswerLiterals(entry, out);
+  }
+}
+
 function normalizeQueryTasksInput(input: unknown): unknown {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return input;
@@ -90,6 +113,18 @@ function normalizeQueryTasksInput(input: unknown): unknown {
   const normalized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
     if (value !== undefined) normalized[key] = value;
+  }
+  if (
+    normalized.rank_range !== undefined &&
+    normalized.offset === undefined &&
+    normalized.limit === undefined
+  ) {
+    const resolved = resolveQueryRankRange(normalized.rank_range);
+    if (resolved.ok) {
+      normalized.offset = resolved.offset;
+      normalized.limit = resolved.limit;
+      delete normalized.rank_range;
+    }
   }
   if (normalized.offset === undefined) normalized.offset = 0;
   if (normalized.include_deferred === undefined) normalized.include_deferred = false;
@@ -407,12 +442,18 @@ export async function runNaturalLanguageCli(
     stagedIntake: IntakeState | null;
     clarification: ClarificationRequest | null;
     terminalText: string | null;
+    deferredText: string | null;
   }> => {
     const turnStartedAt = Date.now();
     let stagedPlan: StagedWritePlan | null = null;
     let stagedIntake: IntakeState | null = null;
     let pendingClarification: ClarificationRequest | null = null;
     let terminalText: string | null = null;
+    const protectedLiterals: string[] = [];
+    collectAnswerLiterals(skeleton, protectedLiterals);
+    for (const msg of messages) {
+      if (msg.role === "user") collectAnswerLiterals(msg.content, protectedLiterals);
+    }
     let degradedTerminal = false;
     let stepReadCount = 0;
     let stepPlanCount = 0;
@@ -605,6 +646,12 @@ export async function runNaturalLanguageCli(
       emitVisible(visible);
     });
 
+    const isFinalPlainText = () =>
+      enableTerminalResults &&
+      terminalText === null &&
+      !hasStagedMutations(stagedPlan) &&
+      stagedIntake === null &&
+      pendingClarification === null;
     try {
       for await (const part of stream.fullStream) {
         if (part.type === "tool-error") {
@@ -619,6 +666,7 @@ export async function runNaturalLanguageCli(
             }
           }
         } else if (part.type === "tool-result") {
+          collectAnswerLiterals(part.output, protectedLiterals);
           if (
             (isWriteTool(part.toolName) || part.toolName === "query_tasks") &&
             part.output &&
@@ -753,9 +801,10 @@ export async function runNaturalLanguageCli(
         }
       }
       filter.flush();
+      const finalPlain = isFinalPlainText();
       if (terminalText !== null) {
         options.onTextDelta?.(terminalText);
-      } else if (enableTerminalResults && stepBufferedDeltas.length > 0) {
+      } else if (enableTerminalResults && !finalPlain && stepBufferedDeltas.length > 0) {
         for (const chunk of stepBufferedDeltas) {
           options.onTextDelta?.(chunk);
         }
@@ -775,12 +824,21 @@ export async function runNaturalLanguageCli(
             : "text";
     options.onTurnComplete?.({ elapsedMs: Date.now() - turnStartedAt, kind });
 
+    const finalPlain = isFinalPlainText();
+    const finalText =
+      terminalText !== null
+        ? terminalText
+        : finalPlain
+          ? unwrapOuterAnswerTag(stripThinkTags(rawText), protectedLiterals)
+          : stripThinkTags(rawText);
+
     return {
-      text: terminalText !== null ? terminalText : stripThinkTags(rawText),
+      text: finalText,
       stagedPlan,
       stagedIntake,
       clarification: pendingClarification,
       terminalText,
+      deferredText: finalPlain ? finalText : null,
     };
   };
 
@@ -1208,6 +1266,10 @@ export async function runNaturalLanguageCli(
       throw new Error(
         "AI claimed changes were saved, but no changes were applied. Please retry or use `slt add` / `slt do`.",
       );
+    }
+    // Emit buffered final plain text only after empty and fake-receipt guards pass.
+    if (lastResult.deferredText) {
+      options.onTextDelta?.(lastResult.deferredText);
     }
   }
 

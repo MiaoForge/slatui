@@ -210,7 +210,7 @@ $ slt 帮我总结一下这周科研进展，准备开组会
 | 工具名 | 职责 | 关键入参 |
 | :--- | :--- | :--- |
 | `get_workspace_overview` | 返回所有 `Areas`、活跃 `Projects`（含 slug / 隐私 / 进度）与各状态计数 | 无 |
-| `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `remaining_after?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `limit?`, `offset?`, `answer_fields?`, `result?` |
+| `query_tasks` | 基于 `src/core/services/query.ts` 编译并执行 `TaskQueryPlan` 检索卡片（含项目、阶段、子清单进度与阻塞数） | `area_key?`, `project_ref?`, `exclude_project_ref?`, `unassigned?`, `status?`, `exclude_status?`, `remaining_after?`, `kind?`, `include_deferred?`, `has_due?`, `has_scheduled?`, `has_open_steps?`, `time_field?`, `start?`, `before?`, `next_hours?`, `precise_time_only?`, `sort?`, `search?`, `rank_range?`, `limit?`, `offset?`, `answer_fields?`, `result?` |
 | `get_task_detail` | 查看单卡完整备注、子清单、上下游依赖与外链 | `ref` (`#seq_id` / `id`) |
 | `query_deadlines` | 查询跨领域硬 `milestones` 与临近 `due_at` 任务及剩余工作量 | `area_key?`, `within_days?` |
 | `query_conferences` | 查询关注会议倒计时、未读变更与会议库检索 | `watched_only?`, `query?`, `sub?`, `rank_ccf?` |
@@ -269,6 +269,18 @@ $ slt 帮我总结一下这周科研进展，准备开组会
   即使 SDK 拒绝了参数，也要丢弃该步的猜测文字，并允许在只读范围内修正查询。
   终态查询与写入、澄清或无效工具混用时整轮拒绝，零写入。普通写前查证省略两个字段，
   保留原有写入流程。
+- **`query_tasks` 排名区间 `rank_range` 与输出收尾**：`rank_range: { first, last }`
+  为严格对象，使用从 1 起的闭区间正安全整数，要求 `first <= last` 且最多 50 项；禁止与
+  `offset` 或 `limit` 并用。区间在计划编译期换算为同一 `TaskQueryPlan` 的 `offset` /
+  `limit`，并在权限过滤和排序后应用；保留 `total`、`next_offset` 与最多 50 条的有界返回
+  （不截断到默认 25），显式传 `sort` 时逐项返回全局 `rank`。只读重复查询去重会将合法且
+  独立的 `rank_range` 归一化为等价 `offset` / `limit`。`limit` 省略时，`count` 仅输出总数，
+  其余无分页的精确直出投影（如 `ids`、`id_title`、`id_status`、`id_time`）返回全部命中；
+  普通有界检索默认 25、上限 50。启用终端结果缓冲的 CLI/TUI
+  最终普通文本回复会保守解开一层无属性的整段 `<answer>…</answer>` 外包（排除嵌套、并列、
+  代码/引用、未闭合及用户、快照或工具结果中逐字出现的 `<answer>` 字面量）。先检查空答复，
+  在允许写入的入口还会用 `claimsUnwrittenMutation` 检查无实际写入的成功声明。检查通过后
+  才向 `onTextDelta` 输出。确定性直出、写入回执、澄清前言与未缓冲流不受影响。
 - **`TaskQueryPlan` 编译与执行前校验**：`executeTaskQuery`（唯一对外执行入口）统一通过
   `compileTaskQueryPlan` 在扫描任务行前生成冻结 `nowIso` 的纯 TS `TaskQueryPlan`，并在
   模块内部直接消费同一份计划完成过滤、排序、分页与输出。支持 `next_hours` 正安全整数（需

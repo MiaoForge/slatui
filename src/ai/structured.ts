@@ -23,6 +23,24 @@ export function stripThinkTags(text: string): string {
   return withoutUnclosed.trim();
 }
 
+/**
+ * Conservatively unwraps one outer `<answer>...</answer>` envelope when the entire
+ * trimmed reply is wrapped by a single exact tag pair without attributes, nested/sibling
+ * `<answer>` tags, or verbatim match in user, snapshot, or tool literals.
+ */
+export function unwrapOuterAnswerTag(
+  text: string,
+  protectedLiterals: readonly string[] = [],
+): string {
+  const trimmed = text.trim();
+  if (!/^<answer>[\s\S]*<\/answer>$/i.test(trimmed)) return text;
+  const lowered = trimmed.toLowerCase();
+  if (protectedLiterals.some((lit) => lit.toLowerCase().includes(lowered))) return text;
+  const inner = trimmed.slice("<answer>".length, trimmed.length - "</answer>".length);
+  if (/<\/?answer(?:\s|>)/i.test(inner)) return text;
+  return inner.trim();
+}
+
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
 

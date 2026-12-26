@@ -29,6 +29,52 @@ type SingleHitAnswerMode = "title_project" | "id_title_project" | "id_title_time
 export type QueryTimeField = "due" | "scheduled" | "defer";
 export type QuerySort = "id" | "priority" | "priority_due" | "due" | "scheduled" | "newest";
 export const DEFAULT_QUERY_LIMIT = 25;
+export const MAX_QUERY_RANK_RANGE = 50;
+
+export interface QueryRankRange {
+  first: number;
+  last: number;
+}
+
+/**
+ * Validates a 1-based inclusive `rank_range` and converts it to `{ offset, limit }`.
+ * Shared by plan compilation (throws) and read-only duplicate query normalization (non-throwing).
+ */
+export function resolveQueryRankRange(
+  raw: unknown,
+): { ok: true; offset: number; limit: number } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Invalid rank_range: expected { first, last } object." };
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 2 || !keys.includes("first") || !keys.includes("last")) {
+    return { ok: false, error: "Invalid rank_range: expected exact keys { first, last }." };
+  }
+  const { first, last } = raw as Record<string, unknown>;
+  if (
+    typeof first !== "number" ||
+    typeof last !== "number" ||
+    !Number.isSafeInteger(first) ||
+    !Number.isSafeInteger(last) ||
+    first <= 0 ||
+    last <= 0
+  ) {
+    return {
+      ok: false,
+      error: "Invalid rank_range: first and last must be positive safe integers.",
+    };
+  }
+  if (first > last) {
+    return { ok: false, error: `Invalid rank_range: first (${first}) must be <= last (${last}).` };
+  }
+  if (last - first >= MAX_QUERY_RANK_RANGE) {
+    return {
+      ok: false,
+      error: `Invalid rank_range: requested ${last - first + 1} items (max ${MAX_QUERY_RANK_RANGE}).`,
+    };
+  }
+  return { ok: true, offset: first - 1, limit: last - first + 1 };
+}
 
 const HOUR_MS = 3_600_000;
 const ANSWER_FIELD_SET = new Set<string>(QUERY_ANSWER_FIELDS);
@@ -108,6 +154,7 @@ export interface TaskQueryInput {
   sort?: QuerySort;
   offset?: number;
   limit?: number;
+  rank_range?: QueryRankRange;
   result?: QueryResultMode;
   answer_fields?: QueryAnswerField[];
 }
@@ -441,16 +488,29 @@ export function compileTaskQueryPlan(
     };
   }
 
-  const offset = input.offset ?? 0;
-  if (!Number.isSafeInteger(offset) || offset < 0) {
-    throw new Error("Invalid offset: must be a non-negative safe integer.");
+  let offset = input.offset ?? 0;
+  let limit: number | null;
+  if (input.rank_range !== undefined) {
+    if (input.offset !== undefined || input.limit !== undefined) {
+      throw new Error(
+        "Conflicting pagination: rank_range cannot be combined with offset or limit.",
+      );
+    }
+    const resolved = resolveQueryRankRange(input.rank_range);
+    if (!resolved.ok) throw new Error(resolved.error);
+    offset = resolved.offset;
+    limit = resolved.limit;
+  } else {
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error("Invalid offset: must be a non-negative safe integer.");
+    }
+    if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0)) {
+      throw new Error("Invalid limit: must be a positive safe integer.");
+    }
+    // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
+    limit =
+      input.limit ?? (effectiveResult && effectiveResult !== "count" ? null : DEFAULT_QUERY_LIMIT);
   }
-  if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0)) {
-    throw new Error("Invalid limit: must be a positive safe integer.");
-  }
-  // Terminal modes (except count) return every matching row unless caller explicitly sets limit.
-  const limit =
-    input.limit ?? (effectiveResult && effectiveResult !== "count" ? null : DEFAULT_QUERY_LIMIT);
 
   return {
     nowIso: opts.now.toISOString(),

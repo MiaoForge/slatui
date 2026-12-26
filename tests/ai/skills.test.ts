@@ -88,6 +88,33 @@ describe("ai/skills built-in prompt composition", () => {
       ])
         expect(spec).toContain(field);
     });
+    test(`${lang} keeps sorted positions distinct from card IDs and top N`, () => {
+      for (const terminalResults of [false, true]) {
+        const rules = queryAccountingRule(lang, { terminalResults });
+        for (const term of lang === "zh"
+          ? [
+              "非卡号",
+              "从 1 起含首尾",
+              "单名次 A=B",
+              "勿换算",
+              "勿并用 offset 或 limit",
+              "前 N 用 sort 和 limit=N",
+              "全量不设范围",
+            ]
+          : [
+              "card IDs",
+              "1-based, inclusive",
+              "one rank A=B",
+              "without conversion",
+              "omit offset and limit",
+              "Top N: sort and limit=N",
+              "All rows: omit range",
+            ])
+          expect(rules).toContain(term);
+        expect(rules).toContain("rank_range={first:A,last:B}");
+        expect(rules).not.toContain("offset=A-1");
+      }
+    });
     test(`${lang} isolates terminal reads, mixed proposals and clarification`, () => {
       const read = composeSkillPrompt("read_query", {
         lang,
@@ -102,6 +129,12 @@ describe("ai/skills built-in prompt composition", () => {
       const quiet = composeSkillPrompt("capture_and_revise", { lang });
       for (const prompt of [read, write, quiet]) {
         expect(prompt).not.toMatch(/ZTE|2026-12-22|所有输出|Write all outputs/);
+        expect(prompt).toContain(lang === "zh" ? "勿用 XML 包裹" : "No XML wrappers");
+        expect(prompt).toContain(
+          lang === "zh"
+            ? "区分日程、截止和优先级"
+            : "Distinguish schedules, deadlines and priority",
+        );
         expect(prompt).toContain(
           lang === "zh" ? "新写的说明和内容" : "new explanations and content",
         );
@@ -337,7 +370,13 @@ function checkTurn(req: Request, write: boolean, ask: boolean, terminal: boolean
       has_due: { type: "boolean" },
       has_scheduled: { type: "boolean" },
       sort: { enum: expect.arrayContaining(["id", "newest"]) },
-      limit: {},
+      rank_range: {
+        type: "object",
+        properties: { first: { type: "integer" }, last: { type: "integer" } },
+        required: expect.arrayContaining(["first", "last"]),
+      },
+      offset: { type: "integer" },
+      limit: { type: "integer" },
     },
   });
   expect(system.includes("answer_fields")).toBe(terminal);
@@ -472,6 +511,7 @@ for (const lang of ["zh", "en"] as const) {
           expect(sys).toContain(
             lang === "zh" ? "筛选计数用 query_tasks" : "query_tasks for filtered counts",
           );
+          expect(sys).toContain("rank_range={first:A,last:B}");
           expect(sys).toContain(lang === "zh" ? "跨组汇总" : "cross-group summaries");
           expect(sys).not.toMatch(/汇总用 get_workspace_overview，按|overview for totals/);
           for (const field of ["rank", "sort", "limit", "has_due", "has_scheduled"])
@@ -548,6 +588,10 @@ for (const lang of ["zh", "en"] as const) {
               tool.inputSchema as { properties?: Record<string, { description?: string }> }
             ).properties;
             expect(props?.offset?.description).toContain("offset=A-1, limit=B-A+1");
+            const range = props?.rank_range?.description;
+            expect(range).toContain("1-based inclusive");
+            expect(range).toMatch(/\bmax 50\b/);
+            expect(range).toContain("Do not combine with offset/limit");
             expect(props?.before?.description).toContain("exact local datetime");
             expect(props?.time_field?.description).toContain("start, before");
             expect(props?.time_field?.description?.includes("id_time")).toBe(enableTerminalResults);

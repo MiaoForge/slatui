@@ -1173,4 +1173,65 @@ describe("core/services/query", () => {
       db.close();
     }
   });
+
+  test("supports strict 1-based inclusive rank_range up to 50 and rejects mixing with offset/limit", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    try {
+      const scope = workspaceScope(db, config);
+      const created = Array.from({ length: 55 }, (_, i) =>
+        createNode(db, {
+          area_key: "oss",
+          node_type: "task",
+          title: `Item ${i + 1}`,
+          privacy: "public",
+        }),
+      );
+      const run = (input: TaskQueryInput) =>
+        executeTaskQuery(db, input, { now, areaKey: "oss", scope });
+
+      // Single item
+      const single = run({ sort: "id", rank_range: { first: 3, last: 3 } });
+      expect(single.total).toBe(55);
+      expect(single.offset).toBe(2);
+      expect(single.next_offset).toBe(3);
+      expect(single.items.map((t) => t.seq_id)).toEqual(created.slice(2, 3).map((t) => t.seq_id));
+
+      // Exceeds default 25 up to exact cap 50
+      const full50 = run({ sort: "id", rank_range: { first: 1, last: 50 } });
+      expect(full50.items).toHaveLength(50);
+      expect(full50.offset).toBe(0);
+      expect(full50.next_offset).toBe(50);
+
+      // Middle slice & past end
+      const mid = run({ sort: "id", rank_range: { first: 2, last: 5 } });
+      expect(mid.offset).toBe(1);
+      expect(mid.items.map((t) => t.seq_id)).toEqual(created.slice(1, 5).map((t) => t.seq_id));
+      const past = run({ sort: "id", rank_range: { first: 60, last: 65 } });
+      expect(past.total).toBe(55);
+      expect(past.items).toEqual([]);
+      expect(past.next_offset).toBeNull();
+
+      let scopeCalls = 0;
+      const countingScope = {
+        node: () => {
+          scopeCalls += 1;
+          return true;
+        },
+      };
+      const badCases: Array<[TaskQueryInput, RegExp]> = [
+        [{ rank_range: { first: 1, last: 51 } }, /max 50/],
+        [{ rank_range: { first: 5, last: 2 } }, /first.*<=.*last/],
+        [{ rank_range: { first: 0, last: 2 } }, /positive safe integers/],
+        [{ rank_range: { first: 1.5, last: 3 } }, /positive safe integers/],
+        [{ rank_range: { first: 1, last: 5 }, offset: 0 }, /Conflicting pagination/],
+        [{ rank_range: { first: 1, last: 5 }, limit: 5 }, /Conflicting pagination/],
+      ];
+      for (const [bad, pattern] of badCases) {
+        expect(() => executeTaskQuery(db, bad, { now, scope: countingScope })).toThrow(pattern);
+      }
+      expect(scopeCalls).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
 });
