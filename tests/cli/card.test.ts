@@ -39,39 +39,50 @@ function runCli(args: string[], dataDir: string) {
   };
 }
 
+function withDatabase<T>(dbPath: string, fn: (db: ReturnType<typeof openDatabase>) => T): T {
+  const db = openDatabase({ dbPath });
+  try {
+    return fn(db);
+  } finally {
+    // Force-finalize prepared statements so Windows releases SQLite file locks before rmSync.
+    db.close(true);
+  }
+}
+
 describe("core/card-yaml & slt card CLI", () => {
   test("real CLI export -> edit -> check -> apply preserves checklist IDs, updates fields, and no-op adds zero logs", () => {
     const dir = mkdtempSync(join(tmpdir(), "slatui-card-cli-"));
     try {
       const dbPath = join(dir, "slatui.db");
-      const db = openDatabase({ dbPath });
-      const proj = createNode(db, {
-        area_key: "research",
-        node_type: "project",
-        slug: "atlas",
-        title: "Atlas Paper",
+      const { task, step1, step2 } = withDatabase(dbPath, (db) => {
+        const proj = createNode(db, {
+          area_key: "research",
+          node_type: "project",
+          slug: "atlas",
+          title: "Atlas Paper",
+        });
+        const blocker = createNode(db, {
+          area_key: "research",
+          parent_id: proj.id,
+          node_type: "task",
+          title: "Finish baseline",
+        });
+        const task = createNode(db, {
+          area_key: "research",
+          parent_id: proj.id,
+          node_type: "task",
+          kind: "paper",
+          priority: "high",
+          title: "Write method",
+          notes: "Initial notes",
+          tags: ["cvpr"],
+          links: [{ label: "Draft", kind: "doc", target: "https://example.com/draft" }],
+        });
+        addDependency(db, task.id, blocker.id);
+        const step1 = addChecklistItem(db, task.id, "Outline", true);
+        const step2 = addChecklistItem(db, task.id, "Draft equations", false);
+        return { task, step1, step2 };
       });
-      const blocker = createNode(db, {
-        area_key: "research",
-        parent_id: proj.id,
-        node_type: "task",
-        title: "Finish baseline",
-      });
-      const task = createNode(db, {
-        area_key: "research",
-        parent_id: proj.id,
-        node_type: "task",
-        kind: "paper",
-        priority: "high",
-        title: "Write method",
-        notes: "Initial notes",
-        tags: ["cvpr"],
-        links: [{ label: "Draft", kind: "doc", target: "https://example.com/draft" }],
-      });
-      addDependency(db, task.id, blocker.id);
-      const step1 = addChecklistItem(db, task.id, "Outline", true);
-      const step2 = addChecklistItem(db, task.id, "Draft equations", false);
-      db.close();
 
       const yamlPath = join(dir, "card.yaml");
       const exp = runCli(["card", "export", `#${task.seq_id}`, "-o", yamlPath], dir);
@@ -86,15 +97,16 @@ describe("core/card-yaml & slt card CLI", () => {
       expect(overwrite.stderr).toContain("Refusing to overwrite");
 
       // Unchanged file is a valid no-op with zero new activity logs.
-      const beforeDb = openDatabase({ dbPath });
-      const logsBefore = listRecentActivity(beforeDb, { limit: 100 }).length;
-      beforeDb.close();
+      const logsBefore = withDatabase(
+        dbPath,
+        (beforeDb) => listRecentActivity(beforeDb, { limit: 100 }).length,
+      );
       const noopApply = runCli(["card", "apply", yamlPath], dir);
       expect(noopApply.code).toBe(0);
       expect(noopApply.stdout).toContain("No changes to apply");
-      const afterNoopDb = openDatabase({ dbPath });
-      expect(listRecentActivity(afterNoopDb, { limit: 100 }).length).toBe(logsBefore);
-      afterNoopDb.close();
+      withDatabase(dbPath, (afterNoopDb) => {
+        expect(listRecentActivity(afterNoopDb, { limit: 100 }).length).toBe(logsBefore);
+      });
 
       // Edit fields, reorder & rename step2 (keeping id), remove step1, add new step without id.
       const doc = parse(readFileSync(yamlPath, "utf8")) as Record<string, unknown>;
@@ -119,21 +131,21 @@ describe("core/card-yaml & slt card CLI", () => {
       // Edited YAML file must never be overwritten by check/apply.
       expect(readFileSync(yamlPath, "utf8")).toBe(editedYaml);
 
-      const verifyDb = openDatabase({ dbPath });
-      const updated = getNodeById(verifyDb, task.id);
-      expect(updated?.title).toBe("Write method section");
-      expect(updated?.status).toBe("waiting");
-      expect(updated?.blocker_note).toBe("Awaiting advisor review");
-      expect(updated?.due_at).toBe("2027-01-15T17:00:00.000Z");
-      expect(updated?.notes).toBe("Updated notes\nSecond line");
-      const items = listChecklists(verifyDb, task.id);
-      expect(items.map((c) => ({ title: c.title, done: c.done }))).toEqual([
-        { title: "Add ablation table", done: false },
-        { title: "Polish equations", done: true },
-      ]);
-      expect(items[1]?.id).toBe(step2.id);
-      expect(items.some((c) => c.id === step1.id)).toBe(false);
-      verifyDb.close();
+      withDatabase(dbPath, (verifyDb) => {
+        const updated = getNodeById(verifyDb, task.id);
+        expect(updated?.title).toBe("Write method section");
+        expect(updated?.status).toBe("waiting");
+        expect(updated?.blocker_note).toBe("Awaiting advisor review");
+        expect(updated?.due_at).toBe("2027-01-15T17:00:00.000Z");
+        expect(updated?.notes).toBe("Updated notes\nSecond line");
+        const items = listChecklists(verifyDb, task.id);
+        expect(items.map((c) => ({ title: c.title, done: c.done }))).toEqual([
+          { title: "Add ablation table", done: false },
+          { title: "Polish equations", done: true },
+        ]);
+        expect(items[1]?.id).toBe(step2.id);
+        expect(items.some((c) => c.id === step1.id)).toBe(false);
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -212,17 +224,18 @@ describe("core/card-yaml & slt card CLI", () => {
     const dir = mkdtempSync(join(tmpdir(), "slatui-card-recur-"));
     try {
       const dbPath = join(dir, "slatui.db");
-      const db = openDatabase({ dbPath });
-      const card = createNode(db, {
-        area_key: "life",
-        node_type: "task",
-        title: "Weekly review",
-        recurrence: "weekly",
-        due_at: "2027-01-10T12:00:00.000Z",
-        tags: [" spaced ", ""],
+      const { card, step } = withDatabase(dbPath, (db) => {
+        const card = createNode(db, {
+          area_key: "life",
+          node_type: "task",
+          title: "Weekly review",
+          recurrence: "weekly",
+          due_at: "2027-01-10T12:00:00.000Z",
+          tags: [" spaced ", ""],
+        });
+        const step = addChecklistItem(db, card.id, "Old step", false);
+        return { card, step };
       });
-      const step = addChecklistItem(db, card.id, "Old step", false);
-      db.close();
 
       // Per-subcommand --help exits 0 instead of reading "--help" as a file path.
       for (const sub of ["export", "check", "apply"]) {
@@ -265,28 +278,28 @@ describe("core/card-yaml & slt card CLI", () => {
       const match = /Spawned next recurrence #(\d+)/.exec(applied.stdout);
       expect(match?.[1]).toBeDefined();
 
-      const verifyDb = openDatabase({ dbPath });
-      const spawnedRow = verifyDb
-        .query<{ id: string }, [number]>("SELECT id FROM nodes WHERE seq_id = ?1")
-        .get(Number(match?.[1]));
-      expect(spawnedRow).not.toBeNull();
-      const spawnedItems = listChecklists(verifyDb, spawnedRow?.id ?? "");
-      expect(spawnedItems.map((c) => ({ title: c.title, done: c.done }))).toEqual([
-        { title: "Updated step", done: false },
-        { title: "New step", done: false },
-      ]);
+      withDatabase(dbPath, (verifyDb) => {
+        const spawnedRow = verifyDb
+          .query<{ id: string }, [number]>("SELECT id FROM nodes WHERE seq_id = ?1")
+          .get(Number(match?.[1]));
+        expect(spawnedRow).not.toBeNull();
+        const spawnedItems = listChecklists(verifyDb, spawnedRow?.id ?? "");
+        expect(spawnedItems.map((c) => ({ title: c.title, done: c.done }))).toEqual([
+          { title: "Updated step", done: false },
+          { title: "New step", done: false },
+        ]);
 
-      // Concurrent readonly change reports CardConflictError (not "Read-only fields").
-      const other = createNode(verifyDb, {
-        area_key: "oss",
-        node_type: "task",
-        title: "Pub",
-        privacy: "public",
+        // Concurrent readonly change reports CardConflictError (not "Read-only fields").
+        const other = createNode(verifyDb, {
+          area_key: "oss",
+          node_type: "task",
+          title: "Pub",
+          privacy: "public",
+        });
+        const stale = exportCardYaml(verifyDb, `#${other.seq_id}`).doc;
+        updateNode(verifyDb, other.id, { privacy: "private" });
+        expect(() => checkCardYaml(verifyDb, stale)).toThrow(CardConflictError);
       });
-      const stale = exportCardYaml(verifyDb, `#${other.seq_id}`).doc;
-      updateNode(verifyDb, other.id, { privacy: "private" });
-      expect(() => checkCardYaml(verifyDb, stale)).toThrow(CardConflictError);
-      verifyDb.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
