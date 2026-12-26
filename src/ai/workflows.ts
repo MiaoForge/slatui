@@ -83,6 +83,7 @@ import {
   PlanConflictError,
   type PlanReviewDecision,
   type PromptLanguage,
+  type ReceiptEffectEntry,
   type StagedWritePlan,
   saveStagedPlanToInbox,
 } from "./tools.ts";
@@ -212,6 +213,7 @@ export interface NaturalLanguageCliResult {
   text: string;
   route: ResolvedAiRoute;
   writeEffects: string[];
+  effectEntries?: ReceiptEffectEntry[];
   undoableCount: number;
   savedToInbox: boolean;
   cancelled: boolean;
@@ -884,6 +886,7 @@ export async function runNaturalLanguageCli(
         pendingClarification = {
           ...prev,
           reason: formatConferenceSummary(verifiedClarifyConf, lang),
+          conference: verifiedClarifyConf,
         };
       }
       const finalPlain = isFinalPlainText();
@@ -933,6 +936,7 @@ export async function runNaturalLanguageCli(
   let activePlan = lastResult.stagedPlan;
   let currentIntake: IntakeState | null = lastResult.stagedIntake;
   const writeEffects: string[] = [];
+  const effectEntries: ReceiptEffectEntry[] = [];
   let undoableCount = 0;
   let savedToInbox = false;
   let cancelled = false;
@@ -1121,10 +1125,16 @@ export async function runNaturalLanguageCli(
 
   const recordOutcome = (outcome: {
     effects: string[];
+    effectEntries?: ReceiptEffectEntry[];
     undoableCount: number;
     savedToInbox: boolean;
   }) => {
     writeEffects.push(...outcome.effects);
+    if (outcome.effectEntries) {
+      effectEntries.push(...outcome.effectEntries);
+    } else {
+      for (const text of outcome.effects) effectEntries.push({ kind: "text", text });
+    }
     undoableCount += outcome.undoableCount;
     if (outcome.savedToInbox) savedToInbox = true;
   };
@@ -1368,6 +1378,7 @@ export async function runNaturalLanguageCli(
     text: lastResult.text,
     route,
     writeEffects,
+    ...(effectEntries.length > 0 ? { effectEntries } : {}),
     undoableCount,
     savedToInbox,
     cancelled,

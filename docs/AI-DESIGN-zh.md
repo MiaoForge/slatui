@@ -132,40 +132,43 @@ flowchart TD
 
 ### 3.2 典型使用体验示例
 
-**A. 随手记事与状态更新（Write Intent）**
+`slt <一句话>`、`slt ask` 和 `slt do` 都在当前终端内交互，保留滚动和复制。状态、
+补问、方案和回执写入 stderr，问答正文写入 stdout，方便单独重定向。设置
+`NO_COLOR=1` 可关闭颜色，选中和剔除状态仍有文字或符号提示。
 
-```bash
-$ slt 下周三前补完 cvpr 消融实验，还要画一个显存对比图
-✓ Added #34 [Research / @cvpr27] 补完消融实验并画显存对比图
-  kind: exp · prio: high · due: 2026-12-23 · checklist: 2 items
-  route: private (qwen-local) · revert: `slt undo`
+补问涉及已核实的会期时，先显示来源，再按阶段对齐本地时间和会议原时区时间。
+窗口较窄时两种时间分行展示。跨夏令时的不同 UTC 偏移按各自的日期标注。
+在自由输入提示下，直接回车跳过补问，按 `q` 取消。进入方案后，用 ↑/↓ 选中一项，
+按 `d` 剔除或恢复，回车确认，`r` 修改，`i` 存入收件箱，Esc 取消。
 
-$ slt 房租下周一续签，记得带身份证和旧合同
-✓ Added #35 [Life] 续签房租合同
-  kind: errand · prio: high · due: 2026-12-21 · checklist: 2 items
-  route: private (qwen-local) · revert: `slt undo`
+**A. 确认写入**
 
-$ slt llvm 那个 clang lexer pr 现在卡在等 reviewer 回复
-✓ Updated #18 [OSS / @llvm] Address Clang Lexer PR review
-  status: in_progress -> waiting · blocker: "等 reviewer 回复"
-  route: private (qwen-local) · revert: `slt undo`
+以单张科研任务为例，确认前可检查领域和类型。按回车后，原位置显示实际写入的卡号和撤销命令。
+
+```text
+$ slt do "补实验记录" --mode confirm
+qwen-local · private   0.4s
+
+确认方案  1 项
+❯ 1. + 任务 [科研 · 实验] 补实验记录
+
+↑/↓ 移动  d 剔除/恢复  Enter 确认  r 修改  i 收件箱  n/Esc 取消
 ```
 
-**B. 直接问答与信息输出（Read / Query Intent）**
+```text
+✓ 已写入
+  • 已创建 #1 [科研 · 实验] 补实验记录
+  slt undo  撤销
+```
 
-```bash
-$ slt 这周还有哪些硬 ddl？
-[qwen-local · read-only]
-1. [LIFE] Apartment Lease Renewal — 剩 2d (2026-12-21) · 2 项未勾 (#25)
-2. [RES]  CVPR '27 Full Paper      — 剩 12d (Nov 15 AoE) · 4 卡未完 (@cvpr27)
-3. [OSS]  slatui v0.1 Release      — 剩 19d (2027-01-08) · 6 卡未完 (@slatui)
+**B. 只读问答**
 
-$ slt 帮我总结一下这周科研进展，准备开组会
-[qwen-local · research-only]
-## 本周科研进展 (Dec 12 – Dec 19)
-- 已完成：#09 Baseline PSNR 对比表、#08 清理 Mesh 数据加载器
-- 进行中：#12 SparseGS 消融实验 (2/5)、#15 不透明度剪枝调度 (1/3)
-- 阻塞中：#14 等待 4xA100 节点排队 (已等 2d)
+```text
+$ slt ask "下次组会有什么要准备的？"
+[qwen-local · private]
+
+组会材料放在 #34。
+明天下午整理幻灯片。
 ```
 
 ### 3.3 `cli_write_mode` 写入安全策略

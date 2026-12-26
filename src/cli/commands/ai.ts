@@ -8,6 +8,7 @@ import {
   detectPromptLanguage,
   type PlanReviewDecision,
   type PromptLanguage,
+  type ReceiptEffectEntry,
   type StagedWritePlan,
 } from "../../ai/tools.ts";
 import { runDailyTriage, runIngest, runNaturalLanguageCli } from "../../ai/workflows.ts";
@@ -15,8 +16,17 @@ import { loadConfig } from "../../config/loader.ts";
 import type { CliWriteMode, SlatuiConfig } from "../../config/schema.ts";
 import { openDatabase } from "../../core/db.ts";
 import type { InboxSource } from "../../core/repos/inbox.ts";
+import type { MilestoneRecord } from "../../core/types.ts";
 import { defaultNotifySendDispatcher } from "../../integrations/notify.ts";
 import {
+  createAnsiStyler,
+  formatActionHints,
+  formatConferenceScheduleLines,
+  formatGroupedMilestoneLines,
+  shouldUseAnsi,
+} from "../ai-display.ts";
+import {
+  formatAreaDisplay,
   isInteractiveTty,
   runInteractiveClarification,
   runInteractiveReviewPlan,
@@ -126,20 +136,39 @@ export async function promptClarification(
     output: outputStream,
   });
   const reader = createLineReader(rl, outputStream);
+  const useColor = shouldUseAnsi(outputStream);
+  const s = createAnsiStyler(useColor);
   try {
     outputStream.write("\n");
-    if (request.reason?.trim()) {
-      outputStream.write(`${request.reason.trim()}\n`);
+    if (request.conference) {
+      const confLines = formatConferenceScheduleLines(request.conference, lang, {
+        columns: outputStream.columns ?? 80,
+        useColor,
+      });
+      outputStream.write(`${confLines.join("\n")}\n\n`);
+    } else if (request.reason?.trim()) {
+      outputStream.write(`${s.bold}${request.reason.trim()}${s.reset}\n\n`);
     }
+    const cols = outputStream.columns ?? 80;
+    const isZh = lang === "zh";
+    outputStream.write(`${s.cyan}${s.bold}${isZh ? "补充信息" : "A few details"}${s.reset}\n`);
     request.questions.forEach((q, idx) => {
-      outputStream.write(`  ${idx + 1}. ${q}\n`);
+      const prefix = `  ${idx + 1}. `;
+      const wrapped = Bun.wrapAnsi(q, Math.max(1, cols - prefix.length), { hard: true });
+      outputStream.write(
+        `${s.dim}${prefix}${s.reset}${wrapped.replaceAll("\n", `\n${" ".repeat(prefix.length)}`)}\n`,
+      );
     });
-    const hint =
-      lang === "zh"
-        ? "补充回答（直接回车跳过并出方案 / q 取消）"
-        : "Your reply (Enter to skip & draft plan / q to cancel)";
-    outputStream.write(`${hint}\n`);
-    const answer = await reader.ask("> ");
+    const hints = formatActionHints(
+      [
+        ["Enter", isZh ? "留空跳过并出方案" : "skip and draft"],
+        ["q", isZh ? "取消" : "cancel"],
+      ],
+      cols,
+      s,
+    );
+    outputStream.write(`\n${hints.join("\n")}\n`);
+    const answer = await reader.ask(`${s.cyan}❯ ${s.reset}`);
     if (answer === null) return { action: "cancel" };
     const trimmed = answer.trim();
     if (!trimmed) return { action: "skip" };
@@ -287,33 +316,122 @@ async function readPipedStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8").trim();
 }
 
-function createThinkingIndicator(lang: PromptLanguage): {
-  onStartRoute: (route: ResolvedAiRoute) => void;
-  onTextDelta: (delta: string) => void;
-  finish: () => void;
-} {
-  let announced = false;
-  let emittedText = false;
-  return {
-    onStartRoute(route) {
-      announced = true;
-      const label = lang === "zh" ? "思考中..." : "Thinking...";
-      process.stderr.write(`[${route.profileName} · ${route.trust}] ${label}\n`);
-    },
-    onTextDelta(delta) {
-      if (!emittedText) {
-        emittedText = true;
-      }
-      process.stdout.write(delta);
-    },
-    finish() {
-      if (emittedText) {
-        process.stdout.write("\n");
-      } else if (announced) {
-        process.stderr.write("\n");
-      }
-    },
+type IndicatorOutput = { isTTY?: boolean; columns?: number; write(text: string): boolean };
+
+export function createThinkingIndicator(
+  lang: PromptLanguage,
+  opts: {
+    stderr?: IndicatorOutput;
+    stdout?: IndicatorOutput;
+    traceTools?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+) {
+  const err = opts.stderr ?? process.stderr;
+  const out = opts.stdout ?? process.stdout;
+  const env = opts.env ?? process.env;
+  const s = createAnsiStyler(shouldUseAnsi(err, env));
+  const tty = err.isTTY && env.TERM?.toLowerCase() !== "dumb";
+  let route = "";
+  let transient = false;
+  let writingAnswer = false;
+
+  const clear = () => {
+    if (transient) err.write("\r\x1b[2K");
+    transient = false;
   };
+  const status = (label: string) => {
+    clear();
+    // One erase-line sequence can only replace a status that fit on one row.
+    transient = Boolean(tty && !opts.traceTools && Bun.stringWidth(label) < (err.columns || 80));
+    err.write(`${s.dim}${label}${s.reset}${transient ? "" : "\n"}`);
+  };
+  const finish = () => {
+    clear();
+    if (route) err.write(`${s.dim}[${route}]${s.reset}\n`);
+    route = "";
+    if (writingAnswer) out.write("\n");
+    writingAnswer = false;
+  };
+  return {
+    onStartRoute({ profileName, trust }: Pick<ResolvedAiRoute, "profileName" | "trust">) {
+      route = `${profileName} · ${trust}`;
+      status(`[${route}] ${lang === "zh" ? "思考中..." : "Thinking..."}`);
+      if (!transient) route = "";
+    },
+    onStatus: status,
+    onToolCall(name: string) {
+      err.write(`[tool] ${name}\n`);
+    },
+    onComplete(elapsedMs: number, kind: "plan" | "clarify" | "text") {
+      if (kind === "text") return;
+      clear();
+      if (writingAnswer) finish();
+      const ready =
+        kind === "plan"
+          ? lang === "zh"
+            ? "方案已整理"
+            : "Plan ready"
+          : lang === "zh"
+            ? "等待补充"
+            : "Awaiting details";
+      const label = route || ready;
+      route = "";
+      err.write(`${s.dim}${label}   ${(elapsedMs / 1000).toFixed(1)}s${s.reset}\n`);
+    },
+    onTextDelta(delta: string) {
+      if (!writingAnswer) {
+        finish();
+        if (tty && out.isTTY) err.write("\n");
+        writingAnswer = true;
+      }
+      out.write(delta);
+    },
+    finish,
+  };
+}
+
+export function formatReceiptEffectLines(
+  entries: readonly ReceiptEffectEntry[],
+  config: SlatuiConfig,
+  lang: PromptLanguage,
+  options: { columns?: number; useColor?: boolean } = {},
+): string[] {
+  const lines: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.kind === "text") {
+      const text = Bun.wrapAnsi(entry.text, Math.max(1, (options.columns ?? 80) - 4));
+      lines.push(`  • ${text.replaceAll("\n", "\n    ")}`);
+      continue;
+    }
+    const firstMs = entry.milestone;
+    const group: MilestoneRecord[] = [firstMs];
+    while (i + 1 < entries.length) {
+      const next = entries[i + 1];
+      if (
+        next?.kind === "milestone" &&
+        next.milestone.venue === firstMs.venue &&
+        next.milestone.timezone === firstMs.timezone &&
+        next.milestone.project_id === firstMs.project_id &&
+        next.milestone.area_key === firstMs.area_key
+      ) {
+        group.push(next.milestone);
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    lines.push(
+      ...formatGroupedMilestoneLines(group, lang, {
+        columns: options.columns ?? 80,
+        useColor: options.useColor ?? false,
+        areaLabel: formatAreaDisplay(config, firstMs.area_key, lang),
+      }),
+    );
+  }
+  return lines;
 }
 
 async function executeNaturalLanguage(
@@ -330,7 +448,8 @@ async function executeNaturalLanguage(
   const db = openDatabase({ dbPath: paths.dbFile });
   const lang = detectPromptLanguage(prompt);
   const isZh = lang === "zh";
-  const indicator = createThinkingIndicator(lang);
+  const traceTools = process.env.SLATUI_TRACE_TOOLS === "1";
+  const indicator = createThinkingIndicator(lang, { traceTools });
   const controller = new AbortController();
 
   const onSigInt = () => {
@@ -339,7 +458,6 @@ async function executeNaturalLanguage(
   process.once("SIGINT", onSigInt);
 
   try {
-    let activeRoute: ResolvedAiRoute | null = null;
     const result = await runNaturalLanguageCli(db, config, prompt, {
       readOnly: options.readOnly,
       enableTerminalResults: true,
@@ -352,63 +470,60 @@ async function executeNaturalLanguage(
       intakeSpecFile: paths.intakeSpecFile,
       askUser: (req) => promptClarification(req, lang),
       onClarifyResume: () => {
-        const msg = isZh ? "正在整理方案..." : "Drafting plan...";
-        if (activeRoute) {
-          process.stderr.write(`[${activeRoute.profileName} · ${activeRoute.trust}] ${msg}\n`);
-        } else {
-          process.stderr.write(`${msg}\n`);
-        }
+        indicator.onStatus(isZh ? "正在整理方案..." : "Drafting plan...");
       },
       onTurnComplete: (info) => {
-        if (info.kind === "plan" || info.kind === "clarify") {
-          const secs = (info.elapsedMs / 1000).toFixed(1);
-          const msg = isZh ? `完成 (${secs}s)` : `Done (${secs}s)`;
-          if (activeRoute) {
-            process.stderr.write(`[${activeRoute.profileName} · ${activeRoute.trust}] ${msg}\n`);
-          } else {
-            process.stderr.write(`${msg}\n`);
-          }
-        }
+        indicator.onComplete(info.elapsedMs, info.kind);
       },
       reviewPlan: (plan, preview) =>
         promptReviewPlan(plan, preview, { lang, config, now: new Date() }),
-      onToolCall:
-        process.env.SLATUI_TRACE_TOOLS === "1"
-          ? (name) => process.stderr.write(`[tool] ${name}\n`)
-          : undefined,
+      onToolCall: traceTools ? indicator.onToolCall : undefined,
       abortSignal: controller.signal,
-      onStartRoute: (route) => {
-        activeRoute = route;
-        indicator.onStartRoute(route);
-      },
+      onStartRoute: indicator.onStartRoute,
       onReviseStart: () => {
-        const msg = isZh ? "正在调整方案..." : "Revising plan...";
-        if (activeRoute) {
-          process.stderr.write(`[${activeRoute.profileName} · ${activeRoute.trust}] ${msg}\n`);
-        } else {
-          process.stderr.write(`${msg}\n`);
-        }
+        indicator.onStatus(isZh ? "正在调整方案..." : "Revising plan...");
       },
       onTextDelta: indicator.onTextDelta,
     });
     indicator.finish();
+    const errOut = process.stderr;
+    const errStyler = createAnsiStyler(shouldUseAnsi(errOut));
     if (result.cancelled) {
-      process.stderr.write(
-        isZh ? "已取消，未写入任何改动。\n" : "Cancelled — no changes written.\n",
+      errOut.write(
+        `${errStyler.dim}${isZh ? "已取消，未写入任何改动。" : "Cancelled — no changes written."}${errStyler.reset}\n`,
       );
-    } else if (result.writeEffects.length > 0) {
-      for (const eff of result.writeEffects) {
-        process.stderr.write(`• ${eff}\n`);
+    } else if (result.savedToInbox) {
+      // An optimistic-write conflict may precede the draft receipt. Keep both messages.
+      for (const [idx, message] of result.writeEffects.entries()) {
+        const saved = idx === result.writeEffects.length - 1;
+        const marker = saved ? `${errStyler.green}✓` : `${errStyler.yellow}!`;
+        errOut.write(`${marker}${errStyler.reset} ${message}\n`);
       }
-      if (!result.savedToInbox && result.undoableCount === 1) {
-        process.stderr.write(
-          isZh ? "提示：如需撤销，运行 `slt undo`\n" : "Tip: run `slt undo` to revert.\n",
+    } else if (result.writeEffects.length > 0) {
+      const heading = isZh ? "已写入" : "Applied";
+      errOut.write(
+        `${errStyler.green}✓${errStyler.reset} ${errStyler.bold}${heading}${errStyler.reset}\n`,
+      );
+      const entries =
+        result.effectEntries ??
+        result.writeEffects.map((text) => ({ kind: "text" as const, text }));
+      for (const line of formatReceiptEffectLines(entries, config, lang, {
+        columns: errOut.columns ?? 80,
+        useColor: shouldUseAnsi(errOut),
+      })) {
+        errOut.write(`${line}\n`);
+      }
+      if (result.undoableCount === 1) {
+        errOut.write(
+          `${errStyler.dim}${isZh ? "  slt undo  撤销" : "  slt undo  Undo"}${errStyler.reset}\n`,
         );
-      } else if (!result.savedToInbox && result.undoableCount > 1) {
-        process.stderr.write(
-          isZh
-            ? `提示：刚写入 ${result.undoableCount} 项，可用 \`slt undo\` 逐步撤销。\n`
-            : `Tip: ${result.undoableCount} items written; run \`slt undo\` to step back.\n`,
+      } else if (result.undoableCount > 1) {
+        errOut.write(
+          `${errStyler.dim}${
+            isZh
+              ? `  slt undo  逐步撤销（${result.undoableCount} 步）`
+              : `  slt undo  Undo one step at a time (${result.undoableCount})`
+          }${errStyler.reset}\n`,
         );
       }
     }

@@ -47,7 +47,13 @@ import {
   parseConferenceDeadline,
   parseTimeInput,
 } from "../core/services/time.ts";
-import type { MilestonePhase, NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import type {
+  MilestonePhase,
+  MilestoneRecord,
+  NodePriority,
+  NodeStatus,
+  RecurrenceRule,
+} from "../core/types.ts";
 import {
   capturePlanExpectedRefs,
   hasStagedMutations as coreHasStagedMutations,
@@ -111,6 +117,8 @@ export interface ClarificationRequest {
   reason: string | null;
   questions: string[];
   items?: ClarificationQuestionItem[];
+  /** Display-only verified conference data for structured CLI rendering (never sent to model). */
+  conference?: VerifiedConferenceEntry;
 }
 
 export type ClarificationAnswer =
@@ -274,7 +282,7 @@ const RECURRENCE_LABEL_ZH: Record<RecurrenceRule, string> = {
   yearly: "每年",
 };
 
-const PHASE_LABEL_ZH: Record<MilestonePhase, string> = {
+export const PHASE_LABEL_ZH: Record<MilestonePhase, string> = {
   abstract: "摘要",
   full: "全文",
   rebuttal: "作者回复",
@@ -738,8 +746,12 @@ export function formatStagedPlanPreview(
   return lines.join("\n");
 }
 
+export type ReceiptEffectEntry =
+  { kind: "text"; text: string } | { kind: "milestone"; milestone: MilestoneRecord };
+
 export interface CommitPlanResult {
   effects: string[];
+  effectEntries?: ReceiptEffectEntry[];
   undoableCount: number;
   savedToInbox: boolean;
 }
@@ -755,9 +767,14 @@ export function commitStagedPlan(
   const isZh = lang === "zh";
   const res = executeWritePlan(db, config, plan, { now, scope });
   const effects: string[] = [];
+  const effectEntries: ReceiptEffectEntry[] = [];
+  const pushText = (text: string) => {
+    effects.push(text);
+    effectEntries.push({ kind: "text", text });
+  };
 
   if (plan.create_project && res.project) {
-    effects.push(
+    pushText(
       res.reusedProject
         ? isZh
           ? `已归属现有项目 @${res.project.slug} (#${res.project.seq_id})`
@@ -768,7 +785,7 @@ export function commitStagedPlan(
     );
   }
   for (const stageTitle of res.createdStages) {
-    effects.push(isZh ? `已新建阶段 「${stageTitle}」` : `Created stage "${stageTitle}"`);
+    pushText(isZh ? `已新建阶段 「${stageTitle}」` : `Created stage "${stageTitle}"`);
   }
   for (const created of res.createdTasks) {
     const areaDisp = formatAreaDisplay(config, created.area_key, lang);
@@ -795,21 +812,21 @@ export function commitStagedPlan(
           ? "（无定时提醒）"
           : " (no scheduled reminder)"
         : "";
-    effects.push(
+    pushText(
       isZh
         ? `已创建 #${created.seq_id} [${areaDisp} · ${kindDisp}] ${created.title}${timeSuffix}${noReminderNote}`
         : `Created #${created.seq_id} [${created.area_key}·${created.kind}] ${created.title}${timeSuffix}${noReminderNote}`,
     );
   }
   for (const updated of res.updatedTasks) {
-    effects.push(
+    pushText(
       isZh
         ? `已更新 #${updated.seq_id} 「${updated.title}」`
         : `Updated #${updated.seq_id} "${updated.title}"`,
     );
   }
   for (const spawnedSeqId of res.spawnedRecurrenceSeqIds) {
-    effects.push(
+    pushText(
       isZh ? `已生成下一期重复任务 #${spawnedSeqId}` : `Spawned next recurrence #${spawnedSeqId}`,
     );
   }
@@ -824,16 +841,17 @@ export function commitStagedPlan(
         ? `已新建里程碑 「${createdMs.venue}」 (${phaseDisp}) [${areaDisp}] 截止 ${dueDisp}`
         : `Created milestone "${createdMs.venue}" (${phaseDisp}) [${createdMs.area_key}] due ${dueDisp}`,
     );
+    effectEntries.push({ kind: "milestone", milestone: createdMs });
   }
   for (const dep of res.linkedDeps) {
-    effects.push(
+    pushText(
       isZh
         ? `已关联前置：#${dep.nodeSeqId} 依赖 #${dep.blockerSeqId}`
         : `Linked #${dep.nodeSeqId} blocked by #${dep.blockerSeqId}`,
     );
   }
 
-  return { effects, undoableCount: res.undoableCount, savedToInbox: false };
+  return { effects, effectEntries, undoableCount: res.undoableCount, savedToInbox: false };
 }
 
 export function saveStagedPlanToInbox(

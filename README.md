@@ -170,6 +170,17 @@ slt ask "Check the official ISSTA 2027 research paper and abstract deadlines."
 slt do "Plan my ISSTA 2027 submission with experiments, a paper and slides for my advisor." --mode confirm
 ```
 
+The conversation stays in your terminal scrollback. When a follow-up question
+includes verified deadlines, compare local and conference times side by side.
+On narrow terminals the two times appear on separate lines. At a free-text prompt,
+press Enter to skip the question or `q` to cancel.
+
+In the plan preview, use ↑/↓ to select a task or deadline and `d` to exclude
+or restore it. Press Enter to apply the remaining changes, `r` to revise,
+`i` to save a draft to Inbox, or Esc to cancel. Set `NO_COLOR=1` to turn off
+color. You can pipe the answer from `slt ask` without the status messages,
+which go to stderr.
+
 For a named edition, the AI can call `query_conferences` even before the first `slt sync`.
 It checks the local catalog first and can fetch the public CCF-DDL feed if data is missing
 or stale. For missing deadlines or an explicit request to check the official site, it can

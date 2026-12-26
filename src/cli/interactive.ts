@@ -7,6 +7,7 @@ import {
   formatMilestoneLine,
   formatPreviewTime,
   hasStagedMutations,
+  PHASE_LABEL_ZH,
   type PlanReviewDecision,
   type PromptLanguage,
   type StagedMilestone,
@@ -16,6 +17,14 @@ import {
 } from "../ai/tools.ts";
 import { getAreaConfig, type SlatuiConfig } from "../config/schema.ts";
 import type { NodePriority, NodeStatus, RecurrenceRule } from "../core/types.ts";
+import {
+  createAnsiStyler,
+  deadlineTable,
+  formatActionHints,
+  formatConferenceScheduleLines,
+  PHASE_LABEL_EN,
+  shouldUseAnsi,
+} from "./ai-display.ts";
 
 export type TtyReadable = NodeJS.ReadableStream & {
   isTTY?: boolean;
@@ -33,20 +42,6 @@ export type TtyWritable = NodeJS.WritableStream & {
 export function isInteractiveTty(input: TtyReadable, output: TtyWritable): boolean {
   return Boolean(input.isTTY && output.isTTY && typeof input.setRawMode === "function");
 }
-
-// ANSI styling helpers (kept subtle and terminal-native without fullscreen alt-screen).
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  strike: "\x1b[9m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  red: "\x1b[31m",
-  hideCursor: "\x1b[?25l",
-  showCursor: "\x1b[?25h",
-};
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI escape stripping
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -68,13 +63,16 @@ export function countVisualRows(lines: string[], columns: number): number {
 class InlineRenderer {
   private prevRows = 0;
   private active = false;
+  private readonly useAnsi: boolean;
 
-  constructor(private readonly output: TtyWritable) {}
+  constructor(private readonly output: TtyWritable) {
+    this.useAnsi = Boolean(output.isTTY && (process.env.TERM ?? "").toLowerCase() !== "dumb");
+  }
 
   begin(): void {
     this.active = true;
     this.prevRows = 0;
-    this.output.write(ANSI.hideCursor);
+    if (this.useAnsi) this.output.write("\x1b[?25l");
   }
 
   render(lines: string[]): void {
@@ -82,7 +80,7 @@ class InlineRenderer {
     const maxViewportRows = Math.max(4, (this.output.rows ?? 40) - 1);
     const moveUp = Math.min(this.prevRows, maxViewportRows);
     let buf = "";
-    if (moveUp > 0) {
+    if (this.useAnsi && moveUp > 0) {
       buf += `\x1b[${moveUp}A\r\x1b[0J`;
     }
     const content = lines.join("\n");
@@ -92,10 +90,9 @@ class InlineRenderer {
   }
 
   clear(): void {
-    const maxViewportRows = Math.max(4, (this.output.rows ?? 40) - 1);
-    const moveUp = Math.min(this.prevRows, maxViewportRows);
-    if (moveUp > 0) {
-      this.output.write(`\x1b[${moveUp}A\r\x1b[0J`);
+    const maxViewportRows = Math.min(this.prevRows, Math.max(4, (this.output.rows ?? 40) - 1));
+    if (this.useAnsi && maxViewportRows > 0) {
+      this.output.write(`\x1b[${maxViewportRows}A\r\x1b[0J`);
     }
     this.prevRows = 0;
   }
@@ -103,7 +100,7 @@ class InlineRenderer {
   end(): void {
     if (this.active) {
       this.active = false;
-      this.output.write(ANSI.showCursor);
+      if (this.useAnsi) this.output.write("\x1b[?25h");
     }
   }
 }
@@ -400,7 +397,11 @@ const RECURRENCE_LABEL_ZH: Record<RecurrenceRule, string> = {
   yearly: "每年",
 };
 
-function formatAreaDisplay(config: SlatuiConfig, areaKey: string, lang: PromptLanguage): string {
+export function formatAreaDisplay(
+  config: SlatuiConfig,
+  areaKey: string,
+  lang: PromptLanguage,
+): string {
   if (lang === "zh") {
     return AREA_LABEL_ZH[areaKey.toLowerCase()] ?? getAreaConfig(config, areaKey)?.label ?? areaKey;
   }
@@ -739,40 +740,32 @@ export function applyReviewEditsToPlan(state: ReviewState): StagedWritePlan {
   };
 }
 
-function styleExcluded(text: string): string {
-  return `${ANSI.dim}${ANSI.strike}${text}${ANSI.reset}`;
-}
-
-function styleFocused(prefix: string, body: string): string {
-  return `${ANSI.bold}${ANSI.cyan}${prefix}${ANSI.reset}${ANSI.bold}${body}${ANSI.reset}`;
-}
-
-function formatExcludedLine(indent: string, isFocused: boolean, body: string): string {
-  return isFocused
-    ? `${indent}${ANSI.cyan}❯ ${ANSI.reset}${styleExcluded(body)}`
-    : `${indent}  ${styleExcluded(body)}`;
-}
-
-function formatTreeLine(isFocused: boolean, treePrefix: string, body: string): string {
-  return isFocused
-    ? `${ANSI.bold}${ANSI.cyan}❯ ${ANSI.reset}${treePrefix}${ANSI.bold}${body}${ANSI.reset}`
-    : `  ${treePrefix}${body}`;
-}
-
-function formatTreeExcludedLine(isFocused: boolean, treePrefix: string, body: string): string {
-  const gutter = isFocused ? `${ANSI.cyan}❯ ${ANSI.reset}` : "  ";
-  return `${gutter}${treePrefix}${styleExcluded(body)}`;
-}
-
 export function renderReviewLines(
   state: ReviewState,
   config: SlatuiConfig,
   _now: Date,
   lang: PromptLanguage,
-  options: { finalStatic?: boolean } = {},
+  options: { finalStatic?: boolean; useColor?: boolean; columns?: number } = {},
 ): string[] {
   const isZh = lang === "zh";
   const finalStatic = Boolean(options.finalStatic);
+  const cols = options.columns ?? 80;
+  const s = createAnsiStyler(options.useColor ?? true);
+  const styleExcluded = (text: string) => `${s.dim}${s.strike}${text}${s.reset}`;
+  const styleFocused = (prefix: string, body: string) =>
+    `${s.bold}${s.cyan}${prefix}${s.reset}${s.bold}${body}${s.reset}`;
+  const formatExcludedLine = (indent: string, isFocused: boolean, body: string) =>
+    isFocused
+      ? `${indent}${s.cyan}❯ ${s.reset}${styleExcluded(body)}`
+      : `${indent}  ${styleExcluded(body)}`;
+  const formatTreeLine = (isFocused: boolean, treePrefix: string, body: string) =>
+    isFocused
+      ? `${s.bold}${s.cyan}❯ ${s.reset}${treePrefix}${s.bold}${body}${s.reset}`
+      : `  ${treePrefix}${body}`;
+  const formatTreeExcludedLine = (isFocused: boolean, treePrefix: string, body: string) => {
+    const gutter = isFocused ? `${s.cyan}❯ ${s.reset}` : "  ";
+    return `${gutter}${treePrefix}${styleExcluded(body)}`;
+  };
   const { plan, excludedKeys } = state;
   const navRows = getNavigableReviewRows(plan);
   const safeCursor =
@@ -792,15 +785,39 @@ export function renderReviewLines(
   const layout = computeTreeLayout(plan);
   const useTree = layout.useTree;
 
-  const lines: string[] = [
-    useTree
-      ? isZh
-        ? `${ANSI.bold}整理方案（树形 · ${effectiveCount} 项）：${ANSI.reset}`
-        : `${ANSI.bold}Planned changes (tree · ${effectiveCount}):${ANSI.reset}`
-      : isZh
-        ? `${ANSI.bold}整理方案（${effectiveCount} 项）：${ANSI.reset}`
-        : `${ANSI.bold}Planned changes (${effectiveCount}):${ANSI.reset}`,
-  ];
+  const layoutName = useTree ? (isZh ? "树形 · " : "tree · ") : "";
+  const count = isZh ? `${effectiveCount} 项` : String(effectiveCount);
+  const title = isZh ? "确认方案" : "Review changes";
+  const lines = [`${s.cyan}${s.bold}${title}${s.reset}  ${s.dim}${layoutName}${count}${s.reset}`];
+
+  const renderSingleMilestone = (
+    ms: StagedMilestone,
+    index: number,
+    prefix: string,
+    tree = false,
+  ) => {
+    const key = `ms:${index}`;
+    const selected = key === focusedKey;
+    const excluded = excludedKeys.has(key);
+    const area = tree ? undefined : formatAreaDisplay(config, ms.area_key, lang);
+    const marker = excluded ? "[×] " : tree ? "" : "+ ";
+    const suffix = excluded ? (isZh ? " (已剔除)" : " (excluded)") : "";
+    const label = formatMilestoneLine(ms, lang, { tree, areaLabel: area });
+    const line = `${prefix}${marker}${label}${suffix}`;
+    const compact = Bun.stringWidth(line) + 2 <= cols;
+    const title = `${tree ? "◆ " : ""}${isZh ? "里程碑" : "Milestone"} ${ms.venue}${area ? ` [${area}]` : ""}`;
+    const body = compact ? line : `${prefix}${marker}${title}${suffix}`;
+    lines.push(
+      excluded ? formatExcludedLine("", selected, body) : formatTreeLine(selected, "", body),
+    );
+    if (!compact) {
+      const table = deadlineTable([ms], ms.timezone, lang, cols - 4, s);
+      lines.push(`    ${s.dim}${table.zones}${s.reset}`);
+      for (const part of table.rows[0] ?? []) {
+        lines.push(`    ${excluded ? styleExcluded(stripAnsi(part)) : part}`);
+      }
+    }
+  };
 
   const renderTaskDetails = (
     t: StagedTask,
@@ -856,18 +873,18 @@ export function renderReviewLines(
       );
     }
     if (meta.length > 0) {
-      lines.push(`${ANSI.dim}${useTree ? "  " : ""}${indent}${meta.join(" · ")}${ANSI.reset}`);
+      lines.push(`${s.dim}${useTree ? "  " : ""}${indent}${meta.join(" · ")}${s.reset}`);
     }
     if (t.blocker_note?.trim()) {
       lines.push(
-        `${ANSI.dim}${useTree ? "  " : ""}${indent}${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}${ANSI.reset}`,
+        `${s.dim}${useTree ? "  " : ""}${indent}${isZh ? "等待原因" : "wait"}: ${t.blocker_note.trim()}${s.reset}`,
       );
     }
     if (t.notes.trim()) {
       const compact = t.notes.replace(/\s+/g, " ").trim();
       const short = compact.length > 100 ? `${compact.slice(0, 99)}…` : compact;
       lines.push(
-        `${ANSI.dim}${useTree ? "  " : ""}${indent}${isZh ? "备注" : "notes"}: ${short}${ANSI.reset}`,
+        `${s.dim}${useTree ? "  " : ""}${indent}${isZh ? "备注" : "notes"}: ${short}${s.reset}`,
       );
     }
     t.checklist.forEach((step, ci) => {
@@ -883,7 +900,7 @@ export function renderReviewLines(
             : formatExcludedLine(indent, isFocused, body),
         );
       } else {
-        const mark = step.done ? `${ANSI.green}[x]${ANSI.reset}` : "[ ]";
+        const mark = step.done ? `${s.green}[x]${s.reset}` : "[ ]";
         const body = `${mark} ${step.title}`;
         lines.push(
           useTree
@@ -907,23 +924,90 @@ export function renderReviewLines(
         const header =
           p.existing_seq_id !== null
             ? isZh
-              ? `  [=] 项目 @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
-              : `  [=] Project @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
+              ? `  = 项目 @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
+              : `  = Project @${p.slug} (#${p.existing_seq_id}) [${areaDisp}]`
             : isZh
-              ? `  [+] 项目 @${p.slug} 「${p.title}」 [${areaDisp}]`
-              : `  [+] Project @${p.slug} "${p.title}" [${areaDisp}]`;
+              ? `  + 项目 ${p.title} @${p.slug} [${areaDisp}]`
+              : `  + Project ${p.title} @${p.slug} [${areaDisp}]`;
         lines.push(projHasActive ? header : styleExcluded(header));
       } else {
         const areaDisp = proj.sampleTask
           ? formatAreaDisplay(config, proj.sampleTask.area_key, lang)
           : "";
         const header = isZh
-          ? `  [=] 项目 ${proj.projKey}${areaDisp ? ` [${areaDisp}]` : ""}`
-          : `  [=] Project ${proj.projKey}${areaDisp ? ` [${areaDisp}]` : ""}`;
+          ? `  = 项目 ${proj.projKey}${areaDisp ? ` [${areaDisp}]` : ""}`
+          : `  = Project ${proj.projKey}${areaDisp ? ` [${areaDisp}]` : ""}`;
         lines.push(projHasActive ? header : styleExcluded(header));
       }
 
-      proj.branches.forEach((b, bi) => {
+      for (let bi = 0; bi < proj.branches.length; bi += 1) {
+        const b = proj.branches[bi];
+        if (!b) continue;
+        // Group consecutive milestones sharing the same (venue, timezone) under one header.
+        if (b.kind === "ms") {
+          const group: Array<{ ms: StagedMilestone; msIdx: number }> = [
+            { ms: b.ms, msIdx: b.msIdx },
+          ];
+          while (bi + 1 < proj.branches.length) {
+            const next = proj.branches[bi + 1];
+            if (
+              next?.kind === "ms" &&
+              next.ms.venue === b.ms.venue &&
+              next.ms.timezone === b.ms.timezone &&
+              next.ms.area_key === b.ms.area_key
+            ) {
+              group.push({ ms: next.ms, msIdx: next.msIdx });
+              bi += 1;
+            } else {
+              break;
+            }
+          }
+          const isLastGroup = bi === proj.branches.length - 1;
+          const branch = isLastGroup ? "└─" : "├─";
+          const cont = isLastGroup ? "   " : "│  ";
+
+          if (group.length === 1) {
+            renderSingleMilestone(b.ms, b.msIdx, `${branch} `, true);
+            continue;
+          }
+
+          const table = deadlineTable(
+            group.map((g) => g.ms),
+            b.ms.timezone,
+            lang,
+            cols - 8,
+            s,
+          );
+          const groupActive = group.some((g) => !excludedKeys.has(`ms:${g.msIdx}`));
+          const title = `  ${branch} ◆ ${isZh ? "里程碑" : "Milestones"} ${b.ms.venue}`;
+          const suffix = isZh ? `（${table.zones}）` : ` (${table.zones})`;
+          const header =
+            Bun.stringWidth(title + suffix) <= cols
+              ? [title + suffix]
+              : [title, `  ${cont}${table.zones}`];
+          for (const text of header) lines.push(groupActive ? text : styleExcluded(text));
+          group.forEach(({ ms, msIdx }, i) => {
+            const key = `ms:${msIdx}`;
+            const selected = key === focusedKey;
+            const excluded = excludedKeys.has(key);
+            const last = i === group.length - 1;
+            const prefix = last ? "└─ " : "├─ ";
+            const [line = "", ...continuation] = table.rows[i] ?? [];
+            if (excluded) {
+              const phase = isZh ? PHASE_LABEL_ZH[ms.phase] : PHASE_LABEL_EN[ms.phase];
+              const label = `${prefix}[×] ${phase} ${isZh ? "(已剔除)" : "(excluded)"}`;
+              lines.push(formatTreeExcludedLine(selected, cont, label));
+            } else {
+              lines.push(
+                formatTreeLine(selected, cont, prefix + (selected ? stripAnsi(line) : line)),
+              );
+              for (const extra of continuation)
+                lines.push(`  ${cont}${last ? "   " : "│  "}${extra}`);
+            }
+          });
+          continue;
+        }
+
         const isLast = bi === proj.branches.length - 1;
         const branch = isLast ? "└─" : "├─";
         const cont = isLast ? "   " : "│  ";
@@ -947,12 +1031,12 @@ export function renderReviewLines(
                 ),
               );
             } else {
-              const body = `${tBranch} [+] [${kindDisp}] ${e.task.title}`;
+              const body = `${tBranch} + ${kindDisp}  ${e.task.title}`;
               lines.push(formatTreeLine(isFocused, cont, body));
             }
             renderTaskDetails(e.task, e.taskIdx, `${cont}${tCont}  `, isExcluded);
           });
-        } else if (b.kind === "task") {
+        } else {
           const tKey = `ct:${b.taskIdx}`;
           const isFocused = tKey === focusedKey;
           const isExcluded = excludedKeys.has(tKey);
@@ -967,25 +1051,12 @@ export function renderReviewLines(
               ),
             );
           } else {
-            const body = `${branch} [+] [${kindDisp}] ${b.task.title}`;
+            const body = `${branch} + ${kindDisp}  ${b.task.title}`;
             lines.push(formatTreeLine(isFocused, "", body));
           }
           renderTaskDetails(b.task, b.taskIdx, `${cont}  `, isExcluded);
-        } else {
-          const mKey = `ms:${b.msIdx}`;
-          const isFocused = mKey === focusedKey;
-          const isExcluded = excludedKeys.has(mKey);
-          const label = formatMilestoneLine(b.ms, lang, { tree: true });
-          if (isExcluded) {
-            const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
-            lines.push(
-              formatTreeExcludedLine(isFocused, "", `${branch} [×] ${label}${exclSuffix}`),
-            );
-          } else {
-            lines.push(formatTreeLine(isFocused, "", `${branch} ${label}`));
-          }
         }
-      });
+      }
     }
 
     for (const e of layout.standaloneTasks) {
@@ -1004,25 +1075,13 @@ export function renderReviewLines(
           ),
         );
       } else {
-        lines.push(
-          formatTreeLine(isFocused, "", `[+] [${areaDisp} · ${kindDisp}] ${e.task.title}`),
-        );
+        lines.push(formatTreeLine(isFocused, "", `+ [${areaDisp} · ${kindDisp}] ${e.task.title}`));
       }
       renderTaskDetails(e.task, e.taskIdx, "    ", isExcluded);
     }
 
     for (const e of layout.standaloneMs) {
-      const mKey = `ms:${e.msIdx}`;
-      const isFocused = mKey === focusedKey;
-      const isExcluded = excludedKeys.has(mKey);
-      const areaDisp = formatAreaDisplay(config, e.ms.area_key, lang);
-      const label = formatMilestoneLine(e.ms, lang, { areaLabel: areaDisp });
-      if (isExcluded) {
-        const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
-        lines.push(formatExcludedLine("", isFocused, `[×] ${label}${exclSuffix}`));
-      } else {
-        lines.push(isFocused ? styleFocused("❯ ", `[+] ${label}`) : `  [+] ${label}`);
-      }
+      renderSingleMilestone(e.ms, e.msIdx, "");
     }
   } else {
     let idx = 1;
@@ -1041,9 +1100,7 @@ export function renderReviewLines(
         const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
         lines.push(formatExcludedLine("", isFocused, `${idx}. [×] ${label}${exclSuffix}`));
       } else {
-        lines.push(
-          isFocused ? styleFocused("❯ ", `${idx}. [+] ${label}`) : `  ${idx}. [+] ${label}`,
-        );
+        lines.push(isFocused ? styleFocused("❯ ", `${idx}. + ${label}`) : `  ${idx}. + ${label}`);
       }
       renderTaskDetails(t, taskIdx, "      ", isExcluded);
       idx += 1;
@@ -1125,7 +1182,7 @@ export function renderReviewLines(
       );
     }
     if (diffs.length > 0) {
-      lines.push(`${ANSI.dim}      ${diffs.join(" · ")}${ANSI.reset}`);
+      lines.push(`${s.dim}      ${diffs.join(" · ")}${s.reset}`);
     }
     u.add_checklist.forEach((step, ci) => {
       const cKey = `uc:${updateIdx}:${ci}`;
@@ -1135,7 +1192,7 @@ export function renderReviewLines(
         const suffix = excludedKeys.has(cKey) ? (isZh ? " (已剔除)" : " (excluded)") : "";
         lines.push(formatExcludedLine("      ", cFocused, `[-] ${step.title}${suffix}`));
       } else {
-        const mark = step.done ? `${ANSI.green}[x]${ANSI.reset}` : "[ ]";
+        const mark = step.done ? `${s.green}[x]${s.reset}` : "[ ]";
         const body = `${mark} ${step.title}`;
         lines.push(cFocused ? styleFocused("      ❯ ", body) : `        ${body}`);
       }
@@ -1145,46 +1202,33 @@ export function renderReviewLines(
 
   if (!useTree) {
     plan.create_milestones.forEach((ms, msIdx) => {
-      const mKey = `ms:${msIdx}`;
-      const isFocused = mKey === focusedKey;
-      const isExcluded = excludedKeys.has(mKey);
-      const areaDisp = formatAreaDisplay(config, ms.area_key, lang);
-      const label = formatMilestoneLine(ms, lang, { areaLabel: areaDisp });
-      if (isExcluded) {
-        const exclSuffix = isZh ? " (已剔除)" : " (excluded)";
-        lines.push(
-          formatExcludedLine("", isFocused, `${updIdxDisplay}. [×] ${label}${exclSuffix}`),
-        );
-      } else {
-        lines.push(
-          isFocused
-            ? styleFocused("❯ ", `${updIdxDisplay}. [+] ${label}`)
-            : `  ${updIdxDisplay}. [+] ${label}`,
-        );
-      }
+      renderSingleMilestone(ms, msIdx, `${updIdxDisplay}. `);
       updIdxDisplay += 1;
     });
   }
 
   if (plan.note?.trim()) {
-    lines.push(`${ANSI.dim}  ${isZh ? "说明" : "Note"}: ${plan.note.trim()}${ANSI.reset}`);
+    const note = Bun.wrapAnsi(
+      `${isZh ? "说明" : "Note"}  ${plan.note.trim()}`,
+      Math.max(1, cols - 2),
+    );
+    for (const line of note.split("\n")) lines.push(`  ${s.dim}${line}${s.reset}`);
   }
   if (state.warning && !finalStatic) {
-    lines.push(`${ANSI.yellow}  ${state.warning}${ANSI.reset}`);
+    lines.push(`${s.yellow}  ${state.warning}${s.reset}`);
   }
   if (!finalStatic) {
     lines.push("");
-    lines.push(
-      `${ANSI.dim}${
-        isChecklistFocused
-          ? isZh
-            ? "↑/↓ 移动  Space 勾选完成  d 剔除/恢复  Enter 确认  r 修改  i 收件箱  n/Esc 取消"
-            : "↑/↓ move  Space toggle  d exclude/restore  Enter confirm  r revise  i inbox  n/Esc cancel"
-          : isZh
-            ? "↑/↓ 移动  d 剔除/恢复  Enter 确认  r 修改  i 收件箱  n/Esc 取消"
-            : "↑/↓ move  d exclude/restore  Enter confirm  r revise  i inbox  n/Esc cancel"
-      }${ANSI.reset}`,
+    const hints: [string, string][] = [["↑/↓", isZh ? "移动" : "move"]];
+    if (isChecklistFocused) hints.push(["Space", isZh ? "勾选完成" : "toggle"]);
+    hints.push(
+      ["d", isZh ? "剔除/恢复" : "exclude/restore"],
+      ["Enter", isZh ? "确认" : "confirm"],
+      ["r", isZh ? "修改" : "revise"],
+      ["i", isZh ? "收件箱" : "inbox"],
+      ["n/Esc", isZh ? "取消" : "cancel"],
     );
+    lines.push(...formatActionHints(hints, cols, s));
   }
   return lines;
 }
@@ -1204,38 +1248,44 @@ export async function runInteractiveReviewPlan(
   const now = opts.now ?? new Date();
   let state = createReviewState(plan);
   const renderer = new InlineRenderer(opts.output);
+  const renderOpts = () => ({
+    useColor: shouldUseAnsi(opts.output),
+    columns: opts.output.columns ?? 80,
+  });
 
   opts.output.write("\n");
   renderer.begin();
   try {
     return await withRawMode(opts.input, async (nextKey, suspend, resume) => {
-      renderer.render(renderReviewLines(state, config, now, lang));
+      renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
 
       while (true) {
         const key = await nextKey();
 
         if (key.kind === "ctrl_c" || key.kind === "ctrl_d" || key.kind === "escape") {
-          renderer.render(renderReviewLines(state, config, now, lang, { finalStatic: true }));
+          renderer.render(
+            renderReviewLines(state, config, now, lang, { ...renderOpts(), finalStatic: true }),
+          );
           return { action: "no" };
         }
         if (key.kind === "up" || key.kind === "shift_tab") {
           state = reduceReviewState(state, "up");
-          renderer.render(renderReviewLines(state, config, now, lang));
+          renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
           continue;
         }
         if (key.kind === "down" || key.kind === "tab") {
           state = reduceReviewState(state, "down");
-          renderer.render(renderReviewLines(state, config, now, lang));
+          renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
           continue;
         }
         if (key.kind === "space") {
           state = reduceReviewState(state, "toggle_done");
-          renderer.render(renderReviewLines(state, config, now, lang));
+          renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
           continue;
         }
         if (key.kind === "backspace" || key.kind === "delete") {
           state = reduceReviewState(state, "toggle_exclude");
-          renderer.render(renderReviewLines(state, config, now, lang));
+          renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
           continue;
         }
         if (key.kind === "enter") {
@@ -1247,17 +1297,17 @@ export async function runInteractiveReviewPlan(
                 ? "所有项均已剔除；按 d 恢复至少一项，或按 n/Esc 取消。"
                 : "All items are excluded; press d to restore one, or n/Esc to cancel.",
             };
-            renderer.render(renderReviewLines(state, config, now, lang));
+            renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
             continue;
           }
-          renderer.render(renderReviewLines(state, config, now, lang, { finalStatic: true }));
+          renderer.clear();
           return { action: "yes", plan: edited };
         }
         if (key.kind === "char") {
           const lower = key.char.toLowerCase();
           if (lower === "d") {
             state = reduceReviewState(state, "toggle_exclude");
-            renderer.render(renderReviewLines(state, config, now, lang));
+            renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
             continue;
           }
           if (lower === "y") {
@@ -1269,10 +1319,10 @@ export async function runInteractiveReviewPlan(
                   ? "所有项均已剔除；按 d 恢复至少一项，或按 n/Esc 取消。"
                   : "All items are excluded; press d to restore one, or n/Esc to cancel.",
               };
-              renderer.render(renderReviewLines(state, config, now, lang));
+              renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
               continue;
             }
-            renderer.render(renderReviewLines(state, config, now, lang, { finalStatic: true }));
+            renderer.clear();
             return { action: "yes", plan: edited };
           }
           if (lower === "i") {
@@ -1284,17 +1334,20 @@ export async function runInteractiveReviewPlan(
                   ? "所有项均已剔除；按 d 恢复至少一项，或按 n/Esc 取消。"
                   : "All items are excluded; press d to restore one, or n/Esc to cancel.",
               };
-              renderer.render(renderReviewLines(state, config, now, lang));
+              renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
               continue;
             }
-            renderer.render(renderReviewLines(state, config, now, lang, { finalStatic: true }));
+            renderer.clear();
             return { action: "inbox", plan: edited };
           }
           if (lower === "n" || lower === "q") {
-            renderer.render(renderReviewLines(state, config, now, lang, { finalStatic: true }));
+            renderer.render(
+              renderReviewLines(state, config, now, lang, { ...renderOpts(), finalStatic: true }),
+            );
             return { action: "no" };
           }
           if (lower === "r" || key.char === "/") {
+            renderer.clear();
             renderer.end();
             suspend();
             opts.output.write(isZh ? "修改意见（直接回车返回）\n" : "Revise (Enter to go back)\n");
@@ -1306,12 +1359,13 @@ export async function runInteractiveReviewPlan(
             }
             resume();
             renderer.begin();
-            renderer.render(renderReviewLines(state, config, now, lang));
+            renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
           }
           continue;
         }
         if (key.kind === "text") {
           const edited = applyReviewEditsToPlan(state);
+          renderer.clear();
           if (key.submitted && key.text.trim()) {
             return { action: "revise", feedback: key.text.trim(), plan: edited };
           }
@@ -1326,7 +1380,7 @@ export async function runInteractiveReviewPlan(
           }
           resume();
           renderer.begin();
-          renderer.render(renderReviewLines(state, config, now, lang));
+          renderer.render(renderReviewLines(state, config, now, lang, renderOpts()));
         }
       }
     });
@@ -1359,7 +1413,21 @@ export async function runInteractiveClarification(
   const textParts: string[] = [];
   let usedFreeform = false;
 
+  const useColor = shouldUseAnsi(opts.output);
+  const s = createAnsiStyler(useColor);
   const renderer = new InlineRenderer(opts.output);
+  const renderReasonLines = (): string[] => {
+    if (request.conference) {
+      return formatConferenceScheduleLines(request.conference, lang, {
+        columns: opts.output.columns ?? 80,
+        useColor,
+      });
+    }
+    if (request.reason?.trim()) {
+      return [`${s.bold}${request.reason.trim()}${s.reset}`];
+    }
+    return [];
+  };
 
   const renderPicker = (
     qIdx: number,
@@ -1368,36 +1436,40 @@ export async function runInteractiveClarification(
     cursor: number,
     checkedIdx: number | null,
   ): string[] => {
-    const lines: string[] = [];
-    if (request.reason?.trim()) {
-      lines.push(`${ANSI.bold}${request.reason.trim()}${ANSI.reset}`);
-    }
+    const lines: string[] = [...renderReasonLines()];
     for (const done of completedLines) {
-      lines.push(`${ANSI.green}✓${ANSI.reset} ${ANSI.dim}${done}${ANSI.reset}`);
+      lines.push(`${s.green}✓${s.reset} ${s.dim}${done}${s.reset}`);
     }
-    lines.push(`${ANSI.bold}${qIdx + 1}/${items.length}. ${qItem.text}${ANSI.reset}`);
+    lines.push(`${s.bold}${qIdx + 1}/${items.length}. ${qItem.text}${s.reset}`);
     const customLabel = isZh ? "自定义输入 / 补充更多细节..." : "Custom input / more details...";
     const allRows = [...options.map((o) => o.label), customLabel];
     allRows.forEach((label, idx) => {
       const isFocused = idx === cursor;
       const isCustom = idx === options.length;
-      const prefix = isFocused ? `${ANSI.cyan}❯ ${ANSI.reset}` : "  ";
+      const prefix = isFocused ? `${s.cyan}❯ ${s.reset}` : "  ";
       if (isCustom) {
-        const body = `${ANSI.dim}${label}${ANSI.reset}`;
-        lines.push(`  ${prefix}${isFocused ? `${ANSI.bold}${label}${ANSI.reset}` : body}`);
+        const body = `${s.dim}${label}${s.reset}`;
+        lines.push(`  ${prefix}${isFocused ? `${s.bold}${label}${s.reset}` : body}`);
       } else {
-        const mark = idx === checkedIdx ? `${ANSI.green}[x]${ANSI.reset}` : "[ ]";
+        const mark = idx === checkedIdx ? `${s.green}[x]${s.reset}` : "[ ]";
         const body = `${mark} ${label}`;
-        lines.push(`  ${prefix}${isFocused ? `${ANSI.bold}${body}${ANSI.reset}` : body}`);
+        lines.push(`  ${prefix}${isFocused ? `${s.bold}${body}${s.reset}` : body}`);
       }
     });
     lines.push("");
     lines.push(
-      `${ANSI.dim}${
-        isZh
-          ? "↑/↓ 移动  Space 勾选  Enter 确认  t 自由输入  s 跳过  q/Esc 取消"
-          : "↑/↓ move  Space check  Enter confirm  t freeform  s skip  q/Esc cancel"
-      }${ANSI.reset}`,
+      ...formatActionHints(
+        [
+          ["↑/↓", isZh ? "移动" : "move"],
+          ["Space", isZh ? "勾选" : "check"],
+          ["Enter", isZh ? "确认" : "confirm"],
+          ["t", isZh ? "自由输入" : "freeform"],
+          ["s", isZh ? "跳过" : "skip"],
+          ["q/Esc", isZh ? "取消" : "cancel"],
+        ],
+        opts.output.columns ?? 80,
+        s,
+      ),
     );
     return lines;
   };
@@ -1410,24 +1482,29 @@ export async function runInteractiveClarification(
     if (!qItem.options || qItem.options.length === 0) {
       renderer.clear();
       renderer.end();
-      if (qi === 0 && request.reason?.trim()) {
-        opts.output.write(`${request.reason.trim()}\n`);
+      if (qi === 0) {
+        const reasonLines = renderReasonLines();
+        if (reasonLines.length > 0) {
+          opts.output.write(`${reasonLines.join("\n")}\n\n`);
+        }
       } else if (completedLines.length > 0) {
         opts.output.write(
-          `${ANSI.green}✓${ANSI.reset} ${ANSI.dim}${completedLines[completedLines.length - 1]}${ANSI.reset}\n`,
+          `${s.green}✓${s.reset} ${s.dim}${completedLines[completedLines.length - 1]}${s.reset}\n`,
         );
       }
-      opts.output.write(`  ${qi + 1}/${items.length}. ${qItem.text}\n`);
+      opts.output.write(`  ${s.bold}${qi + 1}/${items.length}. ${qItem.text}${s.reset}\n`);
       opts.output.write(
-        isZh
-          ? qItem.allowTbd
-            ? "输入回答（直接回车待定/跳过 / q 取消）\n"
-            : "输入回答（直接回车跳过 / q 取消）\n"
-          : qItem.allowTbd
-            ? "Reply (Enter for TBD/skip / q to cancel)\n"
-            : "Reply (Enter to skip / q to cancel)\n",
+        `${s.dim}${
+          isZh
+            ? qItem.allowTbd
+              ? "直接回车待定/跳过 · q 取消"
+              : "直接回车跳过 · q 取消"
+            : qItem.allowTbd
+              ? "Enter for TBD/skip · q to cancel"
+              : "Enter to skip · q to cancel"
+        }${s.reset}\n`,
       );
-      const ans = await readSingleLine(opts.input, opts.output, "> ");
+      const ans = await readSingleLine(opts.input, opts.output, `${s.cyan}> ${s.reset}`);
       if (ans === null) return { action: "cancel" };
       const trimmed = ans.trim();
       const lower = trimmed.toLowerCase();
@@ -1591,11 +1668,11 @@ export async function runInteractiveClarification(
   }
 
   if (!usedFreeform && completedLines.length > 0) {
-    if (request.reason?.trim()) {
-      opts.output.write(`${ANSI.bold}${request.reason.trim()}${ANSI.reset}\n`);
+    for (const line of renderReasonLines()) {
+      opts.output.write(`${line}\n`);
     }
     for (const done of completedLines) {
-      opts.output.write(`${ANSI.green}✓${ANSI.reset} ${ANSI.dim}${done}${ANSI.reset}\n`);
+      opts.output.write(`${s.green}✓${s.reset} ${s.dim}${done}${s.reset}\n`);
     }
   }
 

@@ -9,6 +9,7 @@ import { workspaceScope } from "../../src/ai/scope.ts";
 import {
   buildReadTools,
   buildStagingTool,
+  type ClarificationRequest,
   commitStagedPlan,
   formatPreviewTime,
   formatStagedPlanPreview,
@@ -40,6 +41,7 @@ import {
 } from "../../src/core/repos/nodes.ts";
 import { formatQueryDisplayTime, parseQueryBound } from "../../src/core/services/query.ts";
 import { buildReport } from "../../src/core/services/report.ts";
+import type { MilestoneRecord } from "../../src/core/types.ts";
 
 function makeConfig(cliWriteMode: "confirm" | "smart" | "inbox" = "confirm") {
   return ConfigSchema.parse({
@@ -5443,7 +5445,7 @@ test("two-turn conference planning verifies dates read-only, preserves record ac
     expect(tasks.map((t) => t.title).sort()).toEqual(["实验", "给导师的 slide", "论文"]);
     expect(tasks.every((t) => t.due_at === null)).toBe(true);
     const msRows = db
-      .query<{ phase: string; deadline_at: string; timezone: string }, []>(
+      .query<Pick<MilestoneRecord, "phase" | "deadline_at" | "timezone">, []>(
         "SELECT phase, deadline_at, timezone FROM milestones ORDER BY deadline_at ASC",
       )
       .all();
@@ -5453,6 +5455,12 @@ test("two-turn conference planning verifies dates read-only, preserves record ac
       { phase: "rebuttal", deadline_at: "2027-03-26T11:59:59.000Z", timezone: "AoE" },
       { phase: "decision", deadline_at: "2027-06-18T11:59:59.000Z", timezone: "AoE" },
     ]);
+    const receipts = res.effectEntries?.flatMap((entry) => {
+      if (entry.kind !== "milestone") return [];
+      const { phase, deadline_at, timezone } = entry.milestone;
+      return [{ phase, deadline_at, timezone }];
+    });
+    expect(receipts).toEqual(msRows);
     expect(db.query("SELECT COUNT(*) AS n FROM conference_catalog").get()).toEqual({ n: 0 });
   } finally {
     db.close();
@@ -5507,7 +5515,7 @@ test("unique verified conference suppresses ask_user preamble and replaces reaso
     // Case 1: Unique verified conference replaces forged preamble & reason while keeping questions.
     let step = 0;
     const emitted: string[] = [];
-    const askedReqs: Array<{ reason: string | null; questions: string[] }> = [];
+    const askedReqs: ClarificationRequest[] = [];
     const res = await runNaturalLanguageCli(db, config, "我在冲击 ISSTA 2027", {
       now,
       lang: "zh",
@@ -5577,6 +5585,8 @@ test("unique verified conference suppresses ask_user preamble and replaces reaso
     expect(res.cancelled).toBe(true);
     expect(emitted.join("")).toBe("");
     const askedReq = askedReqs[0];
+    expect(askedReq?.conference?.id).toBe("ccfddl:issta27:main");
+    expect(askedReq?.conference?.deadline_at).toBe("2027-01-12T11:59:59.000Z");
     expect(askedReq?.reason).toContain("ISSTA 2027 · CCF-DDL");
     expect(askedReq?.reason).toContain("原时区 AoE 2027-01-11 23:59:59");
     expect(askedReq?.reason).toContain("作者回复");
@@ -5587,7 +5597,7 @@ test("unique verified conference suppresses ask_user preamble and replaces reaso
     // Case 2: Mixed read tool (query_tasks + query_conferences) preserves model preamble/reason.
     let mixedStep = 0;
     const mixedEmitted: string[] = [];
-    const mixedReqs: Array<{ reason: string | null; questions: string[] }> = [];
+    const mixedReqs: ClarificationRequest[] = [];
     await runNaturalLanguageCli(db, config, "查任务和 ISSTA 2027", {
       now,
       lang: "zh",
@@ -5657,6 +5667,7 @@ test("unique verified conference suppresses ask_user preamble and replaces reaso
       },
     });
     expect(mixedEmitted.join("")).toBe("混合读取前言");
+    expect(mixedReqs[0]?.conference).toBeUndefined();
     expect(mixedReqs[0]?.reason).toBeNull();
     expect(mixedReqs[0]?.questions).toEqual(["要新建哪些任务？"]);
   } finally {
