@@ -1,0 +1,65 @@
+name: Bug report
+description: Report an error or unexpected behavior in slatui.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Replace private task and research details with examples.
+        Remove API keys and tokens, and keep your config files and database private.
+
+  - type: input
+    id: version
+    attributes:
+      label: slatui version
+      description: Run `slt --version` or give the release tag or commit hash.
+      placeholder: slatui 0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux (x64)
+        - Windows (x64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal or multiplexer
+      description: For display or keyboard issues, include the name and version if known.
+      placeholder: Windows Terminal, Ghostty, tmux
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the commands you ran or the keys you pressed.
+      placeholder: |
+        1. Run slt add 'Draft the introduction due:3d'
+        2. Open slt and press 3 to view Radar.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected and actual behavior
+      placeholder: |
+        I expected ...
+        Instead, ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Sanitized output or logs
+      description: Paste only the relevant lines after removing secrets and private text.
+      render: text

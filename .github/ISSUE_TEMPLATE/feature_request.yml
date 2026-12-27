@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest a new feature or an improvement to an existing workflow.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This request is public. Use fictional examples and leave out API keys, tokens
+        and private research details.
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: What are you trying to do?
+      description: Where do you get stuck or repeat work in slatui?
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would you like to happen?
+      description: An example command, key sequence or result can help illustrate your idea.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: How do you handle this today?
+      description: Mention any workarounds you have tried and where they fall short.
